@@ -100,6 +100,7 @@ set(SRC_FILES src/balance.c
     src/fsrtl.c
     src/galois.c
     src/pnp.c
+    src/power.c
     src/read.c
     src/registry.c
     src/reparse.c

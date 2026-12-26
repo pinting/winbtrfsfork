@@ -151,8 +151,18 @@ powershell -NoProfile -Command ^
     "if (-not $exists) { [Environment]::SetEnvironmentVariable('Path', (($parts + $dir) -join ';'), 'Machine'); Write-Host ('Added ' + $dir + ' to system PATH.') } else { Write-Host ($dir + ' is already in system PATH.') }"
 if errorlevel 1 exit /b 1
 
+call :check_hibernation "Btrfs volumes are read-only"
 echo WinBtrfs installation complete. Restart Windows to start the driver.
 echo Uninstaller saved to %INSTALL_DIR%\uninstall-winbtrfs.bat
+exit /b 0
+
+rem Windows must not go on with what it remembers of a volume that Linux has changed meanwhile (src\power.c).
+:check_hibernation
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\Power" /v HibernateEnabled 2>nul | findstr /C:"0x1" >nul
+if not errorlevel 1 (
+    echo Warning: hibernation is on: %~1.
+    echo Turn it off, and fast startup with it: powercfg /h off
+)
 exit /b 0
 
 rem Puts the driver and its tools into Windows, from a folder that only administrators can write to.

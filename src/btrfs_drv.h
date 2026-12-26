@@ -1815,6 +1815,13 @@ NTSTATUS start_balance_thread(device_extension* Vcb);
 NTSTATUS can_start_balance(device_extension* Vcb);
 NTSTATUS regenerate_space_list(device_extension* Vcb, device* dev);
 
+// in power.c
+bool can_hibernate();
+bool begin_mount();
+void end_mount();
+NTSTATUS init_power();
+void uninit_power();
+
 // in volume.c
 NTSTATUS vol_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);
 NTSTATUS vol_close(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);

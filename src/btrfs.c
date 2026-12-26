@@ -5251,7 +5251,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     OBJECT_ATTRIBUTES oa;
     device_extension* real_devext;
     KIRQL irql;
-    bool direct_mount = false;
+    bool direct_mount = false, mount_begun = false;
 
     TRACE("(%p, %p)\n", DeviceObject, Irp);
 
@@ -5320,6 +5320,14 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
             Status = STATUS_UNRECOGNIZED_VOLUME;
             goto exit;
         }
+    }
+
+    mount_begun = begin_mount();
+
+    if (!mount_begun) { // (the next open tries again)
+        WARN("not mounting a volume while Windows is going to sleep\n");
+        Status = STATUS_DEVICE_NOT_READY;
+        goto exit;
     }
 
     if (vde) {
@@ -5481,6 +5489,11 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
     if (Vcb->options.readonly)
         Vcb->readonly = true;
+
+    if (!Vcb->readonly && can_hibernate()) { // (see power.c)
+        WARN("mounting read-only because hibernation or fast startup is on (powercfg /h off turns off both)\n");
+        Vcb->readonly = true;
+    }
 
     calculate_sector_shift(Vcb);
 
@@ -5956,6 +5969,9 @@ exit:
         FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_MOUNT);
     }
 
+    if (mount_begun)
+        end_mount();
+
     TRACE("mount_vol done (status: %lx)\n", Status);
 
     return Status;
@@ -6255,6 +6271,9 @@ exit:
 void do_shutdown(PIRP Irp, bool unloading) {
     device_extension* Vcb;
     bus_device_extension* bde;
+
+    if (unloading)
+        uninit_power();
 
     shutting_down = true;
     KeSetEvent(&mountmgr_thread_event, 0, false);
@@ -7478,6 +7497,10 @@ NTSTATUS __stdcall DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_S
     Status = PsCreateSystemThread(&mountmgr_thread_handle, 0, &system_thread_attributes, NULL, NULL, mountmgr_thread, NULL);
     if (!NT_SUCCESS(Status))
         WARN("PsCreateSystemThread returned %08lx\n", Status);
+
+    Status = init_power();
+    if (!NT_SUCCESS(Status))
+        ERR("init_power returned %08lx\n", Status);
 
     IoRegisterFileSystem(DeviceObject);
 
