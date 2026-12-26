@@ -139,6 +139,7 @@ image after the test.
 | `d05f1527` | On a volume with much deduplicated data or many reflink copies, a commit could fail and leave the volume read-only, or record wrong reference counts (btrfs check: "referencer count mismatch"). | The references to an extent have a hash of 32 bits as their key. Two with the same one were taken for one. Linux gives the second one the next free key. | Code review, B31 |
 | `4c487777` | A write that couldn't read the references of an extent went on, and the next commit recorded a wrong count. | The lookup said 0 both for no references and for a failed read. | Code review |
 | `cae81d5d` | On a nearly full volume without a free space tree, space in use could be taken for free. | If there was no room for one chunk's cache, none was written, and it was forgotten which ones were outdated. The next commit declared all of them valid. | Code review |
+| `29151293` | After a hibernation, and after a shutdown with fast startup, Windows could go on with what it remembered of a volume that Linux had changed meanwhile, and write over it. | Volumes stayed mounted. They are mounted read-only now as long as Windows can hibernate, and dismounted before it does. | B34 |
 
 ## Crashes and hangs
 
