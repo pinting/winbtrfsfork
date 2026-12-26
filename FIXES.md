@@ -32,6 +32,7 @@ image after the test.
 | `0de0963e` | A read or write with a bad buffer crashed Windows (bugcheck 0x44, sometimes 0xC2). | If such a request couldn't be queued, it was completed at once and its status returned, though it had been marked as pending: Windows finished it twice. | F45 |
 | `7a5ff3ea` | A program could empty a file (CREATE_ALWAYS with GENERIC_READ) that another had open without sharing it for writing. | Only the access that was asked for was checked against the others' sharing. | F15 (create_share_test), F37 |
 | `f90f3997` | A crafted volume with the old free space cache could have kernel memory read and changed beyond the end of a buffer. | How many entries and bitmaps the cache has was taken from the disk and not compared with the size of the file. | Code review |
+| `5b86fcfc` | On volumes without skinny metadata (an older format), a few bytes of the kernel's stack could be written to the disk. | The first key of an empty tree wasn't initialised. | Code review |
 
 ## Data loss and corruption
 
