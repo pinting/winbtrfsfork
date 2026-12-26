@@ -96,7 +96,8 @@ which holds the tests and the other drivers:
 * Volumes with zones, simple quotas, the RAID stripe tree or the second version of the extent tree
   aren't mounted. Volumes with an unknown read-only compatible feature are mounted read-only.
 * Files with fs-verity are read-only and aren't verified.
-* Defragmentation and Windows transactions (TxF) aren't supported.
+* Defragmentation and Windows transactions (TxF) aren't supported. There are no object IDs, no short
+  names (8.3), no change journal and no EFS.
 * RAID on USB disks and other removable ones also needs partitions of a Linux type. With a Windows
   type such as basic data the volume isn't mounted.
 * Volumes on LVM aren't found. Linux' software RAID (md) isn't supported. If its metadata is at the end
