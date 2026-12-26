@@ -2042,7 +2042,7 @@ static NTSTATUS write_trees(device_extension* Vcb, PIRP Irp) {
             tree* t = CONTAINING_RECORD(le, tree, list_entry);
 
             if (t->write && t->header.level == level) {
-                struct btrfs_key firstitem, searchkey;
+                struct btrfs_key firstitem = {0, 0, 0}, searchkey; // (an empty tree has none)
                 LIST_ENTRY* le2;
                 traverse_ptr tp;
 
