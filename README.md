@@ -54,7 +54,8 @@ which holds the tests and the other drivers:
   A disk that was away and missed commits is no longer mixed with the others.
 * Scrub repairs unreadable sectors at all RAID levels. Files can be written while a balance runs.
 * Send and receive keep renamed and replaced files, hard links, clones, times and modes.
-* Access rights, renames, sharing, oplocks, file times and streams behave as on NTFS.
+* Access rights, renames, sharing, oplocks, file times and streams follow NTFS more closely. Some
+  details still differ.
 * Running out of memory in the middle of an operation is handled.
 * A [`btrfs` command](#commands) is used like the one on Linux.
 
