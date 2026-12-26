@@ -4325,7 +4325,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     }
 
     if (fileref->fcb->type == BTRFS_FT_DIR && !fileref->fcb->ads) {
-        if (options & FILE_NON_DIRECTORY_FILE && !(fileref->fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        if (options & FILE_NON_DIRECTORY_FILE) { // (also a junction or a link to a folder that is opened itself)
             Status = STATUS_FILE_IS_A_DIRECTORY;
             goto end;
         }
