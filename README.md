@@ -11,10 +11,10 @@
 > Everything is provided as is with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
 
-A fork of [WinBtrfs](https://github.com/maharmstone/btrfs). Reads and writes Btrfs file systems on
-Windows 11 (x64). Subvolumes, snapshots, compression and RAID work as well. It is only tested on
-Windows 11 (x64). The original also supports older versions of Windows, 32-bit x86 and ARM. The fork
-has not been tried on them.
+A fork of [WinBtrfs](https://github.com/maharmstone/btrfs). Reads and writes Btrfs file systems.
+Subvolumes, snapshots, compression and RAID work as well. It is only tested on Windows 11 (x64). The
+original also supports older versions of Windows, 32-bit x86 and ARM. The fork has not been tried on
+them.
 
 Please do not report problems with this fork to Mark Harmstone, they may well be the fork's own!
 
@@ -45,6 +45,8 @@ which holds the tests and the other drivers:
 * `FlushFileBuffers` and write-through handles put data and metadata on the disk before they return.
 * If a commit fails, the disk keeps its last good state and the volume stays readable.
 * A volume with changes that only Linux can replay (a log tree) is mounted read-only to keep them.
+* Volumes are read-only while hibernation or Fast Startup is on. Windows no longer writes over what
+  Linux has changed in the meantime.
 * "Safely remove" works. A disk that was pulled out can be plugged in again.
 * On USB disks set for quick removal (Windows' default), everything written is on the disk within
   about a second. This makes writing to them slower. Other disks aren't affected.
@@ -75,6 +77,14 @@ which holds the tests and the other drivers:
 
 ## Limitations
 
+* While hibernation is on (Windows' default on most machines), volumes are mounted read-only. Linux
+  can change a volume while Windows is off and Windows must not go on with what it remembered. Turn
+  off hibernation and Fast Startup with `powercfg /h off`, then restart or run
+  `fsutil volume dismount X:`.
+* If you turn hibernation on later, volumes are dismounted before Windows sleeps, hibernates or shuts
+  down. They come back read-only.
+* Volumes on USB and other removable disks aren't mounted unless you allow them with
+  `--allow-removable` when installing. If such a disk is pulled out, what isn't written yet is lost.
 * The log tree isn't replayed. If Linux crashed or lost power, the volume is mounted read-only without
   the last changes that programs had saved with `fsync`. Mount it in Linux once and it mounts
   read-write again.
@@ -87,7 +97,7 @@ which holds the tests and the other drivers:
   aren't mounted. Volumes with an unknown read-only compatible feature are mounted read-only.
 * Files with fs-verity are read-only and aren't verified.
 * Defragmentation and Windows transactions (TxF) aren't supported.
-* RAID on USB disks and other removable ones works if the partitions have a Linux type. With a Windows
+* RAID on USB disks and other removable ones also needs partitions of a Linux type. With a Windows
   type such as basic data the volume isn't mounted.
 * Volumes on LVM aren't found. Linux' software RAID (md) isn't supported. If its metadata is at the end
   of the disk (versions 0.90 and 1.0), each half of a mirror looks like a volume of its own. Don't use
@@ -120,8 +130,7 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
 2. If BitLocker protects the system drive, suspend it with `manage-bde -protectors -disable C:`.
    Otherwise changing the boot configuration can trigger BitLocker recovery.
 3. Turn off Secure Boot in the firmware settings. Windows doesn't allow test signing while it is on.
-4. Turn off hibernation and Fast Startup with `powercfg /h off`. Linux can change a volume while
-   Windows is off and Windows must not go on with what it remembered.
+4. Turn off hibernation and Fast Startup with `powercfg /h off`.
 5. If Microsoft Defender quarantines the driver, exclude it (PowerShell):
    `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\btrfs.sys`
 6. If Mark Harmstone's WinBtrfs is installed, uninstall it and restart.
