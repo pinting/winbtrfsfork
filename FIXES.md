@@ -141,6 +141,7 @@ image after the test.
 | `4c487777` | A write that couldn't read the references of an extent went on, and the next commit recorded a wrong count. | The lookup said 0 both for no references and for a failed read. | Code review |
 | `cae81d5d` | On a nearly full volume without a free space tree, space in use could be taken for free. | If there was no room for one chunk's cache, none was written, and it was forgotten which ones were outdated. The next commit declared all of them valid. | Code review |
 | `29151293` | After a hibernation, and after a shutdown with fast startup, Windows could go on with what it remembered of a volume that Linux had changed meanwhile, and write over it. | Volumes stayed mounted. They are mounted read-only now as long as Windows can hibernate, and dismounted before it does. | B34 |
+| `2cc0a115` | A write, read, lock or change of size that waited for the holder of an oplock went ahead when it was cancelled or its program was killed, though the holder could still have changes to write. | The wait said that it was cancelled, but nobody looked. | Code review, F37 |
 
 ## Crashes and hangs
 
@@ -349,3 +350,4 @@ image after the test.
 | `44726447` | DeleteFileW deleted a junction or a link to a folder; NTFS refuses. | A folder with a reparse point passed for a file. | F37 |
 | `7a2e0d20` | Any program could crash Windows: a rename onto a file whose holder answered an oplock's break and asked for another oplock at once. | FsRtl did the waiting, and goes on without its own lock after it (a fault of Windows). The driver waits by itself now, as for opens. | F45 (on ext4), F37 |
 | `01f758de` | A program that put a reparse point on a file with data (as storage and backup programs do) lost the data. | The reparse point of a file is stored as its data. If the file has data, it's in the xattr now that folders have it in. | F37 |
+| `8d17dd47` | Windows couldn't start from a Btrfs volume while hibernation is on, as it is by default: its own volume was read-only. | The rule that protects volumes from hibernation had no exception for that one. | Code review (not tested: the test VM starts from NTFS) |
