@@ -1591,6 +1591,7 @@ NTSTATUS delete_reparse_point(PIRP Irp);
 // in create.c
 
 bool ends_with_data_suffix(const UNICODE_STRING* name) __attribute__((nonnull(1)));
+NTSTATUS wait_for_oplock(fcb* fcb, PIRP Irp, bool handle) __attribute__((nonnull(1, 2)));
 
 _Dispatch_type_(IRP_MJ_CREATE)
 _Function_class_(DRIVER_DISPATCH)
@@ -2081,6 +2082,8 @@ typedef NTSTATUS (__stdcall *tFsRtlOplockBreakH)(POPLOCK Oplock, PIRP Irp,
                                                  ULONG Flags, PVOID Context,
                                                  POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine,
                                                  POPLOCK_FS_PREPOST_IRP PostIrpRoutine);
+
+typedef NTSTATUS (__stdcall *tFsRtlCancellableWaitForSingleObject)(PVOID Object, PLARGE_INTEGER Timeout, PIRP Irp);
 
 #ifndef _MSC_VER
 PEPROCESS __stdcall PsGetThreadProcess(_In_ PETHREAD Thread); // not in mingw

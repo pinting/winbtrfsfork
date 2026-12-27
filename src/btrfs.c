@@ -107,6 +107,7 @@ tFsRtlCheckLockForOplockRequest fFsRtlCheckLockForOplockRequest;
 tFsRtlAreThereCurrentOrInProgressFileLocks fFsRtlAreThereCurrentOrInProgressFileLocks;
 tFsRtlCurrentOplockH fFsRtlCurrentOplockH;
 tFsRtlOplockBreakH fFsRtlOplockBreakH;
+tFsRtlCancellableWaitForSingleObject fFsRtlCancellableWaitForSingleObject;
 bool diskacc = false;
 void *notification_entry = NULL, *notification_entry2 = NULL, *notification_entry3 = NULL;
 ERESOURCE pdo_list_lock, mapping_lock;
@@ -6249,7 +6250,7 @@ static NTSTATUS __stdcall drv_lock_control(_In_ PDEVICE_OBJECT DeviceObject, _In
 
     fcb = IrpSp->FileObject->FsContext;
 
-    FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
+    wait_for_oplock(fcb, Irp, false);
 
     Status = FsRtlProcessFileLock(&fcb->lock, Irp, NULL);
 
@@ -7338,6 +7339,9 @@ NTSTATUS __stdcall DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_S
     if (ver.dwMajorVersion >= 6) { // Windows Vista or above
         UNICODE_STRING name;
 
+        RtlInitUnicodeString(&name, L"FsRtlCancellableWaitForSingleObject");
+        fFsRtlCancellableWaitForSingleObject = (tFsRtlCancellableWaitForSingleObject)MmGetSystemRoutineAddress(&name);
+
         RtlInitUnicodeString(&name, L"FsRtlGetEcpListFromIrp");
         fFsRtlGetEcpListFromIrp = (tFsRtlGetEcpListFromIrp)MmGetSystemRoutineAddress(&name);
 
@@ -7348,6 +7352,7 @@ NTSTATUS __stdcall DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_S
         fFsRtlValidateReparsePointBuffer = (tFsRtlValidateReparsePointBuffer)MmGetSystemRoutineAddress(&name);
     } else {
         fFsRtlGetEcpListFromIrp = NULL;
+        fFsRtlCancellableWaitForSingleObject = NULL;
         fFsRtlGetNextExtraCreateParameter = NULL;
         fFsRtlValidateReparsePointBuffer = compat_FsRtlValidateReparsePointBuffer;
     }

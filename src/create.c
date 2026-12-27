@@ -27,6 +27,7 @@ extern tFsRtlGetNextExtraCreateParameter fFsRtlGetNextExtraCreateParameter;
 extern tFsRtlValidateReparsePointBuffer fFsRtlValidateReparsePointBuffer;
 extern tFsRtlCurrentOplockH fFsRtlCurrentOplockH;
 extern tFsRtlOplockBreakH fFsRtlOplockBreakH;
+extern tFsRtlCancellableWaitForSingleObject fFsRtlCancellableWaitForSingleObject;
 
 static const WCHAR datastring[] = L"::$DATA";
 
@@ -4123,6 +4124,37 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
 
     ctx->Status = Irp->IoStatus.Status;
     KeSetEvent(&ctx->event, 0, false);
+}
+
+// Tells the holder of an oplock on fcb about Irp, and waits for the answer. No lock is held. If handle, it's only for who
+// has the file open in case it's needed again: they're asked to close it.
+// FsRtl mustn't wait by itself: once a level 1, batch or filter oplock is out of its way, it goes on without its own lock,
+// and Windows crashes if somebody has got another oplock meanwhile. With a completion routine it returns instead.
+NTSTATUS wait_for_oplock(fcb* fcb, PIRP Irp, bool handle) {
+    open_context ctx;
+    NTSTATUS Status;
+
+    do {
+        KeInitializeEvent(&ctx.event, NotificationEvent, false);
+
+        if (handle)
+            Status = fFsRtlOplockBreakH(fcb_oplock(fcb), Irp, 0, &ctx, oplock_complete, NULL);
+        else
+            Status = FsRtlCheckOplock(fcb_oplock(fcb), Irp, &ctx, oplock_complete, NULL);
+
+        if (Status != STATUS_PENDING)
+            return Status;
+
+        // If the thread is to end, the request is cancelled: then the routine is called at once.
+        if (fFsRtlCancellableWaitForSingleObject && !NT_SUCCESS(fFsRtlCancellableWaitForSingleObject(&ctx.event, NULL, Irp)))
+            IoCancelIrp(Irp);
+
+        KeWaitForSingleObject(&ctx.event, Executive, KernelMode, false, NULL);
+
+        IoGetCurrentIrpStackLocation(Irp)->Control &= ~SL_PENDING_RETURNED; // (FsRtl's; the request goes on here)
+    } while (NT_SUCCESS(ctx.Status));
+
+    return ctx.Status;
 }
 
 static bool is_link(fcb* fcb) {

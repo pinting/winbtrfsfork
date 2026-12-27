@@ -4381,10 +4381,7 @@ static NTSTATUS rename_or_link(device_extension* Vcb, PIRP Irp, bool link, bool 
         if (!busy)
             break;
 
-        if (FsRtlCurrentBatchOplock(fcb_oplock(busy->fcb)))
-            Status2 = FsRtlCheckOplock(fcb_oplock(busy->fcb), Irp, NULL, NULL, NULL);
-        else
-            Status2 = fFsRtlOplockBreakH(fcb_oplock(busy->fcb), Irp, 0, NULL, NULL, NULL);
+        Status2 = wait_for_oplock(busy->fcb, Irp, !FsRtlCurrentBatchOplock(fcb_oplock(busy->fcb)));
 
         free_fileref(busy);
 
@@ -4460,7 +4457,7 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
 
     TRACE("set information\n");
 
-    FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
+    wait_for_oplock(fcb, Irp, false);
 
     switch (IrpSp->Parameters.SetFile.FileInformationClass) {
         case FileAllocationInformation:

@@ -3648,7 +3648,7 @@ NTSTATUS __stdcall drv_read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     }
 
     if (!(Irp->Flags & IRP_PAGING_IO))
-        FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
+        wait_for_oplock(fcb, Irp, false);
 
     wait = IoIsOperationSynchronous(Irp);
 

@@ -6439,7 +6439,7 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
                 Status = commit_for_flush(Vcb, false, Irp);
         } else {
             if (!(Irp->Flags & IRP_PAGING_IO))
-                FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
+                wait_for_oplock(fcb, Irp, false);
 
             // Don't offload jobs when doing paging IO - otherwise this can lead to
             // deadlocks in CcCopyWrite.

@@ -6012,7 +6012,7 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
         device_extension* Vcb = DeviceObject->DeviceExtension;
 
         if (Vcb->type == VCB_TYPE_FS)
-            FsRtlCheckOplock(fcb_oplock(IrpSp->FileObject->FsContext), Irp, NULL, NULL, NULL);
+            wait_for_oplock(IrpSp->FileObject->FsContext, Irp, false);
     }
 
     Status = check_output_buffer(Irp, type, IrpSp->Parameters.FileSystemControl.OutputBufferLength);
