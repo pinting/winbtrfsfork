@@ -4126,6 +4126,22 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
     KeSetEvent(&ctx->event, 0, false);
 }
 
+// Waits until the holder of an oplock has answered: oplock_complete says so in ctx. No lock of ours is held. If the thread is
+// to end, the request is cancelled: then the routine is called at once. CancelSynchronousIo does it by a kernel APC, and waits
+// for that: so APCs are let through. (Not for reads and writes: the filter manager keeps them off around those.)
+static void wait_for_answer(open_context* ctx, PIRP Irp) {
+    FsRtlExitFileSystem();
+
+    if (fFsRtlCancellableWaitForSingleObject && !NT_SUCCESS(fFsRtlCancellableWaitForSingleObject(&ctx->event, NULL, Irp)))
+        IoCancelIrp(Irp);
+
+    KeWaitForSingleObject(&ctx->event, Executive, KernelMode, false, NULL);
+
+    FsRtlEnterFileSystem();
+
+    IoGetCurrentIrpStackLocation(Irp)->Control &= ~SL_PENDING_RETURNED; // (FsRtl's; the request goes on here)
+}
+
 // Tells the holder of an oplock on fcb about Irp, and waits for the answer. No lock is held. If handle, it's only for who
 // has the file open in case it's needed again: they're asked to close it. If this fails, the request has been cancelled
 // before there was an answer: it mustn't go on, as the holder may still have changes to write.
@@ -4146,13 +4162,7 @@ NTSTATUS wait_for_oplock(fcb* fcb, PIRP Irp, bool handle) {
         if (Status != STATUS_PENDING)
             return Status;
 
-        // If the thread is to end, the request is cancelled: then the routine is called at once.
-        if (fFsRtlCancellableWaitForSingleObject && !NT_SUCCESS(fFsRtlCancellableWaitForSingleObject(&ctx.event, NULL, Irp)))
-            IoCancelIrp(Irp);
-
-        KeWaitForSingleObject(&ctx.event, Executive, KernelMode, false, NULL);
-
-        IoGetCurrentIrpStackLocation(Irp)->Control &= ~SL_PENDING_RETURNED; // (FsRtl's; the request goes on here)
+        wait_for_answer(&ctx, Irp);
     } while (NT_SUCCESS(ctx.Status));
 
     return ctx.Status;
@@ -5570,9 +5580,8 @@ again:
             ExReleaseResourceLite(&Vcb->load_lock);
             locked = false;
 
-            KeWaitForSingleObject(&ctx.event, Executive, KernelMode, false, NULL);
+            wait_for_answer(&ctx, Irp);
 
-            IrpSp->Control &= ~SL_PENDING_RETURNED; // (FsRtl's; it's completed here)
             Irp->IoStatus.Information = 0;
             Status = ctx.Status;
 
