@@ -347,3 +347,4 @@ image after the test.
 | `76b762be` | Programs that open files by their short IDs through a handle of the volume, as on NTFS, couldn't. | The ID says which subvolume it is of, but the folder's handle was asked. | Code review, F37 |
 | `75dc7c65` | btrfs check called a volume with nodes of 4 KiB (as with mixed block groups) damaged: "csum too large". | An item could have one checksum more than Linux puts there. | B33 |
 | `44726447` | DeleteFileW deleted a junction or a link to a folder; NTFS refuses. | A folder with a reparse point passed for a file. | F37 |
+| `7a2e0d20` | Any program could crash Windows: a rename onto a file whose holder answered an oplock's break and asked for another oplock at once. | FsRtl did the waiting, and goes on without its own lock after it (a fault of Windows). The driver waits by itself now, as for opens. | F45 (on ext4), F37 |
