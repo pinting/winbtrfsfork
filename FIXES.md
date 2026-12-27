@@ -348,3 +348,4 @@ image after the test.
 | `75dc7c65` | btrfs check called a volume with nodes of 4 KiB (as with mixed block groups) damaged: "csum too large". | An item could have one checksum more than Linux puts there. | B33 |
 | `44726447` | DeleteFileW deleted a junction or a link to a folder; NTFS refuses. | A folder with a reparse point passed for a file. | F37 |
 | `7a2e0d20` | Any program could crash Windows: a rename onto a file whose holder answered an oplock's break and asked for another oplock at once. | FsRtl did the waiting, and goes on without its own lock after it (a fault of Windows). The driver waits by itself now, as for opens. | F45 (on ext4), F37 |
+| `01f758de` | A program that put a reparse point on a file with data (as storage and backup programs do) lost the data. | The reparse point of a file is stored as its data. If the file has data, it's in the xattr now that folders have it in. | F37 |
