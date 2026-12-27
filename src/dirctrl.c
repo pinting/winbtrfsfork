@@ -76,11 +76,11 @@ typedef struct {
 } dir_entry;
 
 ULONG get_reparse_tag_fcb(fcb* fcb) {
-    ULONG tag;
+    ULONG tag = 0;
 
     if (fcb->type == BTRFS_FT_SYMLINK)
         return IO_REPARSE_TAG_SYMLINK;
-    else if (fcb->type == BTRFS_FT_DIR) {
+    else if (fcb->type == BTRFS_FT_DIR || (fcb->type == BTRFS_FT_REG_FILE && !reparse_point_is_data(fcb))) {
         if (!fcb->reparse_xattr.Buffer || fcb->reparse_xattr.Length < sizeof(ULONG))
             return 0;
 

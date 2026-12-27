@@ -145,7 +145,7 @@ NTSTATUS get_reparse_point(PFILE_OBJECT FileObject, void* buffer, DWORD buflen, 
 
         Status = STATUS_SUCCESS;
     } else if (fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT) {
-        if (fcb->type == BTRFS_FT_REG_FILE) {
+        if (reparse_point_is_data(fcb)) {
             ULONG len;
 
             Status = read_file(fcb, buffer, 0, buflen, &len, NULL);
@@ -155,7 +155,7 @@ NTSTATUS get_reparse_point(PFILE_OBJECT FileObject, void* buffer, DWORD buflen, 
             }
 
             *retlen = len;
-        } else if (fcb->type == BTRFS_FT_DIR) {
+        } else if (fcb->type == BTRFS_FT_DIR || fcb->type == BTRFS_FT_REG_FILE) {
             if (!fcb->reparse_xattr.Buffer || fcb->reparse_xattr.Length < sizeof(ULONG)) {
                 Status = STATUS_NOT_A_REPARSE_POINT;
                 goto end;
@@ -478,7 +478,7 @@ static NTSTATUS check_reparse_owner(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG bu
     REPARSE_GUID_DATA_BUFFER old;
     ULONG len = 0;
 
-    if (fcb->type == BTRFS_FT_REG_FILE) {
+    if (reparse_point_is_data(fcb)) {
         NTSTATUS Status = read_file(fcb, (uint8_t*)&old, 0, REPARSE_GUID_DATA_BUFFER_HEADER_SIZE, &len, Irp);
 
         if (!NT_SUCCESS(Status) && Status != STATUS_END_OF_FILE) {
@@ -510,6 +510,7 @@ static NTSTATUS check_reparse_owner(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG bu
 NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, ccb* ccb, file_ref* fileref, PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     ULONG tag;
+    bool keep_data;
 
     if (fcb->type == BTRFS_FT_SYMLINK) {
         WARN("tried to set a reparse point on an existing symlink\n");
@@ -545,7 +546,11 @@ NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, cc
             return Status;
     }
 
-    if (fcb->type == BTRFS_FT_REG_FILE &&
+    // A file with data of its own keeps it.
+    keep_data = fcb->type == BTRFS_FT_REG_FILE &&
+                (fcb->reparse_xattr.Buffer || (!(fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT) && fcb->inode_item.size > 0));
+
+    if (fcb->type == BTRFS_FT_REG_FILE && !keep_data &&
         ((tag == IO_REPARSE_TAG_SYMLINK && rdb->SymbolicLinkReparseBuffer.Flags & SYMLINK_FLAG_RELATIVE) || tag == IO_REPARSE_TAG_LX_SYMLINK)) {
         Status = set_symlink(Irp, fileref, fcb, ccb, rdb, buflen, rollback);
         if (!NT_SUCCESS(Status))
@@ -556,7 +561,7 @@ NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, cc
         LARGE_INTEGER time;
         struct btrfs_timespec now;
 
-        if (fcb->type == BTRFS_FT_DIR || fcb->type == BTRFS_FT_CHRDEV || fcb->type == BTRFS_FT_BLKDEV) { // store as xattr
+        if (fcb->type == BTRFS_FT_DIR || fcb->type == BTRFS_FT_CHRDEV || fcb->type == BTRFS_FT_BLKDEV || keep_data) { // store as xattr
             ANSI_STRING buf;
 
             if (buflen > max_xattr_value(fcb->Vcb, sizeof(EA_REPARSE) - 1))
@@ -769,7 +774,7 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
     } else if (!NT_SUCCESS(Status = check_reparse_owner(fcb, rdb, buflen, Irp))) {
         WARN("the reparse point is another's (%08lx)\n", Status);
         goto end;
-    } else if (fcb->type == BTRFS_FT_REG_FILE) {
+    } else if (reparse_point_is_data(fcb)) {
         LARGE_INTEGER time;
         struct btrfs_timespec now;
 
@@ -799,7 +804,7 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
 
         fcb->subvol->root_item.ctransid = fcb->Vcb->superblock.generation;
         fcb->subvol->root_item.ctime = now;
-    } else if (fcb->type == BTRFS_FT_DIR) {
+    } else if (fcb->type == BTRFS_FT_DIR || fcb->type == BTRFS_FT_REG_FILE) {
         LARGE_INTEGER time;
         struct btrfs_timespec now;
 

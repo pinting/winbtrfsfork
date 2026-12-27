@@ -3600,7 +3600,7 @@ static __inline void debug_create_options(ULONG RequestedOptions) {
 static NTSTATUS get_reparse_block(fcb* fcb, uint8_t** data) {
     NTSTATUS Status;
 
-    if (fcb->type == BTRFS_FT_REG_FILE || fcb->type == BTRFS_FT_SYMLINK) {
+    if (reparse_point_is_data(fcb) || fcb->type == BTRFS_FT_SYMLINK) {
         ULONG size, bytes_read, i;
 
         if (fcb->type == BTRFS_FT_REG_FILE && fcb->inode_item.size < sizeof(ULONG)) {
@@ -3691,7 +3691,7 @@ static NTSTATUS get_reparse_block(fcb* fcb, uint8_t** data) {
                 return Status;
             }
         }
-    } else if (fcb->type == BTRFS_FT_DIR) {
+    } else if (fcb->type == BTRFS_FT_DIR || fcb->type == BTRFS_FT_REG_FILE) {
         if (!fcb->reparse_xattr.Buffer || fcb->reparse_xattr.Length == 0)
             return STATUS_INTERNAL_ERROR;
 

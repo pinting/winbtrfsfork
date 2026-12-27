@@ -1885,6 +1885,12 @@ typedef struct {
 #define FSRTL_ADVANCED_FCB_HEADER_NEW FSRTL_ADVANCED_FCB_HEADER
 #endif
 
+// Whether a file that is a reparse point has it as its data, as WinBtrfs stores it. If the file had data of its own, it's
+// in the xattr that folders have it in.
+static __inline bool reparse_point_is_data(fcb* fcb) {
+    return fcb->type == BTRFS_FT_REG_FILE && !fcb->reparse_xattr.Buffer;
+}
+
 static __inline POPLOCK fcb_oplock(fcb* fcb) {
     if (fcb->Header.Version >= FSRTL_FCB_HEADER_V2)
         return &((FSRTL_ADVANCED_FCB_HEADER_NEW*)&fcb->Header)->Oplock;
