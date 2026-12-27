@@ -240,6 +240,7 @@ image after the test.
 | `49accbc7` | Reading the user and group mappings could go on forever if their registry key was deleted meanwhile. | The loops only ended when there were no more entries, not after other errors. | Code review |
 | `7f562f14` | The volume could hang after a commit that had run out of memory. | The lock of the chunks stayed taken when the free space lists couldn't be merged. | Code review |
 | `852487f2` | A TRIM could stop Windows (bugcheck 0xA or 0xD1) with drivers that read its ranges at DISPATCH_LEVEL. | The ranges were in paged memory. | Code review |
+| `310adf76` | A program that opened a file could be neither killed nor get out of the open while somebody held an oplock on the file and didn't answer. | The wait couldn't be interrupted, and the kernel APC that cancels was kept off. | F37 |
 
 ## Wrong results
 
