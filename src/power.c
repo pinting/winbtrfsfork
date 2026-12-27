@@ -20,6 +20,7 @@
  * its next commit destroys the file system.
  *
  * So volumes are mounted read-only as long as Windows can hibernate. (Not refused: Windows would offer to format them.)
+ * The one that Windows itself runs from isn't: it needs to write there, and has no hibernation file on Btrfs.
  * What was mounted before hibernation was turned on, and what is cached of the others, is dismounted before Windows leaves
  * its working state, and the first access afterwards mounts what's on the disk by then. A driver isn't told whether it's
  * going to be a sleep or a hibernation, but a sleep can turn into one. If Windows can't hibernate, volumes stay mounted, and

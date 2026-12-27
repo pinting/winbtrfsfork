@@ -5252,7 +5252,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     OBJECT_ATTRIBUTES oa;
     device_extension* real_devext;
     KIRQL irql;
-    bool direct_mount = false, mount_begun = false;
+    bool direct_mount = false, mount_begun = false, runs_windows = false;
 
     TRACE("(%p, %p)\n", DeviceObject, Irp);
 
@@ -5451,7 +5451,9 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     }
 
     if (pdode) {
-        if (RtlCompareMemory(&boot_uuid, &pdode->uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE && boot_subvol != 0)
+        runs_windows = RtlCompareMemory(&boot_uuid, &pdode->uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE;
+
+        if (runs_windows && boot_subvol != 0)
             Vcb->options.subvol_id = boot_subvol;
 
         if (pdode->children_loaded < pdode->num_children && (!Vcb->options.allow_degraded || !finished_probing || degraded_wait)) {
@@ -5491,7 +5493,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     if (Vcb->options.readonly)
         Vcb->readonly = true;
 
-    if (!Vcb->readonly && can_hibernate()) { // (see power.c)
+    if (!Vcb->readonly && !runs_windows && can_hibernate()) { // (see power.c)
         WARN("mounting read-only because hibernation or fast startup is on (powercfg /h off turns off both)\n");
         Vcb->readonly = true;
     }
