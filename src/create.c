@@ -4127,7 +4127,8 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
 }
 
 // Tells the holder of an oplock on fcb about Irp, and waits for the answer. No lock is held. If handle, it's only for who
-// has the file open in case it's needed again: they're asked to close it.
+// has the file open in case it's needed again: they're asked to close it. If this fails, the request has been cancelled
+// before there was an answer: it mustn't go on, as the holder may still have changes to write.
 // FsRtl mustn't wait by itself: once a level 1, batch or filter oplock is out of its way, it goes on without its own lock,
 // and Windows crashes if somebody has got another oplock meanwhile. With a completion routine it returns instead.
 NTSTATUS wait_for_oplock(fcb* fcb, PIRP Irp, bool handle) {

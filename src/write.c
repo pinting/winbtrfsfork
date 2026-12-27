@@ -6438,15 +6438,15 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
             if (FileObject->Flags & FO_WRITE_THROUGH && top_level)
                 Status = commit_for_flush(Vcb, false, Irp);
         } else {
-            if (!(Irp->Flags & IRP_PAGING_IO))
-                wait_for_oplock(fcb, Irp, false);
+            Status = Irp->Flags & IRP_PAGING_IO ? STATUS_SUCCESS : wait_for_oplock(fcb, Irp, false);
 
             // Don't offload jobs when doing paging IO - otherwise this can lead to
             // deadlocks in CcCopyWrite.
             if (Irp->Flags & IRP_PAGING_IO)
                 wait = true;
 
-            Status = write_file(Vcb, Irp, wait, false);
+            if (NT_SUCCESS(Status))
+                Status = write_file(Vcb, Irp, wait, false);
         }
     } except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();

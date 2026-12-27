@@ -4453,11 +4453,13 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
             break;
     }
 
-    Status = STATUS_NOT_IMPLEMENTED;
-
     TRACE("set information\n");
 
-    wait_for_oplock(fcb, Irp, false);
+    Status = wait_for_oplock(fcb, Irp, false);
+    if (!NT_SUCCESS(Status))
+        goto end;
+
+    Status = STATUS_NOT_IMPLEMENTED;
 
     switch (IrpSp->Parameters.SetFile.FileInformationClass) {
         case FileAllocationInformation:

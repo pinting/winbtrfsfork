@@ -6250,7 +6250,13 @@ static NTSTATUS __stdcall drv_lock_control(_In_ PDEVICE_OBJECT DeviceObject, _In
 
     fcb = IrpSp->FileObject->FsContext;
 
-    wait_for_oplock(fcb, Irp, false);
+    Status = wait_for_oplock(fcb, Irp, false);
+    if (!NT_SUCCESS(Status)) {
+        Irp->IoStatus.Status = Status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+
+        goto exit;
+    }
 
     Status = FsRtlProcessFileLock(&fcb->lock, Irp, NULL);
 
