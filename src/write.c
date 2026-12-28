@@ -3111,9 +3111,66 @@ void add_extent(_In_ fcb* fcb, _In_ LIST_ENTRY* prevextle, _In_ __drv_aliasesMem
     InsertTailList(&fcb->extents, &newext->list_entry);
 }
 
-static void free_extent(extent* ext) {
-    if (ext->csum)
+// (its checksums only)
+void free_csum(extent* ext) {
+    if (ext->csum_owner) {
+        if (InterlockedDecrement(&ext->csum_owner->refcount) == 0) {
+            ExFreePool(ext->csum_owner->data);
+            ExFreePool(ext->csum_owner);
+        }
+    } else if (ext->csum)
         ExFreePool(ext->csum);
+
+    ext->csum = NULL;
+    ext->csum_owner = NULL;
+}
+
+#define COPIED_CSUM 256
+
+/* Gives newext, a part of ext, its checksums: length bytes from start on. Not a copy, unless it's short. An extent has up
+ * to 128 KB of them. With thousands of holes punched in it, or blocks overwritten, all in one transaction, each of its
+ * remainders had a copy, and memory ran out. Called with the file's lock held exclusively. */
+static NTSTATUS share_csum(extent* ext, extent* newext, ULONG start, ULONG length) {
+    newext->csum = NULL;
+    newext->csum_owner = NULL;
+
+    if (!ext->csum || length == 0)
+        return STATUS_SUCCESS;
+
+    if (length <= COPIED_CSUM) {
+        newext->csum = alloc_patiently(PagedPool, length);
+        if (!newext->csum) {
+            ERR("out of memory\n");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        RtlCopyMemory(newext->csum, (uint8_t*)ext->csum + start, length);
+
+        return STATUS_SUCCESS;
+    }
+
+    if (!ext->csum_owner) {
+        shared_csum* owner = alloc_patiently(PagedPool, sizeof(shared_csum));
+
+        if (!owner) {
+            ERR("out of memory\n");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        owner->refcount = 1;
+        owner->data = ext->csum;
+        ext->csum_owner = owner;
+    }
+
+    InterlockedIncrement(&ext->csum_owner->refcount);
+    newext->csum = (uint8_t*)ext->csum + start;
+    newext->csum_owner = ext->csum_owner;
+
+    return STATUS_SUCCESS;
+}
+
+static void free_extent(extent* ext) {
+    free_csum(ext);
 
     ExFreePool(ext);
 }
@@ -3248,31 +3305,16 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                         newext->ignore = false;
                         newext->inserted = true;
 
-                        if (ext->csum) {
-                            if (ed->compression == BTRFS_COMPRESS_NONE) {
-                                newext->csum = alloc_patiently(PagedPool, (ULONG)((newext->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                if (!newext->csum) {
-                                    ERR("out of memory\n");
-                                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                                    ExFreePool(newext);
-                                    goto end;
-                                }
-
-                                RtlCopyMemory(newext->csum, (uint8_t*)ext->csum + (((end_data - ext->offset) * Vcb->csum_size) >> Vcb->sector_shift),
-                                              (ULONG)((newext->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                            } else {
-                                newext->csum = alloc_patiently(PagedPool, (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                if (!newext->csum) {
-                                    ERR("out of memory\n");
-                                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                                    ExFreePool(newext);
-                                    goto end;
-                                }
-
-                                RtlCopyMemory(newext->csum, ext->csum, (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                            }
+                        if (ed->compression == BTRFS_COMPRESS_NONE) {
+                            Status = share_csum(ext, newext, (ULONG)(((end_data - ext->offset) * Vcb->csum_size) >> Vcb->sector_shift),
+                                                (ULONG)((newext->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
                         } else
-                            newext->csum = NULL;
+                            Status = share_csum(ext, newext, 0, (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
+
+                        if (!NT_SUCCESS(Status)) {
+                            ExFreePool(newext);
+                            goto end;
+                        }
 
                         Status = remove_fcb_extent(fcb, ext, rollback);
                         if (!NT_SUCCESS(Status)) {
@@ -3314,30 +3356,12 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                         newext->ignore = false;
                         newext->inserted = true;
 
-                        if (ext->csum) {
-                            if (ed->compression == BTRFS_COMPRESS_NONE) {
-                                newext->csum = alloc_patiently(PagedPool, (ULONG)((newext->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                if (!newext->csum) {
-                                    ERR("out of memory\n");
-                                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                                    ExFreePool(newext);
-                                    goto end;
-                                }
-
-                                RtlCopyMemory(newext->csum, ext->csum, (ULONG)((newext->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                            } else {
-                                newext->csum = alloc_patiently(PagedPool, (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                if (!newext->csum) {
-                                    ERR("out of memory\n");
-                                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                                    ExFreePool(newext);
-                                    goto end;
-                                }
-
-                                RtlCopyMemory(newext->csum, ext->csum, (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                            }
-                        } else
-                            newext->csum = NULL;
+                        Status = share_csum(ext, newext, 0, (ULONG)(((ed->compression == BTRFS_COMPRESS_NONE ? newext->extent_data.num_bytes : ed->disk_num_bytes) *
+                                                                     Vcb->csum_size) >> Vcb->sector_shift));
+                        if (!NT_SUCCESS(Status)) {
+                            ExFreePool(newext);
+                            goto end;
+                        }
 
                         Status = remove_fcb_extent(fcb, ext, rollback);
                         if (!NT_SUCCESS(Status)) {
@@ -3424,56 +3448,31 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                         newext2->ignore = false;
                         newext2->inserted = true;
 
-                        if (ext->csum) {
-                            if (ed->compression == BTRFS_COMPRESS_NONE) {
-                                newext1->csum = alloc_patiently(PagedPool, (ULONG)((newext1->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                if (!newext1->csum) {
-                                    ERR("out of memory\n");
-                                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                                    ExFreePool(newext1);
-                                    ExFreePool(newext2);
-                                    goto end;
-                                }
+                        if (ed->compression == BTRFS_COMPRESS_NONE) {
+                            Status = share_csum(ext, newext1, 0, (ULONG)((newext1->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
 
-                                newext2->csum = alloc_patiently(PagedPool, (ULONG)((newext2->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                if (!newext2->csum) {
-                                    ERR("out of memory\n");
-                                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                                    ExFreePool(newext1->csum);
-                                    ExFreePool(newext1);
-                                    ExFreePool(newext2);
-                                    goto end;
-                                }
-
-                                RtlCopyMemory(newext1->csum, ext->csum, (ULONG)((newext1->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                RtlCopyMemory(newext2->csum, (uint8_t*)ext->csum + (((end_data - ext->offset) * Vcb->csum_size) >> Vcb->sector_shift),
-                                              (ULONG)((newext2->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                            } else {
-                                newext1->csum = alloc_patiently(PagedPool, (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                if (!newext1->csum) {
-                                    ERR("out of memory\n");
-                                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                                    ExFreePool(newext1);
-                                    ExFreePool(newext2);
-                                    goto end;
-                                }
-
-                                newext2->csum = alloc_patiently(PagedPool, (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                if (!newext2->csum) {
-                                    ERR("out of memory\n");
-                                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                                    ExFreePool(newext1->csum);
-                                    ExFreePool(newext1);
-                                    ExFreePool(newext2);
-                                    goto end;
-                                }
-
-                                RtlCopyMemory(newext1->csum, ext->csum, (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
-                                RtlCopyMemory(newext2->csum, ext->csum, (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
+                            if (NT_SUCCESS(Status)) {
+                                Status = share_csum(ext, newext2, (ULONG)(((end_data - ext->offset) * Vcb->csum_size) >> Vcb->sector_shift),
+                                                    (ULONG)((newext2->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
+                                if (!NT_SUCCESS(Status))
+                                    free_csum(newext1);
                             }
                         } else {
-                            newext1->csum = NULL;
-                            newext2->csum = NULL;
+                            ULONG length = (ULONG)((ed->disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift);
+
+                            Status = share_csum(ext, newext1, 0, length);
+
+                            if (NT_SUCCESS(Status)) {
+                                Status = share_csum(ext, newext2, 0, length);
+                                if (!NT_SUCCESS(Status))
+                                    free_csum(newext1);
+                            }
+                        }
+
+                        if (!NT_SUCCESS(Status)) {
+                            ExFreePool(newext1);
+                            ExFreePool(newext2);
+                            goto end;
                         }
 
                         Status = remove_fcb_extent(fcb, ext, rollback);
@@ -3556,6 +3555,7 @@ NTSTATUS add_extent_to_fcb(_In_ fcb* fcb, _In_ uint64_t offset, _In_reads_bytes_
     ext->unique = unique;
     ext->ignore = false;
     ext->inserted = true;
+    ext->csum_owner = NULL;
     ext->csum = csum;
 
     RtlCopyMemory(&ext->extent_data, ed, edsize);
@@ -4763,9 +4763,12 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
 
             do_calc_job(fcb->Vcb, (uint8_t*)data + ext->offset - start_data, sl, csum);
 
+            newext->csum_owner = NULL;
             newext->csum = csum;
-        } else
+        } else {
+            newext->csum_owner = NULL;
             newext->csum = NULL;
+        }
 
         *written = ed->num_bytes;
 
@@ -4778,8 +4781,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         if (rollback) {
             Status = add_insert_extent_rollback(rollback, fcb, newext);
             if (!NT_SUCCESS(Status)) {
-                if (newext->csum)
-                    ExFreePool(newext->csum);
+                free_csum(newext);
 
                 ExFreePool(newext);
                 return Status;
@@ -4839,9 +4841,12 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
 
             do_calc_job(fcb->Vcb, (uint8_t*)data + ext->offset - start_data, sl, csum);
 
+            newext1->csum_owner = NULL;
             newext1->csum = csum;
-        } else
+        } else {
+            newext1->csum_owner = NULL;
             newext1->csum = NULL;
+        }
 
         *written = end_data - ext->offset;
 
@@ -4854,8 +4859,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         if (rollback) {
             Status = add_insert_extent_rollback(rollback, fcb, newext1);
             if (!NT_SUCCESS(Status)) {
-                if (newext1->csum)
-                    ExFreePool(newext1->csum);
+                free_csum(newext1);
 
                 ExFreePool(newext1);
                 ExFreePool(newext2);
@@ -4870,6 +4874,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         newext2->unique = ext->unique;
         newext2->ignore = false;
         newext2->inserted = true;
+        newext2->csum_owner = NULL;
         newext2->csum = NULL;
 
         if (rollback) {
@@ -4948,9 +4953,12 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
 
             do_calc_job(fcb->Vcb, data, sl, csum);
 
+            newext2->csum_owner = NULL;
             newext2->csum = csum;
-        } else
+        } else {
+            newext2->csum_owner = NULL;
             newext2->csum = NULL;
+        }
 
         *written = newext2->extent_data.num_bytes;
 
@@ -4959,6 +4967,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         newext1->unique = ext->unique;
         newext1->ignore = false;
         newext1->inserted = true;
+        newext1->csum_owner = NULL;
         newext1->csum = NULL;
 
         if (rollback) {
@@ -4966,8 +4975,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
             if (!NT_SUCCESS(Status)) {
                 ExFreePool(newext1);
 
-                if (newext2->csum)
-                    ExFreePool(newext2->csum);
+                free_csum(newext2);
 
                 ExFreePool(newext2);
                 return Status;
@@ -4985,8 +4993,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         if (rollback) {
             Status = add_insert_extent_rollback(rollback, fcb, newext2);
             if (!NT_SUCCESS(Status)) {
-                if (newext2->csum)
-                    ExFreePool(newext2->csum);
+                free_csum(newext2);
 
                 ExFreePool(newext2);
                 return Status;
@@ -5073,9 +5080,12 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
 
             do_calc_job(fcb->Vcb, data, sl, csum);
 
+            newext2->csum_owner = NULL;
             newext2->csum = csum;
-        } else
+        } else {
+            newext2->csum_owner = NULL;
             newext2->csum = NULL;
+        }
 
         *written = end_data - start_data;
 
@@ -5084,6 +5094,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         newext1->unique = ext->unique;
         newext1->ignore = false;
         newext1->inserted = true;
+        newext1->csum_owner = NULL;
         newext1->csum = NULL;
 
         if (rollback) {
@@ -5091,8 +5102,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
             if (!NT_SUCCESS(Status)) {
                 ExFreePool(newext1);
 
-                if (newext2->csum)
-                    ExFreePool(newext2->csum);
+                free_csum(newext2);
 
                 ExFreePool(newext2);
                 ExFreePool(newext3);
@@ -5111,8 +5121,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         if (rollback) {
             Status = add_insert_extent_rollback(rollback, fcb, newext2);
             if (!NT_SUCCESS(Status)) {
-                if (newext2->csum)
-                    ExFreePool(newext2->csum);
+                free_csum(newext2);
 
                 ExFreePool(newext2);
                 ExFreePool(newext3);
@@ -5127,6 +5136,7 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         newext3->unique = ext->unique;
         newext3->ignore = false;
         newext3->inserted = true;
+        newext3->csum_owner = NULL;
         newext3->csum = NULL;
 
         if (rollback) {

@@ -565,6 +565,7 @@ static NTSTATUS duplicate_fcb(fcb* oldfcb, fcb** pfcb) {
 
                 len = (len * Vcb->csum_size) >> Vcb->sector_shift;
 
+                ext2->csum_owner = NULL;
                 ext2->csum = ExAllocatePoolWithTag(PagedPool, len, ALLOC_TAG);
                 if (!ext2->csum) {
                     ERR("out of memory\n");
@@ -573,8 +574,10 @@ static NTSTATUS duplicate_fcb(fcb* oldfcb, fcb** pfcb) {
                 }
 
                 RtlCopyMemory(ext2->csum, ext->csum, len);
-            } else
+            } else {
+                ext2->csum_owner = NULL;
                 ext2->csum = NULL;
+            }
 
             InsertTailList(&fcb->extents, &ext2->list_entry);
         }

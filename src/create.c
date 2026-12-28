@@ -1229,6 +1229,7 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
             ext->unique = unique;
             ext->ignore = false;
             ext->inserted = false;
+            ext->csum_owner = NULL;
             ext->csum = NULL;
 
             InsertTailList(&fcb->extents, &ext->list_entry);
@@ -3738,6 +3739,7 @@ static NTSTATUS fcb_load_csums(_Requires_lock_held_(_Curr_->tree_lock) device_ex
 
             len = (ext->extent_data.compression == BTRFS_COMPRESS_NONE ? ext->extent_data.num_bytes : ext->extent_data.disk_num_bytes) >> Vcb->sector_shift;
 
+            ext->csum_owner = NULL;
             ext->csum = ExAllocatePoolWithTag(NonPagedPool, (ULONG)(len * Vcb->csum_size), ALLOC_TAG);
             if (!ext->csum) {
                 ERR("out of memory\n");
@@ -3762,10 +3764,7 @@ fail:
     for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
-        if (ext->csum) {
-            ExFreePool(ext->csum);
-            ext->csum = NULL;
-        }
+        free_csum(ext);
     }
 
     return Status;

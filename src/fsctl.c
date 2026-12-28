@@ -4056,6 +4056,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
                     if (ext->csum) {
                         if (ext->extent_data.compression == BTRFS_COMPRESS_NONE) {
+                            ext2->csum_owner = NULL;
                             ext2->csum = ExAllocatePoolWithTag(PagedPool, (ULONG)((ext2->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift), ALLOC_TAG);
                             if (!ext2->csum) {
                                 ERR("out of memory\n");
@@ -4067,6 +4068,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
                             RtlCopyMemory(ext2->csum, (uint8_t*)ext->csum + (((ext2->extent_data.offset - ext->extent_data.offset) * Vcb->csum_size) >> Vcb->sector_shift),
                                           (ULONG)((ext2->extent_data.num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
                         } else {
+                            ext2->csum_owner = NULL;
                             ext2->csum = ExAllocatePoolWithTag(PagedPool, (ULONG)((ext2->extent_data.disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift), ALLOC_TAG);
                             if (!ext2->csum) {
                                 ERR("out of memory\n");
@@ -4077,8 +4079,10 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
                             RtlCopyMemory(ext2->csum, ext->csum, (ULONG)((ext->extent_data.disk_num_bytes * Vcb->csum_size) >> Vcb->sector_shift));
                         }
-                    } else
+                    } else {
+                        ext2->csum_owner = NULL;
                         ext2->csum = NULL;
+                    }
 
                     InsertTailList(&newexts, &ext2->list_entry);
 

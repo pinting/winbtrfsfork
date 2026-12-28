@@ -2012,8 +2012,7 @@ void reap_fcb(fcb* fcb) {
         LIST_ENTRY* le = RemoveHeadList(&fcb->extents);
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
-        if (ext->csum)
-            ExFreePool(ext->csum);
+        free_csum(ext);
 
         ExFreePool(ext);
     }

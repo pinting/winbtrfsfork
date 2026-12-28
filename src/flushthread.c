@@ -5262,7 +5262,8 @@ static NTSTATUS join_extents(fcb* fcb, PIRP Irp) {
 
         if (csum) {
             RtlCopyMemory(csum, ext->csum, (SIZE_T)(ed->num_bytes >> Vcb->sector_shift) * Vcb->csum_size);
-            ExFreePool(ext->csum);
+            free_csum(ext);
+            ext->csum_owner = NULL;
             ext->csum = csum;
         }
 
@@ -5277,8 +5278,7 @@ static NTSTATUS join_extents(fcb* fcb, PIRP Irp) {
             ed->num_bytes += next->extent_data.num_bytes;
             RemoveEntryList(&next->list_entry);
 
-            if (next->csum)
-                ExFreePool(next->csum);
+            free_csum(next);
 
             ExFreePool(next);
         }
@@ -5381,8 +5381,7 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
             if (ext->ignore) {
                 RemoveEntryList(&ext->list_entry);
 
-                if (ext->csum)
-                    ExFreePool(ext->csum);
+                free_csum(ext);
 
                 ExFreePool(ext);
             }

@@ -206,6 +206,11 @@ typedef struct _fcb_nonpaged {
 
 struct _root;
 
+typedef struct { // checksums that several extents have, see share_csum
+    LONG refcount;
+    void* data;
+} shared_csum;
+
 typedef struct {
     uint64_t offset;
     uint16_t datalen;
@@ -213,6 +218,7 @@ typedef struct {
     bool ignore;
     bool inserted;
     void* csum;
+    shared_csum* csum_owner; // what csum points into, or NULL: then it's the extent's own
 
     LIST_ENTRY list_entry;
 
@@ -1534,6 +1540,7 @@ NTSTATUS alloc_grown_part(fcb* fcb, PIRP Irp) __attribute__((nonnull(1)));
 void note_data_allocation(device_extension* Vcb, uint64_t length) __attribute__((nonnull(1)));
 void note_commit(device_extension* Vcb) __attribute__((nonnull(1)));
 LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) __attribute__((nonnull(1)));
+void free_csum(extent* ext);
 void drop_extent_index(fcb* fcb) __attribute__((nonnull(1)));
 void drop_tree_marks(tree* t) __attribute__((nonnull(1)));
 uint64_t data_space_to_use(device_extension* Vcb) __attribute__((nonnull(1)));
