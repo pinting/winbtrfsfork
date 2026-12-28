@@ -3702,6 +3702,7 @@ static NTSTATUS try_tree_amalgamate(device_extension* Vcb, tree* t, bool* done,
             par = par->parent;
         }
 
+        drop_tree_marks(next_tree->parent);
         RemoveEntryList(&nextparitem->list_entry);
         ExFreePool(next_tree->paritem);
         next_tree->paritem = NULL;
@@ -3988,6 +3989,7 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
                             t->parent->size -= sizeof(struct btrfs_key_ptr);
                         }
 
+                        drop_tree_marks(t->parent);
                         RemoveEntryList(&t->paritem->list_entry);
                         ExFreePool(t->paritem);
                         t->paritem = NULL;

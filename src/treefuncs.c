@@ -497,8 +497,9 @@ NTSTATUS skip_to_difference(device_extension* Vcb, traverse_ptr* tp, traverse_pt
 /* A leaf is only split at the end of a commit, and until then holds everything that was put into it, and all that was
  * deleted: a hundred thousand items, after enough random writes, each found by going through those before it. So a leaf
  * that has become long is given marks: every so many items a pointer to one, among which can be searched by halves.
+ * Nodes above the leaves have some hundred items, and get them too.
  * They're only made and changed with tree_lock held exclusively, as is always so when items are added. Items are only
- * taken out of a leaf where trees are split and joined, which drops the marks. */
+ * taken out of a tree where trees are split, joined and removed, which drops the marks. */
 #define TREE_MARK_EVERY 64
 
 void drop_tree_marks(tree* t) {
@@ -577,7 +578,7 @@ static NTSTATUS find_item_in_tree(device_extension* Vcb, tree* t, traverse_ptr* 
         cmp = keycmp(key2, td->key);
 
         if (cmp == 1) {
-            if (++steps > TREE_MARK_EVERY && t->header.level == 0 && marking) {
+            if (++steps > TREE_MARK_EVERY && marking) {
                 marking = ExIsResourceAcquiredExclusiveLite(&Vcb->tree_lock) && add_tree_mark(t, mark, td);
                 mark++;
                 steps = 0;
