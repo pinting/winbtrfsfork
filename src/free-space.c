@@ -1317,7 +1317,7 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
             return STATUS_INTERNAL_ERROR;
         }
 
-        tp.tree->write = true;
+        set_tree_dirty(tp.tree);
 
         // remove existing extents
 
@@ -1410,7 +1410,7 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
                 return STATUS_INTERNAL_ERROR;
             }
 
-            tp.tree->write = true;
+            set_tree_dirty(tp.tree);
         }
 
         searchkey.objectid = BTRFS_FREE_SPACE_OBJECTID;
@@ -1433,7 +1433,7 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
             return STATUS_INTERNAL_ERROR;
         }
 
-        tp.tree->write = true;
+        set_tree_dirty(tp.tree);
     }
 
     // FIXME - reduce inode allocation if cache is shrinking. Make sure to avoid infinite write loops
@@ -1982,7 +1982,7 @@ static bool should_write_fst_bitmaps(device_extension* Vcb, chunk* c,
 }
 
 static void mark_tree_for_writing_in_place(device_extension* Vcb, tree* t) {
-    t->write = true;
+    set_tree_dirty(t);
 
     while (t) {
         if (t->paritem && t->paritem->ignore) {

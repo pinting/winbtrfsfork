@@ -3402,15 +3402,16 @@ void __stdcall balance_thread(void* context) {
             if (Vcb->need_write) {
                 Status = do_write(Vcb, NULL);
 
-                free_trees(Vcb);
-
                 if (!NT_SUCCESS(Status)) {
                     ERR("do_write returned %08lx\n", Status);
                     Vcb->balance.status = Status;
+                    free_trees(Vcb);
                     ExReleaseResourceLite(&Vcb->tree_lock);
                     goto end;
                 }
             }
+
+            free_trees(Vcb); // (also what an earlier commit has kept)
 
             ExReleaseResourceLite(&Vcb->tree_lock);
         }

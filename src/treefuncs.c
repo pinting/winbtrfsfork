@@ -82,6 +82,7 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
     t->write = false;
     t->uniqueness_determined = false;
     t->own_data = false;
+    t->used = true;
 
     InitializeListHead(&t->itemlist);
     t->marks = NULL;
@@ -328,6 +329,9 @@ void free_tree(tree* t) {
     }
 
     RemoveEntryList(&t->list_entry);
+
+    if (t->write)
+        RemoveEntryList(&t->list_entry_dirty);
 
     if (r)
         r->treeholder.tree = NULL;
@@ -639,6 +643,9 @@ static NTSTATUS find_item_in_tree(device_extension* Vcb, tree* t, traverse_ptr* 
             tp->tree = t;
             tp->item = td;
         }
+
+        if (!t->used)
+            t->used = true;
 
         return STATUS_SUCCESS;
     } else {
@@ -1002,6 +1009,87 @@ void free_trees(device_extension* Vcb) {
     reap_fcbs(Vcb);
 }
 
+// After a commit: what has been deleted from the node isn't in the block that was written either.
+void drop_ignored_items(tree* t) {
+    LIST_ENTRY* le = t->itemlist.Flink;
+    bool found = false;
+
+    while (le != &t->itemlist) {
+        tree_data* td = CONTAINING_RECORD(le, tree_data, list_entry);
+
+        le = le->Flink;
+
+        if (!td->ignore || (t->header.level > 0 && td->treeholder.tree))
+            continue;
+
+        if (!found) {
+            drop_tree_marks(t);
+            found = true;
+        }
+
+        RemoveEntryList(&td->list_entry);
+
+        if (t->header.level == 0 && td->data && td->inserted)
+            ExFreePool(td->data);
+
+        ExFreeToPagedLookasideList(&t->Vcb->tree_data_lookaside, td);
+    }
+}
+
+/* What's kept of the trees between two commits: a leaf takes some 30 KB, so this is at most 1/128 of the memory. */
+static ULONG max_kept_leaves() {
+    ULONG pages = SharedUserData->NumberOfPhysicalPages;
+
+    return min(max(pages / 1024, 256), 8192);
+}
+
+/* Frees what isn't needed any more after a commit: files that nobody has open, and leaves of the trees if there are too
+ * many, first those that nobody has looked at for some time. The rest is there for the next commit, which would have to
+ * read it again: one that writes a single file goes through some twenty blocks of six trees.
+ *
+ * Where trees are changed behind the back of those in memory, as by a balance, free_trees has to be used instead. */
+__attribute__((nonnull(1)))
+void trim_memory(device_extension* Vcb) {
+    ULONG leaves = 0, max_leaves = max_kept_leaves();
+
+    if (Vcb->balance.thread || Vcb->rolled_back) {
+        free_trees(Vcb);
+        return;
+    }
+
+    for (LIST_ENTRY* le = Vcb->trees.Flink; le != &Vcb->trees; le = le->Flink) {
+        tree* t = CONTAINING_RECORD(le, tree, list_entry);
+
+        t->uniqueness_determined = false; // the next transaction may find it different
+
+        if (t->header.level == 0)
+            leaves++;
+    }
+
+    for (unsigned int round = 0; round < 2 && leaves > max_leaves; round++) {
+        LIST_ENTRY* le = Vcb->trees.Flink;
+
+        while (le != &Vcb->trees && leaves > max_leaves) {
+            tree* t = CONTAINING_RECORD(le, tree, list_entry);
+
+            le = le->Flink;
+
+            if (t->header.level > 0 || t->write)
+                continue;
+
+            if (t->used)
+                t->used = false;
+            else {
+                free_tree(t);
+                leaves--;
+            }
+        }
+    }
+
+    reap_filerefs(Vcb);
+    reap_fcbs(Vcb);
+}
+
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(suppress: 28194)
@@ -1109,7 +1197,7 @@ NTSTATUS insert_tree_item(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock)
     tp.tree->size += size + sizeof(struct btrfs_item);
 
     if (!tp.tree->write) {
-        tp.tree->write = true;
+        set_tree_dirty(tp.tree);
         Vcb->need_write = true;
     }
 
@@ -1152,7 +1240,7 @@ NTSTATUS delete_tree_item(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock)
     tp->item->ignore = true;
 
     if (!tp->tree->write) {
-        tp->tree->write = true;
+        set_tree_dirty(tp->tree);
         Vcb->need_write = true;
     }
 
@@ -1807,7 +1895,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
 
                                 t->header.nritems++;
                                 t->size += newlen + sizeof(struct btrfs_item);
-                                t->write = true;
+                                set_tree_dirty(t);
                             }
 
                             break;
@@ -1894,7 +1982,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
 
                                 t->header.nritems++;
                                 t->size += newlen + sizeof(struct btrfs_item);
-                                t->write = true;
+                                set_tree_dirty(t);
                             }
 
                             break;
@@ -1992,7 +2080,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
 
                                 t->header.nritems++;
                                 t->size += newlen + sizeof(struct btrfs_item);
-                                t->write = true;
+                                set_tree_dirty(t);
                             }
 
                             break;
@@ -2063,7 +2151,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
 
                                 t->header.nritems++;
                                 t->size += newlen + sizeof(struct btrfs_item);
-                                t->write = true;
+                                set_tree_dirty(t);
                             }
 
                             break;
@@ -2096,7 +2184,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
 
             t->header.nritems--;
             t->size -= sizeof(struct btrfs_item) + td->size;
-            t->write = true;
+            set_tree_dirty(t);
         }
 
         if (newtd) {
@@ -2151,7 +2239,7 @@ static void delete_changed_item(device_extension* Vcb, tree* t, tree_data* td, L
     td->ignore = true;
     t->header.nritems--;
     t->size -= td->size + sizeof(struct btrfs_item);
-    t->write = true;
+    set_tree_dirty(t);
 }
 
 /* By key, and what's done to the same key by the kind of operation: deletions come first. */
@@ -2278,7 +2366,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                     tp.item->ignore = true;
                     tp.tree->header.nritems--;
                     tp.tree->size -= tp.item->size + sizeof(struct btrfs_item);
-                    tp.tree->write = true;
+                    set_tree_dirty(tp.tree);
                 }
 
                 le2 = tp.item->list_entry.Flink;
@@ -2290,7 +2378,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                             td->ignore = true;
                             tp.tree->header.nritems--;
                             tp.tree->size -= td->size + sizeof(struct btrfs_item);
-                            tp.tree->write = true;
+                            set_tree_dirty(tp.tree);
                         }
                     } else {
                         ended = true;
@@ -2321,7 +2409,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                                 td->ignore = true;
                                 tp.tree->header.nritems--;
                                 tp.tree->size -= td->size + sizeof(struct btrfs_item);
-                                tp.tree->write = true;
+                                set_tree_dirty(tp.tree);
                             }
                         } else {
                             ended = true;
@@ -2412,7 +2500,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                     tp.item->ignore = true;
                     tp.tree->header.nritems--;
                     tp.tree->size -= tp.item->size + sizeof(struct btrfs_item);
-                    tp.tree->write = true;
+                    set_tree_dirty(tp.tree);
                 }
 
                 le2 = tp.item->list_entry.Flink;
@@ -2424,7 +2512,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                             td->ignore = true;
                             tp.tree->header.nritems--;
                             tp.tree->size -= td->size + sizeof(struct btrfs_item);
-                            tp.tree->write = true;
+                            set_tree_dirty(tp.tree);
                         }
                     } else {
                         ended = true;
@@ -2455,7 +2543,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                                 td->ignore = true;
                                 tp.tree->header.nritems--;
                                 tp.tree->size -= td->size + sizeof(struct btrfs_item);
-                                tp.tree->write = true;
+                                set_tree_dirty(tp.tree);
                             }
                         } else {
                             ended = true;
@@ -2533,7 +2621,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
             if (!ignore && td) {
                 tp.tree->header.nritems++;
                 tp.tree->size += bi->datalen + sizeof(struct btrfs_item);
-                tp.tree->write = true;
+                set_tree_dirty(tp.tree);
 
                 listhead = td;
             } else
@@ -2630,7 +2718,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                         if (!ignore) {
                             tp.tree->header.nritems++;
                             tp.tree->size += bi2->datalen + sizeof(struct btrfs_item);
-                            tp.tree->write = true; // (the first item may not have changed anything)
+                            set_tree_dirty(tp.tree); // (the first item may not have changed anything)
 
                             listhead = td;
                         }

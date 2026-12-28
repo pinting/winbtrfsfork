@@ -457,6 +457,7 @@ typedef struct _tree {
     struct _root* root;
     LIST_ENTRY itemlist;
     LIST_ENTRY list_entry;
+    LIST_ENTRY list_entry_dirty; // in Vcb->dirty_trees, if write is set
     LIST_ENTRY list_entry_hash;
     uint64_t new_address;
     bool has_new_address;
@@ -464,6 +465,7 @@ typedef struct _tree {
     bool write;
     bool is_unique;
     bool uniqueness_determined;
+    bool used; // since trim_memory looked last
     bool own_data; // no item of this leaf has its data in buf (which it may still have)
     uint8_t* buf;
     struct _tree_data** marks; // some of the items of a long leaf, in order: see find_item_in_tree
@@ -861,6 +863,7 @@ typedef struct _device_extension {
     LIST_ENTRY dropped_chunks; // by the commit in progress
     bool rolled_back; // a commit failed: the trees are the last one's, see roll_back
     LIST_ENTRY trees;
+    LIST_ENTRY dirty_trees; // those the next commit writes
     LIST_ENTRY trees_hash;
     LIST_ENTRY* trees_ptrs[256];
     FAST_MUTEX trees_list_mutex;
@@ -923,6 +926,14 @@ typedef struct _device_extension {
         uint32_t num_blocks;
     } log;
 } device_extension;
+
+// The next commit has to write this node. Called with tree_lock held exclusively.
+static __inline void set_tree_dirty(tree* t) {
+    if (!t->write) {
+        t->write = true;
+        InsertTailList(&t->Vcb->dirty_trees, &t->list_entry_dirty);
+    }
+}
 
 typedef struct {
     uint32_t type;
@@ -1473,6 +1484,8 @@ NTSTATUS do_load_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, 
 void clear_rollback(LIST_ENTRY* rollback) __attribute__((nonnull(1)));
 void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) __attribute__((nonnull(1,2)));
 void free_trees_root(device_extension* Vcb, root* r) __attribute__((nonnull(1,2)));
+void trim_memory(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb);
+void drop_ignored_items(_In_ tree* t);
 int compare_batch_items(_In_ const batch_item* a, _In_ const batch_item* b);
 NTSTATUS commit_batch_list(_Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb,
                            LIST_ENTRY* batchlist, PIRP Irp) __attribute__((nonnull(1,2)));

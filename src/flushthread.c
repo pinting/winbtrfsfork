@@ -623,9 +623,9 @@ static bool trees_consistent(device_extension* Vcb) {
     ULONG maxsize = Vcb->superblock.nodesize - sizeof(struct btrfs_header);
     LIST_ENTRY* le;
 
-    le = Vcb->trees.Flink;
-    while (le != &Vcb->trees) {
-        tree* t = CONTAINING_RECORD(le, tree, list_entry);
+    le = Vcb->dirty_trees.Flink;
+    while (le != &Vcb->dirty_trees) {
+        tree* t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
         if (t->write) {
             if (t->header.nritems == 0 && t->parent) {
@@ -665,9 +665,9 @@ static NTSTATUS add_parents(device_extension* Vcb, PIRP Irp) {
 
         TRACE("level = %lu\n", level);
 
-        le = Vcb->trees.Flink;
-        while (le != &Vcb->trees) {
-            tree* t = CONTAINING_RECORD(le, tree, list_entry);
+        le = Vcb->dirty_trees.Flink;
+        while (le != &Vcb->dirty_trees) {
+            tree* t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
             if (t->write && t->header.level == level) {
                 TRACE("tree %p: root = %I64x, level = %x, parent = %p\n", t, t->header.owner, t->header.level, t->parent);
@@ -678,7 +678,7 @@ static NTSTATUS add_parents(device_extension* Vcb, PIRP Irp) {
                     if (!t->parent->write)
                         TRACE("adding tree %p (level %x)\n", t->parent, t->header.level);
 
-                    t->parent->write = true;
+                    set_tree_dirty(t->parent);
                 } else if (t->root != Vcb->root_root && t->root != Vcb->chunk_root) {
                     struct btrfs_key searchkey;
                     traverse_ptr tp;
@@ -726,7 +726,7 @@ static NTSTATUS add_parents(device_extension* Vcb, PIRP Irp) {
 
                     tree* t2 = tp.tree;
                     while (t2) {
-                        t2->write = true;
+                        set_tree_dirty(t2);
 
                         t2 = t2->parent;
                     }
@@ -746,7 +746,7 @@ static NTSTATUS add_parents(device_extension* Vcb, PIRP Irp) {
 static void add_parents_to_cache(tree* t) {
     while (t->parent) {
         t = t->parent;
-        t->write = true;
+        set_tree_dirty(t);
     }
 }
 
@@ -1598,9 +1598,9 @@ static NTSTATUS allocate_tree_extents(device_extension* Vcb, PIRP Irp) {
 
     TRACE("(%p)\n", Vcb);
 
-    le = Vcb->trees.Flink;
-    while (le != &Vcb->trees) {
-        tree* t = CONTAINING_RECORD(le, tree, list_entry);
+    le = Vcb->dirty_trees.Flink;
+    while (le != &Vcb->dirty_trees) {
+        tree* t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
         if (t->write && !t->has_new_address) {
             chunk* c;
@@ -1658,9 +1658,9 @@ static NTSTATUS allocate_tree_extents(device_extension* Vcb, PIRP Irp) {
 
     level = max_level;
     do {
-        le = Vcb->trees.Flink;
-        while (le != &Vcb->trees) {
-            tree* t = CONTAINING_RECORD(le, tree, list_entry);
+        le = Vcb->dirty_trees.Flink;
+        while (le != &Vcb->dirty_trees) {
+            tree* t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
             if (t->write && !t->updated_extents && t->has_address && t->header.level == level) {
                 Status = update_tree_extents(Vcb, t, Irp);
@@ -1688,9 +1688,9 @@ static NTSTATUS update_root_root(device_extension* Vcb, bool no_cache, PIRP Irp)
 
     TRACE("(%p)\n", Vcb);
 
-    le = Vcb->trees.Flink;
-    while (le != &Vcb->trees) {
-        tree* t = CONTAINING_RECORD(le, tree, list_entry);
+    le = Vcb->dirty_trees.Flink;
+    while (le != &Vcb->dirty_trees) {
+        tree* t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
         if (t->write && !t->parent) {
             if (t->root != Vcb->root_root && t->root != Vcb->chunk_root) {
@@ -2048,9 +2048,9 @@ static NTSTATUS write_trees(device_extension* Vcb, PIRP Irp) {
 
         TRACE("level = %lu\n", level);
 
-        le = Vcb->trees.Flink;
-        while (le != &Vcb->trees) {
-            tree* t = CONTAINING_RECORD(le, tree, list_entry);
+        le = Vcb->dirty_trees.Flink;
+        while (le != &Vcb->dirty_trees) {
+            tree* t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
             if (t->write && t->header.level == level) {
                 struct btrfs_key firstitem = {0, 0, 0}, searchkey; // (an empty tree has none)
@@ -2120,9 +2120,9 @@ static NTSTATUS write_trees(device_extension* Vcb, PIRP Irp) {
 
     TRACE("allocated tree extents\n");
 
-    le = Vcb->trees.Flink;
-    while (le != &Vcb->trees) {
-        tree* t = CONTAINING_RECORD(le, tree, list_entry);
+    le = Vcb->dirty_trees.Flink;
+    while (le != &Vcb->dirty_trees) {
+        tree* t = CONTAINING_RECORD(le, tree, list_entry_dirty);
         LIST_ENTRY* le2;
 #ifdef DEBUG_PARANOID
         uint32_t num_items = 0, size = 0;
@@ -2618,9 +2618,9 @@ static NTSTATUS write_superblocks(device_extension* Vcb, PIRP Irp) {
 
     TRACE("(%p)\n", Vcb);
 
-    le = Vcb->trees.Flink;
-    while (le != &Vcb->trees) {
-        tree* t = CONTAINING_RECORD(le, tree, list_entry);
+    le = Vcb->dirty_trees.Flink;
+    while (le != &Vcb->dirty_trees) {
+        tree* t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
         if (t->write && !t->parent) {
             if (t->root == Vcb->root_root) {
@@ -3285,9 +3285,11 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
     nt->size = t->size - size;
     t->size = size;
     t->header.nritems = numitems;
-    nt->write = true;
+    nt->write = false;
+    nt->used = true;
 
     InsertTailList(&Vcb->trees, &nt->list_entry);
+    set_tree_dirty(nt);
 
     if (nt->header.level > 0) {
         LIST_ENTRY* le = nt->itemlist.Flink;
@@ -3392,6 +3394,8 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
     pt->uniqueness_determined = true;
     pt->is_unique = true;
     pt->own_data = true;
+    pt->write = false;
+    pt->used = true;
     pt->list_entry_hash.Flink = NULL;
     pt->buf = NULL;
     InitializeListHead(&pt->itemlist);
@@ -3430,7 +3434,7 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
     InsertTailList(&pt->itemlist, &td->list_entry);
     nt->paritem = td;
 
-    pt->write = true;
+    set_tree_dirty(pt);
 
     t->root->treeholder.tree = pt;
 
@@ -3689,7 +3693,7 @@ static NTSTATUS try_tree_amalgamate(device_extension* Vcb, tree* t, bool* done,
 
         par = next_tree->parent;
         while (par) {
-            par->write = true;
+            set_tree_dirty(par);
             par = par->parent;
         }
 
@@ -3780,7 +3784,7 @@ static NTSTATUS try_tree_amalgamate(device_extension* Vcb, tree* t, bool* done,
 
         par = next_tree;
         while (par) {
-            par->write = true;
+            set_tree_dirty(par);
             par = par->parent;
         }
 
@@ -3931,10 +3935,10 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
 
         TRACE("doing level %lu\n", level);
 
-        le = Vcb->trees.Flink;
+        le = Vcb->dirty_trees.Flink;
 
-        while (le != &Vcb->trees) {
-            t = CONTAINING_RECORD(le, tree, list_entry);
+        while (le != &Vcb->dirty_trees) {
+            t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
             nextle = le->Flink;
 
@@ -4013,6 +4017,8 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
                         ERR("split_tree returned %08lx\n", Status);
                         return Status;
                     }
+
+                    nextle = le->Flink; // the rest is a new node, which may need the same
                 }
             }
 
@@ -4033,10 +4039,10 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
     for (level = 0; level <= max_level; level++) {
         LIST_ENTRY* le;
 
-        le = Vcb->trees.Flink;
+        le = Vcb->dirty_trees.Flink;
 
-        while (le != &Vcb->trees) {
-            t = CONTAINING_RECORD(le, tree, list_entry);
+        while (le != &Vcb->dirty_trees) {
+            t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
             if (t->write && t->header.level == level && t->header.nritems > 0 && t->parent &&
                 ((t->size < min_size && t->root->id != BTRFS_FREE_SPACE_TREE_OBJECTID) || (t->size < min_size_fst && t->root->id == BTRFS_FREE_SPACE_TREE_OBJECTID)) &&
@@ -4063,10 +4069,10 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
         for (level = max_level; level > 0; level--) {
             LIST_ENTRY *le, *nextle;
 
-            le = Vcb->trees.Flink;
-            while (le != &Vcb->trees) {
+            le = Vcb->dirty_trees.Flink;
+            while (le != &Vcb->dirty_trees) {
                 nextle = le->Flink;
-                t = CONTAINING_RECORD(le, tree, list_entry);
+                t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
                 if (t->write && t->header.level == level) {
                     // (one without a new address has just become the root: allocate_tree_extents has to see it first)
@@ -4116,7 +4122,7 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
 
                         // Also if nothing in it has changed: the ROOT_ITEM is only updated for a tree that's written,
                         // and would go on pointing to the block that has just been freed.
-                        child_tree->write = true;
+                        set_tree_dirty(child_tree);
 
                         t->root->root_item.bytes_used -= Vcb->superblock.nodesize;
 
@@ -6993,7 +6999,7 @@ static NTSTATUS add_root_item_to_cache(device_extension* Vcb, uint64_t root, PIR
             return Status;
         }
     } else {
-        tp.tree->write = true;
+        set_tree_dirty(tp.tree);
     }
 
     return STATUS_SUCCESS;
@@ -8239,7 +8245,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
             return Status;
         }
 
-        Vcb->root_root->treeholder.tree->write = true;
+        set_tree_dirty(Vcb->root_root->treeholder.tree);
     }
 
     // make sure we always update the extent tree
@@ -8465,13 +8471,14 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
     Status = STATUS_SUCCESS;
 
-    le = Vcb->trees.Flink;
-    while (le != &Vcb->trees) {
-        tree* t = CONTAINING_RECORD(le, tree, list_entry);
+    // The nodes stay in memory (see trim_memory), as if they had just been read.
+    while (!IsListEmpty(&Vcb->dirty_trees)) {
+        tree* t = CONTAINING_RECORD(RemoveHeadList(&Vcb->dirty_trees), tree, list_entry_dirty);
 
         t->write = false;
-
-        le = le->Flink;
+        t->has_new_address = false;
+        t->updated_extents = false;
+        drop_ignored_items(t);
     }
 
     Vcb->need_write = false;
@@ -8551,7 +8558,7 @@ static void do_flush(device_extension* Vcb) {
     else
         Status = STATUS_SUCCESS;
 
-    free_trees(Vcb);
+    trim_memory(Vcb);
 
     if (!NT_SUCCESS(Status))
         ERR("do_write returned %08lx\n", Status);

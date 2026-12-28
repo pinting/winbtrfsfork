@@ -666,7 +666,7 @@ NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, bool whole_volume, PI
             if (!NT_SUCCESS(Status))
                 ERR("do_write returned %08lx\n", Status);
 
-            free_trees(Vcb);
+            trim_memory(Vcb);
         }
     } else if (Vcb->readonly && Vcb->need_write) // a commit has failed: what it was to write is lost
         Status = STATUS_MEDIA_WRITE_PROTECTED;
@@ -1491,6 +1491,8 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
         t->is_unique = true;
         t->uniqueness_determined = true;
         t->own_data = true;
+        t->write = false;
+        t->used = true;
         t->buf = NULL;
 
         r->treeholder.tree = t;
@@ -1524,7 +1526,7 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
         InsertTailList(&Vcb->trees, &t->list_entry);
         t->list_entry_hash.Flink = NULL;
 
-        t->write = true;
+        set_tree_dirty(t);
         Vcb->need_write = true;
     }
 
@@ -2483,6 +2485,7 @@ static void init_volume(_Out_ device_extension* Vcb) {
     InitializeListHead(&Vcb->dropped_chunks);
     init_log(Vcb);
     InitializeListHead(&Vcb->trees);
+    InitializeListHead(&Vcb->dirty_trees);
     InitializeListHead(&Vcb->trees_hash);
     InitializeListHead(&Vcb->all_fcbs);
     InitializeListHead(&Vcb->unused_fcbs);

@@ -487,7 +487,7 @@ static void commit_for_space(device_extension* Vcb, PIRP Irp) {
         if (!NT_SUCCESS(Status))
             ERR("do_write returned %08lx\n", Status);
 
-        free_trees(Vcb);
+        trim_memory(Vcb);
     }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
