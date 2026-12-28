@@ -175,8 +175,6 @@ fcb* create_fcb(device_extension* Vcb, POOL_TYPE pool_type) {
     InitializeListHead(&fcb->xattrs);
 
     InitializeListHead(&fcb->dir_children_index);
-    InitializeListHead(&fcb->dir_children_hash);
-    InitializeListHead(&fcb->dir_children_hash_uc);
 
     return fcb;
 }
@@ -207,8 +205,7 @@ NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uin
     NTSTATUS Status;
     UNICODE_STRING fnus;
     uint32_t hash;
-    LIST_ENTRY* le;
-    uint8_t c;
+    dir_child* dc;
     bool locked = false;
 
     if (fcb->type != BTRFS_FT_DIR) // only folders have the lists that are searched here
@@ -230,107 +227,36 @@ NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uin
 
     hash = calc_crc32c(0xffffffff, (uint8_t*)fnus.Buffer, fnus.Length);
 
-    c = hash >> 24;
-
     if (!ExIsResourceAcquiredSharedLite(&fcb->nonpaged->dir_children_lock)) {
         ExAcquireResourceSharedLite(&fcb->nonpaged->dir_children_lock, true);
         locked = true;
     }
 
-    if (case_sensitive) {
-        if (!fcb->hash_ptrs[c]) {
-            Status = STATUS_OBJECT_NAME_NOT_FOUND;
-            goto end;
-        }
+    dc = find_dir_child(fcb, &fnus, hash, case_sensitive);
 
-        le = fcb->hash_ptrs[c];
-        while (le != &fcb->dir_children_hash) {
-            dir_child* dc = CONTAINING_RECORD(le, dir_child, list_entry_hash);
+    if (dc) {
+        if (dc->key.type == BTRFS_ROOT_ITEM_KEY) {
+            *subvol = NULL;
 
-            if (dc->hash == hash) {
-                if (dc->name.Length == fnus.Length && RtlCompareMemory(dc->name.Buffer, fnus.Buffer, fnus.Length) == fnus.Length) {
-                    if (dc->key.type == BTRFS_ROOT_ITEM_KEY) {
-                        LIST_ENTRY* le2;
+            for (LIST_ENTRY* le = fcb->Vcb->roots.Flink; le != &fcb->Vcb->roots; le = le->Flink) {
+                root* r2 = CONTAINING_RECORD(le, root, list_entry);
 
-                        *subvol = NULL;
-
-                        le2 = fcb->Vcb->roots.Flink;
-                        while (le2 != &fcb->Vcb->roots) {
-                            root* r2 = CONTAINING_RECORD(le2, root, list_entry);
-
-                            if (r2->id == dc->key.objectid) {
-                                *subvol = r2;
-                                break;
-                            }
-
-                            le2 = le2->Flink;
-                        }
-
-                        *inode = BTRFS_FIRST_FREE_OBJECTID;
-                    } else {
-                        *subvol = fcb->subvol;
-                        *inode = dc->key.objectid;
-                    }
-
-                    *pdc = dc;
-
-                    Status = STATUS_SUCCESS;
-                    goto end;
+                if (r2->id == dc->key.objectid) {
+                    *subvol = r2;
+                    break;
                 }
-            } else if (dc->hash > hash) {
-                Status = STATUS_OBJECT_NAME_NOT_FOUND;
-                goto end;
             }
 
-            le = le->Flink;
-        }
-    } else {
-        if (!fcb->hash_ptrs_uc[c]) {
-            Status = STATUS_OBJECT_NAME_NOT_FOUND;
-            goto end;
+            *inode = BTRFS_FIRST_FREE_OBJECTID;
+        } else {
+            *subvol = fcb->subvol;
+            *inode = dc->key.objectid;
         }
 
-        le = fcb->hash_ptrs_uc[c];
-        while (le != &fcb->dir_children_hash_uc) {
-            dir_child* dc = CONTAINING_RECORD(le, dir_child, list_entry_hash_uc);
+        *pdc = dc;
 
-            if (dc->hash_uc == hash) {
-                if (dc->name_uc.Length == fnus.Length && RtlCompareMemory(dc->name_uc.Buffer, fnus.Buffer, fnus.Length) == fnus.Length) {
-                    if (dc->key.type == BTRFS_ROOT_ITEM_KEY) {
-                        LIST_ENTRY* le2;
-
-                        *subvol = NULL;
-
-                        le2 = fcb->Vcb->roots.Flink;
-                        while (le2 != &fcb->Vcb->roots) {
-                            root* r2 = CONTAINING_RECORD(le2, root, list_entry);
-
-                            if (r2->id == dc->key.objectid) {
-                                *subvol = r2;
-                                break;
-                            }
-
-                            le2 = le2->Flink;
-                        }
-
-                        *inode = BTRFS_FIRST_FREE_OBJECTID;
-                    } else {
-                        *subvol = fcb->subvol;
-                        *inode = dc->key.objectid;
-                    }
-
-                    *pdc = dc;
-
-                    Status = STATUS_SUCCESS;
-                    goto end;
-                }
-            } else if (dc->hash_uc > hash) {
-                Status = STATUS_OBJECT_NAME_NOT_FOUND;
-                goto end;
-            }
-
-            le = le->Flink;
-        }
+        Status = STATUS_SUCCESS;
+        goto end;
     }
 
     Status = STATUS_OBJECT_NAME_NOT_FOUND;
@@ -534,21 +460,9 @@ NTSTATUS load_dir_children(_Requires_lock_held_(_Curr_->tree_lock) device_extens
     uint64_t max_index = 2;
     bool end;
 
-    fcb->hash_ptrs = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-    if (!fcb->hash_ptrs) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlZeroMemory(fcb->hash_ptrs, sizeof(LIST_ENTRY*) * 256);
-
-    fcb->hash_ptrs_uc = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-    if (!fcb->hash_ptrs_uc) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlZeroMemory(fcb->hash_ptrs_uc, sizeof(LIST_ENTRY*) * 256);
+    Status = add_dir_hash(fcb);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     if (!ignore_size && fcb->inode_item.size == 0)
         return STATUS_SUCCESS;
@@ -2620,9 +2534,8 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     }
 
     if (fcb->type == BTRFS_FT_DIR) {
-        fcb->hash_ptrs = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-        if (!fcb->hash_ptrs) {
-            ERR("out of memory\n");
+        Status = add_dir_hash(fcb);
+        if (!NT_SUCCESS(Status)) {
             reap_fileref(Vcb, fileref);
 
             ExAcquireResourceExclusiveLite(parfileref->fcb->Header.Resource, true);
@@ -2631,26 +2544,8 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 
             ExFreePool(utf8);
 
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Status;
         }
-
-        RtlZeroMemory(fcb->hash_ptrs, sizeof(LIST_ENTRY*) * 256);
-
-        fcb->hash_ptrs_uc = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-        if (!fcb->hash_ptrs_uc) {
-            ERR("out of memory\n");
-            reap_fileref(Vcb, fileref);
-
-            ExAcquireResourceExclusiveLite(parfileref->fcb->Header.Resource, true);
-            parfileref->fcb->inode_item.size -= utf8len * 2;
-            ExReleaseResourceLite(parfileref->fcb->Header.Resource);
-
-            ExFreePool(utf8);
-
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        RtlZeroMemory(fcb->hash_ptrs_uc, sizeof(LIST_ENTRY*) * 256);
     }
 
     fileref->created = true;
@@ -2667,20 +2562,10 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     if (case_sensitive || parfileref->fcb->case_sensitive) {
         uint32_t dc_hash = calc_crc32c(0xffffffff, (uint8_t*)fpus->Buffer, fpus->Length);
 
-        if (parfileref->fcb->hash_ptrs[dc_hash >> 24]) {
-            LIST_ENTRY* le = parfileref->fcb->hash_ptrs[dc_hash >> 24];
-            while (le != &parfileref->fcb->dir_children_hash) {
-                dc = CONTAINING_RECORD(le, dir_child, list_entry_hash);
+        dc = find_dir_child(parfileref->fcb, fpus, dc_hash, true);
 
-                if (dc->hash == dc_hash && dc->name.Length == fpus->Length && RtlCompareMemory(dc->name.Buffer, fpus->Buffer, fpus->Length) == fpus->Length) {
-                    existing_fileref = dc->fileref;
-                    break;
-                } else if (dc->hash > dc_hash)
-                    break;
-
-                le = le->Flink;
-            }
-        }
+        if (dc)
+            existing_fileref = dc->fileref;
     } else {
         UNICODE_STRING fpusuc;
 
@@ -2701,20 +2586,10 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 
         uint32_t dc_hash = calc_crc32c(0xffffffff, (uint8_t*)fpusuc.Buffer, fpusuc.Length);
 
-        if (parfileref->fcb->hash_ptrs_uc[dc_hash >> 24]) {
-            LIST_ENTRY* le = parfileref->fcb->hash_ptrs_uc[dc_hash >> 24];
-            while (le != &parfileref->fcb->dir_children_hash_uc) {
-                dc = CONTAINING_RECORD(le, dir_child, list_entry_hash_uc);
+        dc = find_dir_child(parfileref->fcb, &fpusuc, dc_hash, false);
 
-                if (dc->hash_uc == dc_hash && dc->name_uc.Length == fpusuc.Length && RtlCompareMemory(dc->name_uc.Buffer, fpusuc.Buffer, fpusuc.Length) == fpusuc.Length) {
-                    existing_fileref = dc->fileref;
-                    break;
-                } else if (dc->hash_uc > dc_hash)
-                    break;
-
-                le = le->Flink;
-            }
-        }
+        if (dc)
+            existing_fileref = dc->fileref;
 
         ExFreePool(fpusuc.Buffer);
     }
@@ -3407,6 +3282,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
     ccb->disposition = disposition;
     ccb->options = options;
     ccb->query_dir_offset = 0;
+    ccb->query_dir_hash = 0;
     RtlInitUnicodeString(&ccb->query_string, NULL);
     ccb->has_wildcard = false;
     ccb->specific_file = false;
@@ -4031,6 +3907,7 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
     ccb->disposition = RequestedDisposition;
     ccb->options = options;
     ccb->query_dir_offset = 0;
+    ccb->query_dir_hash = 0;
     RtlInitUnicodeString(&ccb->query_string, NULL);
     ccb->has_wildcard = false;
     ccb->specific_file = false;

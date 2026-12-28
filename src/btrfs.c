@@ -2046,11 +2046,8 @@ void reap_fcb(fcb* fcb) {
         ExFreePool(dc);
     }
 
-    if (fcb->hash_ptrs)
-        ExFreePool(fcb->hash_ptrs);
-
-    if (fcb->hash_ptrs_uc)
-        ExFreePool(fcb->hash_ptrs_uc);
+    if (fcb->dir_hash)
+        ExFreePool(fcb->dir_hash);
 
     FsRtlTeardownPerStreamContexts(&fcb->Header);
     FsRtlUninitializeFileLock(&fcb->lock);
@@ -5791,23 +5788,9 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     Vcb->dummy_fcb->inode_item.nlink = 1;
     Vcb->dummy_fcb->inode_item.mode = __S_IFDIR;
 
-    Vcb->dummy_fcb->hash_ptrs = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-    if (!Vcb->dummy_fcb->hash_ptrs) {
-        ERR("out of memory\n");
-        Status = STATUS_INSUFFICIENT_RESOURCES;
+    Status = add_dir_hash(Vcb->dummy_fcb);
+    if (!NT_SUCCESS(Status))
         goto exit;
-    }
-
-    RtlZeroMemory(Vcb->dummy_fcb->hash_ptrs, sizeof(LIST_ENTRY*) * 256);
-
-    Vcb->dummy_fcb->hash_ptrs_uc = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-    if (!Vcb->dummy_fcb->hash_ptrs_uc) {
-        ERR("out of memory\n");
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto exit;
-    }
-
-    RtlZeroMemory(Vcb->dummy_fcb->hash_ptrs_uc, sizeof(LIST_ENTRY*) * 256);
 
     root_fcb = create_fcb(Vcb, NonPagedPool);
     if (!root_fcb) {

@@ -741,42 +741,108 @@ static NTSTATUS add_children_to_move_list(device_extension* Vcb, move_entry* me,
     return STATUS_SUCCESS;
 }
 
+/* A folder's names are found by the hash of the name as it is, or of the name in upper case. The table grows with the
+ * folder, so that a list has about one name whether there are ten or a million of them. */
+
+#define FIRST_DIR_HASH_SIZE 16
+
+static __inline LIST_ENTRY* dir_hash_list(fcb* fcb, uint32_t hash, bool uc) {
+    return &fcb->dir_hash[(hash & (fcb->dir_hash_size - 1)) + (uc ? fcb->dir_hash_size : 0)];
+}
+
+static NTSTATUS new_dir_hash(fcb* fcb, uint32_t size) {
+    LIST_ENTRY* lists = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY) * 2 * size, ALLOC_TAG);
+
+    if (!lists)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    for (uint32_t i = 0; i < 2 * size; i++) {
+        InitializeListHead(&lists[i]);
+    }
+
+    fcb->dir_hash = lists;
+    fcb->dir_hash_size = size;
+
+    return STATUS_SUCCESS;
+}
+
+// Every folder needs it before its first name is added or looked for.
+NTSTATUS add_dir_hash(fcb* fcb) {
+    NTSTATUS Status = new_dir_hash(fcb, FIRST_DIR_HASH_SIZE);
+
+    if (!NT_SUCCESS(Status))
+        ERR("out of memory\n");
+
+    fcb->dir_hash_num = 0;
+
+    return Status;
+}
+
+static void grow_dir_hash(fcb* fcb) {
+    LIST_ENTRY* old = fcb->dir_hash;
+    uint32_t old_size = fcb->dir_hash_size;
+
+    // if there's no memory for a larger one, the lists get longer
+    if (old_size >= 0x400000 || !NT_SUCCESS(new_dir_hash(fcb, old_size * 4)))
+        return;
+
+    for (uint32_t i = 0; i < old_size; i++) {
+        while (!IsListEmpty(&old[i])) {
+            dir_child* dc = CONTAINING_RECORD(RemoveHeadList(&old[i]), dir_child, list_entry_hash);
+
+            InsertTailList(dir_hash_list(fcb, dc->hash, false), &dc->list_entry_hash);
+        }
+
+        while (!IsListEmpty(&old[old_size + i])) {
+            dir_child* dc = CONTAINING_RECORD(RemoveHeadList(&old[old_size + i]), dir_child, list_entry_hash_uc);
+
+            InsertTailList(dir_hash_list(fcb, dc->hash_uc, true), &dc->list_entry_hash_uc);
+        }
+    }
+
+    ExFreePool(old);
+}
+
+// For a search that isn't case-sensitive, name has to be in upper case. The caller holds dir_children_lock.
+dir_child* find_dir_child(fcb* fcb, const UNICODE_STRING* name, uint32_t hash, bool case_sensitive) {
+    LIST_ENTRY* list;
+
+    if (!fcb->dir_hash)
+        return NULL;
+
+    list = dir_hash_list(fcb, hash, !case_sensitive);
+
+    for (LIST_ENTRY* le = list->Flink; le != list; le = le->Flink) {
+        dir_child* dc;
+        const UNICODE_STRING* dc_name;
+
+        if (case_sensitive) {
+            dc = CONTAINING_RECORD(le, dir_child, list_entry_hash);
+
+            if (dc->hash != hash)
+                continue;
+
+            dc_name = &dc->name;
+        } else {
+            dc = CONTAINING_RECORD(le, dir_child, list_entry_hash_uc);
+
+            if (dc->hash_uc != hash)
+                continue;
+
+            dc_name = &dc->name_uc;
+        }
+
+        if (dc_name->Length == name->Length && RtlCompareMemory(dc_name->Buffer, name->Buffer, name->Length) == name->Length)
+            return dc;
+    }
+
+    return NULL;
+}
+
 void remove_dir_child_from_hash_lists(fcb* fcb, dir_child* dc) {
-    uint8_t c;
-
-    c = dc->hash >> 24;
-
-    if (fcb->hash_ptrs[c] == &dc->list_entry_hash) {
-        if (dc->list_entry_hash.Flink == &fcb->dir_children_hash)
-            fcb->hash_ptrs[c] = NULL;
-        else {
-            dir_child* dc2 = CONTAINING_RECORD(dc->list_entry_hash.Flink, dir_child, list_entry_hash);
-
-            if (dc2->hash >> 24 == c)
-                fcb->hash_ptrs[c] = &dc2->list_entry_hash;
-            else
-                fcb->hash_ptrs[c] = NULL;
-        }
-    }
-
     RemoveEntryList(&dc->list_entry_hash);
-
-    c = dc->hash_uc >> 24;
-
-    if (fcb->hash_ptrs_uc[c] == &dc->list_entry_hash_uc) {
-        if (dc->list_entry_hash_uc.Flink == &fcb->dir_children_hash_uc)
-            fcb->hash_ptrs_uc[c] = NULL;
-        else {
-            dir_child* dc2 = CONTAINING_RECORD(dc->list_entry_hash_uc.Flink, dir_child, list_entry_hash_uc);
-
-            if (dc2->hash_uc >> 24 == c)
-                fcb->hash_ptrs_uc[c] = &dc2->list_entry_hash_uc;
-            else
-                fcb->hash_ptrs_uc[c] = NULL;
-        }
-    }
-
     RemoveEntryList(&dc->list_entry_hash_uc);
+    fcb->dir_hash_num--;
 }
 
 static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb, fcb** pfcb) {
@@ -857,21 +923,9 @@ static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb
     fcb->prop_compression = parfcb->prop_compression;
     fcb->prop_compression_changed = fcb->prop_compression != PropCompression_None;
 
-    fcb->hash_ptrs = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-    if (!fcb->hash_ptrs) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlZeroMemory(fcb->hash_ptrs, sizeof(LIST_ENTRY*) * 256);
-
-    fcb->hash_ptrs_uc = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-    if (!fcb->hash_ptrs_uc) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlZeroMemory(fcb->hash_ptrs_uc, sizeof(LIST_ENTRY*) * 256);
+    Status = add_dir_hash(fcb);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     acquire_fcb_lock_exclusive(Vcb);
     add_fcb_to_subvol(fcb);
@@ -1519,91 +1573,12 @@ end:
 }
 
 void insert_dir_child_into_hash_lists(fcb* fcb, dir_child* dc) {
-    bool inserted;
-    LIST_ENTRY* le;
-    uint8_t c, d;
+    if (fcb->dir_hash_num >= fcb->dir_hash_size)
+        grow_dir_hash(fcb);
 
-    c = dc->hash >> 24;
-
-    inserted = false;
-
-    d = c;
-    do {
-        le = fcb->hash_ptrs[d];
-
-        if (d == 0)
-            break;
-
-        d--;
-    } while (!le);
-
-    if (!le)
-        le = fcb->dir_children_hash.Flink;
-
-    while (le != &fcb->dir_children_hash) {
-        dir_child* dc2 = CONTAINING_RECORD(le, dir_child, list_entry_hash);
-
-        if (dc2->hash > dc->hash) {
-            InsertHeadList(le->Blink, &dc->list_entry_hash);
-            inserted = true;
-            break;
-        }
-
-        le = le->Flink;
-    }
-
-    if (!inserted)
-        InsertTailList(&fcb->dir_children_hash, &dc->list_entry_hash);
-
-    if (!fcb->hash_ptrs[c])
-        fcb->hash_ptrs[c] = &dc->list_entry_hash;
-    else {
-        dir_child* dc2 = CONTAINING_RECORD(fcb->hash_ptrs[c], dir_child, list_entry_hash);
-
-        if (dc2->hash > dc->hash)
-            fcb->hash_ptrs[c] = &dc->list_entry_hash;
-    }
-
-    c = dc->hash_uc >> 24;
-
-    inserted = false;
-
-    d = c;
-    do {
-        le = fcb->hash_ptrs_uc[d];
-
-        if (d == 0)
-            break;
-
-        d--;
-    } while (!le);
-
-    if (!le)
-        le = fcb->dir_children_hash_uc.Flink;
-
-    while (le != &fcb->dir_children_hash_uc) {
-        dir_child* dc2 = CONTAINING_RECORD(le, dir_child, list_entry_hash_uc);
-
-        if (dc2->hash_uc > dc->hash_uc) {
-            InsertHeadList(le->Blink, &dc->list_entry_hash_uc);
-            inserted = true;
-            break;
-        }
-
-        le = le->Flink;
-    }
-
-    if (!inserted)
-        InsertTailList(&fcb->dir_children_hash_uc, &dc->list_entry_hash_uc);
-
-    if (!fcb->hash_ptrs_uc[c])
-        fcb->hash_ptrs_uc[c] = &dc->list_entry_hash_uc;
-    else {
-        dir_child* dc2 = CONTAINING_RECORD(fcb->hash_ptrs_uc[c], dir_child, list_entry_hash_uc);
-
-        if (dc2->hash_uc > dc->hash_uc)
-            fcb->hash_ptrs_uc[c] = &dc->list_entry_hash_uc;
-    }
+    InsertTailList(dir_hash_list(fcb, dc->hash, false), &dc->list_entry_hash);
+    InsertTailList(dir_hash_list(fcb, dc->hash_uc, true), &dc->list_entry_hash_uc);
+    fcb->dir_hash_num++;
 }
 
 static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, ccb* ccb, ULONG flags,
@@ -1708,19 +1683,10 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
         InsertTailList(&fileref->fcb->dir_children_index, RemoveHeadList(&ofr->fcb->dir_children_index));
     }
 
-    while (!IsListEmpty(&ofr->fcb->dir_children_hash)) {
-        InsertTailList(&fileref->fcb->dir_children_hash, RemoveHeadList(&ofr->fcb->dir_children_hash));
-    }
-
-    while (!IsListEmpty(&ofr->fcb->dir_children_hash_uc)) {
-        InsertTailList(&fileref->fcb->dir_children_hash_uc, RemoveHeadList(&ofr->fcb->dir_children_hash_uc));
-    }
-
-    fileref->fcb->hash_ptrs = ofr->fcb->hash_ptrs;
-    fileref->fcb->hash_ptrs_uc = ofr->fcb->hash_ptrs_uc;
-
-    ofr->fcb->hash_ptrs = NULL;
-    ofr->fcb->hash_ptrs_uc = NULL;
+    fileref->fcb->dir_hash = ofr->fcb->dir_hash;
+    fileref->fcb->dir_hash_size = ofr->fcb->dir_hash_size;
+    fileref->fcb->dir_hash_num = ofr->fcb->dir_hash_num;
+    ofr->fcb->dir_hash = NULL;
 
     fileref->fcb->sd_dirty = ofr->fcb->sd_dirty;
     fileref->fcb->sd_deleted = ofr->fcb->sd_deleted;
@@ -2500,8 +2466,9 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
         dummyfcb->Header.ValidDataLength.QuadPart = 0;
     }
 
-    dummyfcb->hash_ptrs = fileref->fcb->hash_ptrs;
-    dummyfcb->hash_ptrs_uc = fileref->fcb->hash_ptrs_uc;
+    dummyfcb->dir_hash = fileref->fcb->dir_hash;
+    dummyfcb->dir_hash_size = fileref->fcb->dir_hash_size;
+    dummyfcb->dir_hash_num = fileref->fcb->dir_hash_num;
     dummyfcb->created = fileref->fcb->created;
 
     le = fileref->fcb->extents.Flink;
@@ -2515,14 +2482,6 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
 
     while (!IsListEmpty(&fileref->fcb->dir_children_index)) {
         InsertTailList(&dummyfcb->dir_children_index, RemoveHeadList(&fileref->fcb->dir_children_index));
-    }
-
-    while (!IsListEmpty(&fileref->fcb->dir_children_hash)) {
-        InsertTailList(&dummyfcb->dir_children_hash, RemoveHeadList(&fileref->fcb->dir_children_hash));
-    }
-
-    while (!IsListEmpty(&fileref->fcb->dir_children_hash_uc)) {
-        InsertTailList(&dummyfcb->dir_children_hash_uc, RemoveHeadList(&fileref->fcb->dir_children_hash_uc));
     }
 
     acquire_fcb_lock_exclusive(Vcb);
@@ -2575,8 +2534,7 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
 
     // change fcb values
 
-    fileref->fcb->hash_ptrs = NULL;
-    fileref->fcb->hash_ptrs_uc = NULL;
+    fileref->fcb->dir_hash = NULL;
 
     fileref->fcb->ads = true;
 

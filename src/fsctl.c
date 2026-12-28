@@ -1097,23 +1097,9 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     fr->dc = dc;
     dc->fileref = fr;
 
-    fr->fcb->hash_ptrs = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-    if (!fr->fcb->hash_ptrs) {
-        ERR("out of memory\n");
-        Status = STATUS_INSUFFICIENT_RESOURCES;
+    Status = add_dir_hash(fr->fcb);
+    if (!NT_SUCCESS(Status))
         goto end;
-    }
-
-    RtlZeroMemory(fr->fcb->hash_ptrs, sizeof(LIST_ENTRY*) * 256);
-
-    fr->fcb->hash_ptrs_uc = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-    if (!fr->fcb->hash_ptrs_uc) {
-        ERR("out of memory\n");
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto end;
-    }
-
-    RtlZeroMemory(fr->fcb->hash_ptrs_uc, sizeof(LIST_ENTRY*) * 256);
 
     ExAcquireResourceExclusiveLite(&fileref->fcb->nonpaged->dir_children_lock, true);
     InsertTailList(&fileref->children, &fr->list_entry);
@@ -4529,31 +4515,13 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     }
 
     if (fcb->type == BTRFS_FT_DIR) {
-        fcb->hash_ptrs = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-        if (!fcb->hash_ptrs) {
+        Status = add_dir_hash(fcb);
+        if (!NT_SUCCESS(Status)) {
             release_fcb_lock(Vcb);
             ExReleaseResourceLite(&Vcb->fileref_lock);
-
-            ERR("out of memory\n");
             reap_fcb(fcb);
-            Status = STATUS_INSUFFICIENT_RESOURCES;
             goto end;
         }
-
-        RtlZeroMemory(fcb->hash_ptrs, sizeof(LIST_ENTRY*) * 256);
-
-        fcb->hash_ptrs_uc = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
-        if (!fcb->hash_ptrs_uc) {
-            release_fcb_lock(Vcb);
-            ExReleaseResourceLite(&Vcb->fileref_lock);
-
-            ERR("out of memory\n");
-            reap_fcb(fcb);
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto end;
-        }
-
-        RtlZeroMemory(fcb->hash_ptrs_uc, sizeof(LIST_ENTRY*) * 256);
     }
 
     fileref = create_fileref(Vcb);

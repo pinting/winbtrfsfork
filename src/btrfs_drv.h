@@ -330,10 +330,9 @@ typedef struct _fcb {
     OPLOCK oplock;
 
     LIST_ENTRY dir_children_index;
-    LIST_ENTRY dir_children_hash;
-    LIST_ENTRY dir_children_hash_uc;
-    LIST_ENTRY** hash_ptrs;
-    LIST_ENTRY** hash_ptrs_uc;
+    LIST_ENTRY* dir_hash; // the names of a folder: dir_hash_size lists by hash, as many by hash_uc (see add_dir_hash)
+    uint32_t dir_hash_size;
+    uint32_t dir_hash_num;
 
     bool dirty;
     bool sd_dirty, sd_deleted;
@@ -402,6 +401,7 @@ typedef struct _ccb {
     ULONG options;
     KMUTEX query_dir_mutex; // for the next four: a handle for asynchronous I/O can list its folder in several threads
     uint64_t query_dir_offset;
+    uint32_t query_dir_hash; // of the name before it
     UNICODE_STRING query_string;
     bool has_wildcard;
     bool specific_file;
@@ -1654,6 +1654,8 @@ NTSTATUS stream_set_end_of_file_information(device_extension* Vcb, uint16_t end,
 NTSTATUS fileref_get_filename(file_ref* fileref, PUNICODE_STRING fn, USHORT* name_offset, ULONG* preqlen);
 void insert_dir_child_into_hash_lists(fcb* fcb, dir_child* dc);
 void remove_dir_child_from_hash_lists(fcb* fcb, dir_child* dc);
+NTSTATUS add_dir_hash(fcb* fcb);
+dir_child* find_dir_child(fcb* fcb, const UNICODE_STRING* name, uint32_t hash, bool case_sensitive);
 void add_fcb_to_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb);
 void remove_fcb_from_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb);
 

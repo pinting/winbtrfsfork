@@ -650,8 +650,35 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
     return STATUS_NO_MORE_FILES;
 }
 
-static NTSTATUS next_dir_entry(file_ref* fileref, uint64_t* offset, dir_entry* de, dir_child** pdc) {
-    LIST_ENTRY* le;
+/* Where a listing goes on: at the first name whose index isn't below offset. hash is that of the name that the last call
+ * ended with. If it's still there, it's found by that, otherwise the folder is gone through from its beginning. */
+static dir_child* find_dir_position(fcb* fcb, uint64_t offset, uint32_t hash) {
+    LIST_ENTRY* le = &fcb->dir_children_index;
+
+    if (offset > 2 && fcb->dir_hash) {
+        LIST_ENTRY* list = &fcb->dir_hash[hash & (fcb->dir_hash_size - 1)];
+
+        for (LIST_ENTRY* le2 = list->Flink; le2 != list; le2 = le2->Flink) {
+            dir_child* dc = CONTAINING_RECORD(le2, dir_child, list_entry_hash);
+
+            if (dc->index == offset - 1) {
+                le = &dc->list_entry_index;
+                break;
+            }
+        }
+    }
+
+    for (le = le->Flink; le != &fcb->dir_children_index; le = le->Flink) {
+        dir_child* dc = CONTAINING_RECORD(le, dir_child, list_entry_index);
+
+        if (dc->index >= offset)
+            return dc;
+    }
+
+    return NULL;
+}
+
+static NTSTATUS next_dir_entry(file_ref* fileref, uint64_t* offset, uint32_t hash, dir_entry* de, dir_child** pdc) {
     dir_child* dc;
 
     if (*pdc) {
@@ -698,20 +725,7 @@ static NTSTATUS next_dir_entry(file_ref* fileref, uint64_t* offset, dir_entry* d
     if (*offset < 2)
         *offset = 2;
 
-    dc = NULL;
-    le = fileref->fcb->dir_children_index.Flink;
-
-    // skip entries before offset
-    while (le != &fileref->fcb->dir_children_index) {
-        dir_child* dc2 = CONTAINING_RECORD(le, dir_child, list_entry_index);
-
-        if (dc2->index >= *offset) {
-            dc = dc2;
-            break;
-        }
-
-        le = le->Flink;
-    }
+    dc = find_dir_position(fileref->fcb, *offset, hash);
 
 next:
     if (!dc)
@@ -734,6 +748,11 @@ next:
     *pdc = dc;
 
     return STATUS_SUCCESS;
+}
+
+static void set_dir_position(ccb* ccb, uint64_t offset, const dir_child* dc) {
+    ccb->query_dir_offset = offset;
+    ccb->query_dir_hash = dc ? dc->hash : 0;
 }
 
 static NTSTATUS list_directory(PIRP Irp) {
@@ -885,7 +904,7 @@ static NTSTATUS list_directory(PIRP Irp) {
 
     ExAcquireResourceSharedLite(&fileref->fcb->nonpaged->dir_children_lock, true);
 
-    Status = next_dir_entry(fileref, &newoffset, &de, &dc);
+    Status = next_dir_entry(fileref, &newoffset, ccb->query_dir_hash, &de, &dc);
 
     if (!NT_SUCCESS(Status)) {
         if (Status == STATUS_NO_MORE_FILES && initial)
@@ -893,7 +912,7 @@ static NTSTATUS list_directory(PIRP Irp) {
         goto end;
     }
 
-    ccb->query_dir_offset = newoffset;
+    set_dir_position(ccb, newoffset, dc);
 
     buf = map_user_buffer(Irp, NormalPagePriority);
 
@@ -908,9 +927,8 @@ static NTSTATUS list_directory(PIRP Irp) {
     if (specific_file) {
         bool found = false;
         UNICODE_STRING us;
-        LIST_ENTRY* le;
+        dir_child* dc2;
         uint32_t hash;
-        uint8_t c;
 
         us.Buffer = NULL;
 
@@ -925,56 +943,16 @@ static NTSTATUS list_directory(PIRP Irp) {
         } else
             hash = calc_crc32c(0xffffffff, (uint8_t*)ccb->query_string.Buffer, ccb->query_string.Length);
 
-        c = hash >> 24;
+        dc2 = find_dir_child(fileref->fcb, ccb->case_sensitive ? &ccb->query_string : &us, hash, ccb->case_sensitive);
 
-        if (ccb->case_sensitive) {
-            if (fileref->fcb->hash_ptrs[c]) {
-                le = fileref->fcb->hash_ptrs[c];
-                while (le != &fileref->fcb->dir_children_hash) {
-                    dir_child* dc2 = CONTAINING_RECORD(le, dir_child, list_entry_hash);
+        if (dc2) {
+            found = true;
 
-                    if (dc2->hash == hash) {
-                        if (dc2->name.Length == ccb->query_string.Length && RtlCompareMemory(dc2->name.Buffer, ccb->query_string.Buffer, ccb->query_string.Length) == ccb->query_string.Length) {
-                            found = true;
-
-                            de.key = dc2->key;
-                            de.name = dc2->name;
-                            de.type = dc2->type;
-                            de.dir_entry_type = DirEntryType_File;
-                            de.dc = dc2;
-
-                            break;
-                        }
-                    } else if (dc2->hash > hash)
-                        break;
-
-                    le = le->Flink;
-                }
-            }
-        } else {
-            if (fileref->fcb->hash_ptrs_uc[c]) {
-                le = fileref->fcb->hash_ptrs_uc[c];
-                while (le != &fileref->fcb->dir_children_hash_uc) {
-                    dir_child* dc2 = CONTAINING_RECORD(le, dir_child, list_entry_hash_uc);
-
-                    if (dc2->hash_uc == hash) {
-                        if (dc2->name_uc.Length == us.Length && RtlCompareMemory(dc2->name_uc.Buffer, us.Buffer, us.Length) == us.Length) {
-                            found = true;
-
-                            de.key = dc2->key;
-                            de.name = dc2->name;
-                            de.type = dc2->type;
-                            de.dir_entry_type = DirEntryType_File;
-                            de.dc = dc2;
-
-                            break;
-                        }
-                    } else if (dc2->hash_uc > hash)
-                        break;
-
-                    le = le->Flink;
-                }
-            }
+            de.key = dc2->key;
+            de.name = dc2->name;
+            de.type = dc2->type;
+            de.dir_entry_type = DirEntryType_File;
+            de.dc = dc2;
         }
 
         if (us.Buffer)
@@ -987,10 +965,10 @@ static NTSTATUS list_directory(PIRP Irp) {
     } else if (has_wildcard) {
         while (!FsRtlIsNameInExpression(&ccb->query_string, &de.name, !ccb->case_sensitive, NULL)) {
             newoffset = ccb->query_dir_offset;
-            Status = next_dir_entry(fileref, &newoffset, &de, &dc);
+            Status = next_dir_entry(fileref, &newoffset, ccb->query_dir_hash, &de, &dc);
 
             if (NT_SUCCESS(Status))
-                ccb->query_dir_offset = newoffset;
+                set_dir_position(ccb, newoffset, dc);
             else {
                 if (Status == STATUS_NO_MORE_FILES && initial)
                     Status = STATUS_NO_SUCH_FILE;
@@ -1039,7 +1017,7 @@ static NTSTATUS list_directory(PIRP Irp) {
 
             if (length > 0) {
                 newoffset = ccb->query_dir_offset;
-                Status = next_dir_entry(fileref, &newoffset, &de, &dc);
+                Status = next_dir_entry(fileref, &newoffset, ccb->query_dir_hash, &de, &dc);
                 if (NT_SUCCESS(Status)) {
                     if (!has_wildcard || FsRtlIsNameInExpression(&ccb->query_string, &de.name, !ccb->case_sensitive, NULL)) {
                         curitem = (uint8_t*)buf + IrpSp->Parameters.QueryDirectory.Length - length;
@@ -1054,13 +1032,13 @@ static NTSTATUS list_directory(PIRP Irp) {
                             ULONG* lastoffset = (ULONG*)lastitem;
 
                             *lastoffset = (ULONG)(curitem - lastitem);
-                            ccb->query_dir_offset = newoffset;
+                            set_dir_position(ccb, newoffset, dc);
 
                             lastitem = curitem;
                         } else
                             break;
                     } else
-                        ccb->query_dir_offset = newoffset;
+                        set_dir_position(ccb, newoffset, dc);
                 } else {
                     if (Status == STATUS_NO_MORE_FILES)
                         Status = STATUS_SUCCESS;
