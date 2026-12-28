@@ -50,12 +50,6 @@ extern bool diskacc;
  * truncated or freed. As Btrfs copies on write, an overwrite needs space as much as an extension does,
  * except where the data is written in place (see reserve_except_in_place). */
 
-typedef struct {
-    LIST_ENTRY list_entry;
-    uint64_t start;
-    uint64_t end;
-} reserved_range;
-
 #define DATA_AVAIL_MAX_AGE 10000000 // 1 second, in units of 100 ns
 #define META_MARGIN 0x800000 // 8 MB
 #define LITTLE_SPACE 0x4000000 // 64 MB
@@ -166,64 +160,13 @@ static uint64_t data_space_available(device_extension* Vcb) {
 
 static uint64_t reserved_overlap(fcb* fcb, uint64_t start, uint64_t end) {
     uint64_t overlap = 0;
-    LIST_ENTRY* le = fcb->reserved.Flink;
 
-    while (le != &fcb->reserved) {
-        reserved_range* rr = CONTAINING_RECORD(le, reserved_range, list_entry);
-
-        if (rr->start >= end)
-            break;
-
-        if (rr->end > start)
-            overlap += min(rr->end, end) - max(rr->start, start);
-
-        le = le->Flink;
+    for (space* s = find_space(&fcb->reserved, start); s && s->address < end; s = next_space(&fcb->reserved, s)) {
+        if (s->address + s->size > start)
+            overlap += min(s->address + s->size, end) - max(s->address, start);
     }
 
     return overlap;
-}
-
-// adds [start, end) to the FCB's list, merging it with the ranges it touches
-static NTSTATUS add_reserved_range(fcb* fcb, uint64_t start, uint64_t end) {
-    reserved_range* merged = NULL;
-    LIST_ENTRY* le = fcb->reserved.Flink;
-
-    while (le != &fcb->reserved) {
-        reserved_range* rr = CONTAINING_RECORD(le, reserved_range, list_entry);
-        LIST_ENTRY* next = le->Flink;
-
-        if (rr->start > end)
-            break;
-
-        if (rr->end >= start) {
-            if (!merged) {
-                merged = rr;
-                merged->start = min(merged->start, start);
-                merged->end = max(merged->end, end);
-            } else {
-                merged->end = max(merged->end, rr->end);
-                RemoveEntryList(&rr->list_entry);
-                ExFreePool(rr);
-            }
-        }
-
-        le = next;
-    }
-
-    if (!merged) {
-        reserved_range* rr = alloc_patiently(PagedPool, sizeof(reserved_range));
-
-        if (!rr) {
-            ERR("out of memory\n");
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        rr->start = start;
-        rr->end = end;
-        InsertTailList(le, &rr->list_entry); // i.e. before the first range after it
-    }
-
-    return STATUS_SUCCESS;
 }
 
 /* Reserves space for the data that's about to be cached in [start, end) of the file. With may_recalc
@@ -266,7 +209,7 @@ NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_rec
         }
 
         if ((fresh || !stale) && Vcb->data_reserved + uncovered <= Vcb->data_avail) {
-            Status = add_reserved_range(fcb, start, end);
+            Status = space_list_add2(&fcb->reserved, start, end - start, NULL, NULL);
 
             if (NT_SUCCESS(Status))
                 Vcb->data_reserved += uncovered;
@@ -290,10 +233,9 @@ NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_rec
  * of the range was reserved. */
 static uint64_t release_data_space2(fcb* fcb, uint64_t start, uint64_t end, bool written) {
     device_extension* Vcb = fcb->Vcb;
-    uint64_t sector, freed = 0;
-    LIST_ENTRY* le;
+    uint64_t sector, freed;
 
-    if (!fcb->reserved.Flink || IsListEmpty(&fcb->reserved))
+    if (!fcb->reserved.list.Flink || IsListEmpty(&fcb->reserved.list))
         return 0;
 
     sector = Vcb->superblock.sectorsize;
@@ -303,44 +245,12 @@ static uint64_t release_data_space2(fcb* fcb, uint64_t start, uint64_t end, bool
 
     ExAcquireFastMutex(&Vcb->reserve_mutex);
 
-    le = fcb->reserved.Flink;
-    while (le != &fcb->reserved) {
-        reserved_range* rr = CONTAINING_RECORD(le, reserved_range, list_entry);
-        LIST_ENTRY* next = le->Flink;
-        uint64_t s, e;
+    freed = reserved_overlap(fcb, start, end);
 
-        if (rr->start >= end)
-            break;
-
-        if (rr->end > start) {
-            s = max(rr->start, start);
-            e = min(rr->end, end);
-
-            if (s == rr->start && e == rr->end) {
-                RemoveEntryList(&rr->list_entry);
-                ExFreePool(rr);
-                freed += e - s;
-            } else if (s == rr->start) {
-                rr->start = e;
-                freed += e - s;
-            } else if (e == rr->end) {
-                rr->end = s;
-                freed += e - s;
-            } else {
-                reserved_range* rr2 = alloc_patiently(PagedPool, sizeof(reserved_range));
-
-                // if there's no memory, the whole range stays reserved, which is merely too careful
-                if (rr2) {
-                    rr2->start = e;
-                    rr2->end = rr->end;
-                    rr->end = s;
-                    InsertHeadList(&rr->list_entry, &rr2->list_entry);
-                    freed += e - s;
-                }
-            }
-        }
-
-        le = next;
+    if (freed > 0) {
+        // if there's no memory for a second piece, it all stays reserved, which is merely too careful
+        (void)space_list_subtract2(&fcb->reserved, start, end - start, NULL, NULL);
+        freed -= reserved_overlap(fcb, start, end);
     }
 
     Vcb->data_reserved = Vcb->data_reserved > freed ? Vcb->data_reserved - freed : 0;
@@ -5567,7 +5477,7 @@ static bool written_through_cache(fcb* fcb, uint64_t start, uint64_t end) {
     if (fcb->ads || !fcb->mapped_for_writing)
         return true;
 
-    if (!fcb->reserved.Flink)
+    if (!fcb->reserved.list.Flink)
         return false;
 
     start &= ~(sector - 1);

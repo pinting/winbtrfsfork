@@ -286,6 +286,25 @@ typedef struct {
     uint32_t max;
 } log_ranges;
 
+typedef struct _space {
+    uint64_t address;
+    uint64_t size;
+    LIST_ENTRY list_entry;
+    ULONG rank;
+
+    struct {
+        struct _space* lower;
+        struct _space* higher;
+    } node[2]; // in the two trees
+} space;
+
+typedef struct { // see space.c
+    LIST_ENTRY list;
+    space* root[2]; // by address, by size
+    ULONG random;
+    ULONG num;
+} space_list;
+
 typedef struct _fcb {
     FSRTL_ADVANCED_FCB_HEADER Header;
     struct _fcb_nonpaged* nonpaged;
@@ -301,7 +320,7 @@ typedef struct _fcb {
     FILE_LOCK lock;
     bool deleted;
     PKTHREAD lazy_writer_thread;
-    LIST_ENTRY reserved; // ranges of cached data that space has been reserved for, see reserve_data_space
+    space_list reserved; // ranges of cached data that space has been reserved for, see reserve_data_space
     uint64_t grown_from; // from here on, SetEndOfFile made the file longer, see alloc_grown_part (UINT64_MAX: nowhere)
     struct {
         uint64_t length, start, end;
@@ -552,25 +571,6 @@ typedef struct _root_cache {
     root* root;
     struct _root_cache* next;
 } root_cache;
-
-typedef struct _space {
-    uint64_t address;
-    uint64_t size;
-    LIST_ENTRY list_entry;
-    ULONG rank;
-
-    struct {
-        struct _space* lower;
-        struct _space* higher;
-    } node[2]; // in the two trees
-} space;
-
-typedef struct { // see space.c
-    LIST_ENTRY list;
-    space* root[2]; // by address, by size
-    ULONG random;
-    ULONG num;
-} space_list;
 
 typedef struct _chunk_place {
     uint64_t start;
