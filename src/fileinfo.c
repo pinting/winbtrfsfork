@@ -1753,7 +1753,9 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
     ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
 
+    // the reference to the folder comes with it
     fileref->parent = ofr->parent;
+    ofr->parent = NULL;
 
     RemoveEntryList(&fileref->list_entry);
     InsertHeadList(ofr->list_entry.Blink, &fileref->list_entry);
@@ -1784,6 +1786,9 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
     // mark old parent fileref so it gets ignored by flush_fileref
     ofr->created = true;
     ofr->deleted = true;
+
+    // the stream isn't in it any more
+    free_fileref(ofr);
 
     // write file data
 
