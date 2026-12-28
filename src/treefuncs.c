@@ -2118,6 +2118,47 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
     return STATUS_SUCCESS;
 }
 
+/* Deletes an extent item of a file whose items are all written anew - unless the new ones have the very same: then that
+ * one goes from the batch. The tree blocks in which nothing changes aren't written, so that a small write to a file in
+ * thousands of extents doesn't write all of its items each time. *next: the first item of the batch that may have td's
+ * key (both are sorted). */
+__attribute__((nonnull(1,2,3,4,5)))
+static void delete_changed_item(device_extension* Vcb, tree* t, tree_data* td, LIST_ENTRY* items, LIST_ENTRY** next) {
+    if (td->ignore)
+        return;
+
+    while (*next != items) {
+        batch_item* bi = CONTAINING_RECORD(*next, batch_item, list_entry);
+        int cmp;
+
+        if (bi->operation != Batch_Insert)
+            break;
+
+        cmp = keycmp(bi->key, td->key);
+
+        if (cmp == 1)
+            break;
+
+        *next = (*next)->Flink;
+
+        if (cmp == 0) {
+            if (bi->datalen != td->size || RtlCompareMemory(bi->data, td->data, td->size) != td->size)
+                break;
+
+            RemoveEntryList(&bi->list_entry);
+            ExFreePool(bi->data);
+            ExFreeToPagedLookasideList(&Vcb->batch_item_lookaside, bi);
+
+            return;
+        }
+    }
+
+    td->ignore = true;
+    t->header.nritems--;
+    t->size -= td->size + sizeof(struct btrfs_item);
+    t->write = true;
+}
+
 __attribute__((nonnull(1,2)))
 static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, batch_root* br, PIRP Irp) {
     LIST_ENTRY items;
@@ -2254,28 +2295,18 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
             }
 
             if (tp.item->key.objectid == bi->key.objectid && tp.item->key.type == bi->key.type) {
+                LIST_ENTRY* next = le->Flink;
                 bool ended = false;
 
                 td = tp.item;
-
-                if (!tp.item->ignore) {
-                    tp.item->ignore = true;
-                    tp.tree->header.nritems--;
-                    tp.tree->size -= tp.item->size + sizeof(struct btrfs_item);
-                    tp.tree->write = true;
-                }
+                delete_changed_item(Vcb, tp.tree, td, &items, &next);
 
                 le2 = tp.item->list_entry.Flink;
                 while (le2 != &tp.tree->itemlist) {
                     td = CONTAINING_RECORD(le2, tree_data, list_entry);
 
                     if (td->key.objectid == bi->key.objectid && td->key.type == bi->key.type) {
-                        if (!td->ignore) {
-                            td->ignore = true;
-                            tp.tree->header.nritems--;
-                            tp.tree->size -= td->size + sizeof(struct btrfs_item);
-                            tp.tree->write = true;
-                        }
+                        delete_changed_item(Vcb, tp.tree, td, &items, &next);
                     } else {
                         ended = true;
                         break;
@@ -2301,12 +2332,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                         td = CONTAINING_RECORD(le2, tree_data, list_entry);
 
                         if (td->key.objectid == bi->key.objectid && td->key.type == bi->key.type) {
-                            if (!td->ignore) {
-                                td->ignore = true;
-                                tp.tree->header.nritems--;
-                                tp.tree->size -= td->size + sizeof(struct btrfs_item);
-                                tp.tree->write = true;
-                            }
+                            delete_changed_item(Vcb, tp.tree, td, &items, &next);
                         } else {
                             ended = true;
                             break;
