@@ -1796,6 +1796,55 @@ NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
     return Status;
 }
 
+#define MAX_JOINED_WRITE 0x400000
+
+/* Makes one write of tw and those after it that go on where it ends (the list is sorted by address). Each block is copied
+ * once, however many there are. Without memory for that, they stay as they are: so many writes more. */
+static void join_tree_writes(LIST_ENTRY* tree_writes, tree_write* tw, bool no_free) {
+    uint32_t length = tw->length, done;
+    LIST_ENTRY* le;
+    uint8_t* data;
+
+    for (le = tw->list_entry.Flink; le != tree_writes; le = le->Flink) {
+        tree_write* next = CONTAINING_RECORD(le, tree_write, list_entry);
+
+        if (next->address != tw->address + length || next->address >= tw->c->offset + tw->c->chunk_item->length ||
+            length + next->length > MAX_JOINED_WRITE)
+            break;
+
+        length += next->length;
+    }
+
+    if (length == tw->length)
+        return;
+
+    data = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+    if (!data)
+        return;
+
+    RtlCopyMemory(data, tw->data, tw->length);
+
+    if (!no_free || tw->allocated)
+        ExFreePool(tw->data);
+
+    for (done = tw->length; done < length;) {
+        tree_write* next = CONTAINING_RECORD(tw->list_entry.Flink, tree_write, list_entry);
+
+        RtlCopyMemory(data + done, next->data, next->length);
+        done += next->length;
+
+        if (!no_free || next->allocated)
+            ExFreePool(next->data);
+
+        RemoveEntryList(&next->list_entry);
+        ExFreePool(next);
+    }
+
+    tw->data = data;
+    tw->length = length;
+    tw->allocated = true;
+}
+
 NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_free) {
     chunk* c;
     LIST_ENTRY* le;
@@ -1806,52 +1855,15 @@ NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_
     ULONG bit_num = 0;
     bool raid56 = false;
 
-    // merge together runs
-    c = NULL;
-    le = tree_writes->Flink;
-    while (le != tree_writes) {
+    for (le = tree_writes->Flink; le != tree_writes; le = le->Flink) {
         tw = CONTAINING_RECORD(le, tree_write, list_entry);
 
-        if (!c || tw->address < c->offset || tw->address >= c->offset + c->chunk_item->length)
-            c = get_chunk_from_address(Vcb, tw->address);
-        else {
-            tree_write* tw2 = CONTAINING_RECORD(le->Blink, tree_write, list_entry);
-
-            if (tw->address == tw2->address + tw2->length) {
-                uint8_t* data = alloc_patiently(NonPagedPool, tw2->length + tw->length);
-
-                if (!data) {
-                    ERR("out of memory\n");
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-
-                RtlCopyMemory(data, tw2->data, tw2->length);
-                RtlCopyMemory(&data[tw2->length], tw->data, tw->length);
-
-                if (!no_free || tw2->allocated)
-                    ExFreePool(tw2->data);
-
-                tw2->data = data;
-                tw2->length += tw->length;
-                tw2->allocated = true;
-
-                if (!no_free || tw->allocated)
-                    ExFreePool(tw->data);
-
-                RemoveEntryList(&tw->list_entry);
-                ExFreePool(tw);
-
-                le = tw2->list_entry.Flink;
-                continue;
-            }
-        }
-
-        tw->c = c;
+        tw->c = c = get_chunk_from_address(Vcb, tw->address);
 
         if (c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6))
             raid56 = true;
 
-        le = le->Flink;
+        join_tree_writes(tree_writes, tw, no_free);
     }
 
     le = tree_writes->Flink;
@@ -2260,27 +2272,13 @@ static NTSTATUS write_trees(device_extension* Vcb, PIRP Irp) {
             tw->data = data;
             tw->allocated = false;
 
-            if (IsListEmpty(&tree_writes))
-                InsertTailList(&tree_writes, &tw->list_entry);
-            else {
-                bool inserted = false;
-
-                le2 = tree_writes.Flink;
-                while (le2 != &tree_writes) {
-                    tree_write* tw2 = CONTAINING_RECORD(le2, tree_write, list_entry);
-
-                    if (tw2->address > tw->address) {
-                        InsertHeadList(le2->Blink, &tw->list_entry);
-                        inserted = true;
-                        break;
-                    }
-
-                    le2 = le2->Flink;
-                }
-
-                if (!inserted)
-                    InsertTailList(&tree_writes, &tw->list_entry);
+            // sorted by address; the new blocks mostly come in that order
+            for (le2 = tree_writes.Blink; le2 != &tree_writes; le2 = le2->Blink) {
+                if (CONTAINING_RECORD(le2, tree_write, list_entry)->address < tw->address)
+                    break;
             }
+
+            InsertHeadList(le2, &tw->list_entry);
         }
 
         le = le->Flink;
@@ -5255,6 +5253,101 @@ end:
     return Status;
 }
 
+// Whether next goes on in the file where ext ends, length bytes after its start, and in the same extent on the disk.
+static bool goes_on(const extent* ext, uint64_t length, const extent* next) {
+    const struct btrfs_file_extent_item *ed = &ext->extent_data, *ed2 = &next->extent_data;
+
+    return ed2->type == ed->type && ed2->disk_bytenr == ed->disk_bytenr && ed2->disk_num_bytes == ed->disk_num_bytes &&
+           next->offset == ext->offset + length && ed2->offset == ed->offset + length && !next->csum == !ext->csum;
+}
+
+/* Makes one of a file's records that follow each other, in the file and within one extent. A file written in small pieces
+ * has thousands of them in a row: their checksums are put together once for all, not anew with each. */
+static NTSTATUS join_extents(fcb* fcb, PIRP Irp) {
+    device_extension* Vcb = fcb->Vcb;
+
+    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+        struct btrfs_file_extent_item* ed = &ext->extent_data;
+        uint64_t length;
+        uint8_t* csum = NULL;
+        int32_t joined = 0;
+        chunk* c;
+        NTSTATUS Status;
+
+        if ((ed->type != BTRFS_FILE_EXTENT_REG && ed->type != BTRFS_FILE_EXTENT_PREALLOC) || ed->disk_num_bytes == 0)
+            continue;
+
+        length = ed->num_bytes;
+
+        for (LIST_ENTRY* le2 = le->Flink; le2 != &fcb->extents; le2 = le2->Flink) {
+            extent* next = CONTAINING_RECORD(le2, extent, list_entry);
+
+            if (!goes_on(ext, length, next))
+                break;
+
+            length += next->extent_data.num_bytes;
+            joined++;
+        }
+
+        if (joined == 0)
+            continue;
+
+        c = get_chunk_from_address(Vcb, ed->disk_bytenr);
+        if (!c) {
+            ERR("get_chunk_from_address(%I64x) failed\n", ed->disk_bytenr);
+            return STATUS_INTERNAL_ERROR;
+        }
+
+        if (ed->compression == BTRFS_COMPRESS_NONE && ext->csum) {
+            csum = alloc_patiently(PagedPool, (SIZE_T)(length >> Vcb->sector_shift) * Vcb->csum_size);
+            if (!csum) {
+                ERR("out of memory\n");
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+
+        Status = update_changed_extent_ref(Vcb, c, ed->disk_bytenr, ed->disk_num_bytes, fcb->subvol->id, fcb->inode,
+                                           ext->offset - ed->offset, -joined, fcb->inode_item.flags & BTRFS_INODE_NODATASUM,
+                                           false, Irp, NULL);
+        if (!NT_SUCCESS(Status)) {
+            ERR("update_changed_extent_ref returned %08lx\n", Status);
+
+            if (csum)
+                ExFreePool(csum);
+
+            return Status;
+        }
+
+        if (csum) {
+            RtlCopyMemory(csum, ext->csum, (SIZE_T)(ed->num_bytes >> Vcb->sector_shift) * Vcb->csum_size);
+            ExFreePool(ext->csum);
+            ext->csum = csum;
+        }
+
+        for (; joined > 0; joined--) {
+            extent* next = CONTAINING_RECORD(le->Flink, extent, list_entry);
+
+            if (csum) {
+                RtlCopyMemory(csum + ((SIZE_T)(ed->num_bytes >> Vcb->sector_shift) * Vcb->csum_size), next->csum,
+                              (SIZE_T)(next->extent_data.num_bytes >> Vcb->sector_shift) * Vcb->csum_size);
+            }
+
+            ed->num_bytes += next->extent_data.num_bytes;
+            RemoveEntryList(&next->list_entry);
+
+            if (next->csum)
+                ExFreePool(next->csum);
+
+            ExFreePool(next);
+        }
+
+        ed->generation = Vcb->superblock.generation;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
     traverse_ptr tp;
     struct btrfs_key searchkey;
@@ -5365,74 +5458,9 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
             if (!NT_SUCCESS(Status))
                 goto end;
 
-            // merge together adjacent EXTENT_DATAs pointing to same extent
-
-            le = fcb->extents.Flink;
-            while (le != &fcb->extents) {
-                LIST_ENTRY* le2 = le->Flink;
-                extent* ext = CONTAINING_RECORD(le, extent, list_entry);
-
-                if ((ext->extent_data.type == BTRFS_FILE_EXTENT_REG || ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC) && le->Flink != &fcb->extents) {
-                    extent* nextext = CONTAINING_RECORD(le->Flink, extent, list_entry);
-
-                    if (ext->extent_data.type == nextext->extent_data.type) {
-                        if (ext->extent_data.disk_num_bytes != 0 && ext->extent_data.disk_bytenr == nextext->extent_data.disk_bytenr && ext->extent_data.disk_num_bytes == nextext->extent_data.disk_num_bytes &&
-                            nextext->offset == ext->offset + ext->extent_data.num_bytes && nextext->extent_data.offset == ext->extent_data.offset + ext->extent_data.num_bytes) {
-                            chunk* c;
-
-                            if (ext->extent_data.compression == BTRFS_COMPRESS_NONE && ext->csum) {
-                                ULONG len = (ULONG)((ext->extent_data.num_bytes + nextext->extent_data.num_bytes) >> fcb->Vcb->sector_shift);
-                                void* csum;
-
-                                csum = alloc_patiently(NonPagedPool, len * fcb->Vcb->csum_size);
-                                if (!csum) {
-                                    ERR("out of memory\n");
-                                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                                    goto end;
-                                }
-
-                                RtlCopyMemory(csum, ext->csum, (ULONG)((ext->extent_data.num_bytes * fcb->Vcb->csum_size) >> fcb->Vcb->sector_shift));
-                                RtlCopyMemory((uint8_t*)csum + ((ext->extent_data.num_bytes * fcb->Vcb->csum_size) >> fcb->Vcb->sector_shift), nextext->csum,
-                                              (ULONG)((nextext->extent_data.num_bytes * fcb->Vcb->csum_size) >> fcb->Vcb->sector_shift));
-
-                                ExFreePool(ext->csum);
-                                ext->csum = csum;
-                            }
-
-                            ext->extent_data.generation = fcb->Vcb->superblock.generation;
-                            ext->extent_data.num_bytes += nextext->extent_data.num_bytes;
-
-                            RemoveEntryList(&nextext->list_entry);
-
-                            if (nextext->csum)
-                                ExFreePool(nextext->csum);
-
-                            ExFreePool(nextext);
-
-                            c = get_chunk_from_address(fcb->Vcb, ext->extent_data.disk_bytenr);
-
-                            if (!c) {
-                                ERR("get_chunk_from_address(%I64x) failed\n", ext->extent_data.disk_bytenr);
-                            } else {
-                                Status = update_changed_extent_ref(fcb->Vcb, c, ext->extent_data.disk_bytenr,
-                                                                   ext->extent_data.disk_num_bytes,
-                                                                   fcb->subvol->id, fcb->inode,
-                                                                   ext->offset - ext->extent_data.offset, -1,
-                                                                   fcb->inode_item.flags & BTRFS_INODE_NODATASUM,
-                                                                   false, Irp, NULL);
-                                if (!NT_SUCCESS(Status)) {
-                                    ERR("update_changed_extent_ref returned %08lx\n", Status);
-                                    goto end;
-                                }
-                            }
-
-                            le2 = le;
-                        }
-                    }
-                }
-
-                le = le2;
-            }
+            Status = join_extents(fcb, Irp);
+            if (!NT_SUCCESS(Status))
+                goto end;
         }
 
         if (!fcb->created) {
