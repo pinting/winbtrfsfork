@@ -873,7 +873,7 @@ static NTSTATUS insert_cache_extent(fcb* fcb, uint64_t start, uint64_t length) {
             if (c->chunk_item->type == flags && (c->chunk_item->length - c->used) >= length) {
                 Status = insert_extent_chunk(fcb->Vcb, fcb, c, start, length, false,
                                              NULL, NULL, NULL, BTRFS_COMPRESS_NONE,
-                                             length, false, 0);
+                                             length, false, 0, NULL);
                 if (NT_SUCCESS(Status))
                     return STATUS_SUCCESS;
                 else if (Status != STATUS_DISK_FULL) {
@@ -900,7 +900,7 @@ static NTSTATUS insert_cache_extent(fcb* fcb, uint64_t start, uint64_t length) {
     if (c->chunk_item->type == flags && (c->chunk_item->length - c->used) >= length) {
         Status = insert_extent_chunk(fcb->Vcb, fcb, c, start, length, false, NULL,
                                      NULL, NULL, BTRFS_COMPRESS_NONE, length,
-                                     false, 0);
+                                     false, 0, NULL);
         if (NT_SUCCESS(Status))
             return STATUS_SUCCESS;
         else if (Status != STATUS_DISK_FULL) {

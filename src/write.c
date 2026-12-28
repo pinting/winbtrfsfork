@@ -2748,17 +2748,71 @@ void get_raid56_lock_range(chunk* c, uint64_t address, uint64_t length, uint64_t
     *locklen = (endoff - startoff) * datastripes;
 }
 
+static void init_write_context(write_data_context* wtc) {
+    KeInitializeEvent(&wtc->Event, NotificationEvent, false);
+    InitializeListHead(&wtc->stripes);
+    wtc->stripes_left = 0;
+    wtc->parity1 = wtc->parity2 = wtc->scratch = NULL;
+    wtc->mdl = wtc->parity1_mdl = wtc->parity2_mdl = NULL;
+}
+
+/* Sends a write to the devices. If that succeeds, finish_write has to follow. */
+static NTSTATUS start_write(device_extension* Vcb, uint64_t address, void* data, uint32_t length, write_data_context* wtc, PIRP Irp,
+                            chunk* c, bool file_write, uint64_t irp_offset, ULONG priority) {
+    NTSTATUS Status;
+    bool sent = false;
+
+    try {
+        Status = write_data(Vcb, address, data, length, wtc, Irp, c, file_write, irp_offset, priority);
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = GetExceptionCode();
+    }
+
+    if (!NT_SUCCESS(Status)) {
+        ERR("write_data returned %08lx\n", Status);
+        free_write_data_stripes(wtc);
+        return Status;
+    }
+
+    for (LIST_ENTRY* le = wtc->stripes.Flink; le != &wtc->stripes; le = le->Flink) {
+        write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
+
+        if (stripe->status != WriteDataStatus_Ignore) {
+            call_device(stripe->device, stripe->Irp);
+            sent = true;
+        }
+    }
+
+    if (!sent)
+        KeSetEvent(&wtc->Event, 0, false);
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS finish_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
+    NTSTATUS Status;
+
+    if (IsListEmpty(&wtc->stripes))
+        return STATUS_SUCCESS;
+
+    KeWaitForSingleObject(&wtc->Event, Executive, KernelMode, false, NULL);
+
+    // A paging write that fails loses the cached data: not because of one copy, if there's another one.
+    Status = check_write(Vcb, c, wtc);
+
+    free_write_data_stripes(wtc);
+
+    return Status;
+}
+
 __attribute__((nonnull(1,3)))
 NTSTATUS write_data_complete(device_extension* Vcb, uint64_t address, void* data, uint32_t length, PIRP Irp, chunk* c, bool file_write, uint64_t irp_offset, ULONG priority) {
     write_data_context wtc;
     NTSTATUS Status;
     uint64_t lockaddr, locklen;
+    bool parity;
 
-    KeInitializeEvent(&wtc.Event, NotificationEvent, false);
-    InitializeListHead(&wtc.stripes);
-    wtc.stripes_left = 0;
-    wtc.parity1 = wtc.parity2 = wtc.scratch = NULL;
-    wtc.mdl = wtc.parity1_mdl = wtc.parity2_mdl = NULL;
+    init_write_context(&wtc);
 
     if (!c) {
         c = get_chunk_from_address(Vcb, address);
@@ -2768,7 +2822,9 @@ NTSTATUS write_data_complete(device_extension* Vcb, uint64_t address, void* data
         }
     }
 
-    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5 || c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6) {
+    parity = c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6);
+
+    if (parity) {
         get_raid56_lock_range(c, address, length, &lockaddr, &locklen);
 
         Status = chunk_lock_range(Vcb, c, lockaddr, locklen);
@@ -2776,51 +2832,102 @@ NTSTATUS write_data_complete(device_extension* Vcb, uint64_t address, void* data
             return Status;
     }
 
-    try {
-        Status = write_data(Vcb, address, data, length, &wtc, Irp, c, file_write, irp_offset, priority);
-    } except (EXCEPTION_EXECUTE_HANDLER) {
-        Status = GetExceptionCode();
-    }
+    Status = start_write(Vcb, address, data, length, &wtc, Irp, c, file_write, irp_offset, priority);
 
-    if (!NT_SUCCESS(Status)) {
-        ERR("write_data returned %08lx\n", Status);
+    if (NT_SUCCESS(Status))
+        Status = finish_write(Vcb, c, &wtc);
 
-        if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5 || c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
-            chunk_unlock_range(Vcb, c, lockaddr, locklen);
-
-        free_write_data_stripes(&wtc);
-        return Status;
-    }
-
-    if (wtc.stripes.Flink != &wtc.stripes) {
-        // launch writes and wait
-        LIST_ENTRY* le = wtc.stripes.Flink;
-        bool no_wait = true;
-
-        while (le != &wtc.stripes) {
-            write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
-
-            if (stripe->status != WriteDataStatus_Ignore) {
-                call_device(stripe->device, stripe->Irp);
-                no_wait = false;
-            }
-
-            le = le->Flink;
-        }
-
-        if (!no_wait)
-            KeWaitForSingleObject(&wtc.Event, Executive, KernelMode, false, NULL);
-
-        // A paging write that fails loses the cached data: not because of one copy, if there's another one.
-        Status = check_write(Vcb, c, &wtc);
-
-        free_write_data_stripes(&wtc);
-    }
-
-    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5 || c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
+    if (parity)
         chunk_unlock_range(Vcb, c, lockaddr, locklen);
 
     return Status;
+}
+
+/* The parts of a write that go to different places on the disk are written at the same time. Each of them is started as soon
+ * as its place is known, and all are waited for at the end, before anybody hears that the write is done. */
+
+#define MAX_BATCHED_WRITES 64
+
+typedef struct {
+    write_data_context wtc;
+    chunk* c;
+    LIST_ENTRY list_entry;
+} batched_write;
+
+static void init_write_batch(write_batch* batch) {
+    InitializeListHead(&batch->writes);
+    batch->num = 0;
+    batch->Status = STATUS_SUCCESS;
+}
+
+static void finish_first_write(device_extension* Vcb, write_batch* batch) {
+    batched_write* bw = CONTAINING_RECORD(RemoveHeadList(&batch->writes), batched_write, list_entry);
+    NTSTATUS Status = finish_write(Vcb, bw->c, &bw->wtc);
+
+    if (!NT_SUCCESS(Status)) {
+        ERR("a part of a write failed with %08lx\n", Status);
+        batch->Status = Status;
+    }
+
+    ExFreePool(bw);
+    batch->num--;
+}
+
+/* Waits for all of a batch's writes, and returns whether one failed. */
+static NTSTATUS finish_write_batch(device_extension* Vcb, write_batch* batch) {
+    while (!IsListEmpty(&batch->writes)) {
+        finish_first_write(Vcb, batch);
+    }
+
+    return batch->Status;
+}
+
+/* write_data_complete for a part of a write. The data has to stay where it is until finish_write_batch. */
+__attribute__((nonnull(1,3,9)))
+static NTSTATUS write_part(device_extension* Vcb, uint64_t address, void* data, uint32_t length, PIRP Irp, bool file_write,
+                           uint64_t irp_offset, ULONG priority, write_batch* batch) {
+    NTSTATUS Status;
+    chunk* c = get_chunk_from_address(Vcb, address);
+    batched_write* bw = NULL;
+
+    if (!c) {
+        ERR("could not get chunk for address %I64x\n", address);
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    // two parts may be in the same stripe, whose parity both change
+    if (!(c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6)))
+        bw = ExAllocatePoolWithTag(NonPagedPool, sizeof(batched_write), ALLOC_TAG);
+
+    if (!bw) // (or there's no memory)
+        return write_data_complete(Vcb, address, data, length, Irp, c, file_write, irp_offset, priority);
+
+    if (batch->num == MAX_BATCHED_WRITES)
+        finish_first_write(Vcb, batch);
+
+    init_write_context(&bw->wtc);
+    bw->c = c;
+
+    Status = start_write(Vcb, address, data, length, &bw->wtc, Irp, c, file_write, irp_offset, priority);
+
+    if (!NT_SUCCESS(Status)) {
+        ExFreePool(bw);
+
+        // The others may have what it lacked.
+        if (Status == STATUS_INSUFFICIENT_RESOURCES && batch->num > 0) {
+            Status = finish_write_batch(Vcb, batch);
+
+            if (NT_SUCCESS(Status))
+                Status = write_data_complete(Vcb, address, data, length, Irp, c, file_write, irp_offset, priority);
+        }
+
+        return Status;
+    }
+
+    InsertTailList(&batch->writes, &bw->list_entry);
+    batch->num++;
+
+    return STATUS_SUCCESS;
 }
 
 __attribute__((nonnull(2,3)))
@@ -3571,7 +3678,7 @@ NTSTATUS insert_extent_chunk(_In_ device_extension* Vcb, _In_ fcb* fcb, _In_ chu
                              _In_ uint64_t start_data, _In_ uint64_t length, _In_ bool prealloc,
                              _In_opt_ void* data, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback,
                              _In_ uint8_t compression, _In_ uint64_t ram_bytes, _In_ bool file_write,
-                             _In_ uint64_t irp_offset) {
+                             _In_ uint64_t irp_offset, _In_opt_ write_batch* batch) {
     uint64_t address;
     NTSTATUS Status;
     struct btrfs_file_extent_item* ed;
@@ -3658,10 +3765,15 @@ NTSTATUS insert_extent_chunk(_In_ device_extension* Vcb, _In_ fcb* fcb, _In_ chu
     release_chunk_lock(c, Vcb);
 
     if (data) {
-        Status = write_data_complete(Vcb, address, data, (uint32_t)length, Irp, NULL, file_write, irp_offset,
-                                     fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ? HighPagePriority : NormalPagePriority);
+        ULONG priority = fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ? HighPagePriority : NormalPagePriority;
+
+        if (batch)
+            Status = write_part(Vcb, address, data, (uint32_t)length, Irp, file_write, irp_offset, priority, batch);
+        else
+            Status = write_data_complete(Vcb, address, data, (uint32_t)length, Irp, c, file_write, irp_offset, priority);
+
         if (!NT_SUCCESS(Status)) {
-            ERR("write_data_complete returned %08lx\n", Status);
+            ERR("writing the data returned %08lx\n", Status);
             acquire_chunk_lock(c, Vcb); // so error path will release it (FIXME)
             return Status;
         }
@@ -3673,7 +3785,7 @@ NTSTATUS insert_extent_chunk(_In_ device_extension* Vcb, _In_ fcb* fcb, _In_ chu
 __attribute__((nonnull(1,2,5,7,10)))
 static NTSTATUS try_extend_data(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                                 uint64_t length, void* data, PIRP Irp, uint64_t* written,
-                                bool file_write, uint64_t irp_offset, LIST_ENTRY* rollback) {
+                                bool file_write, uint64_t irp_offset, write_batch* batch, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     struct btrfs_file_extent_item* ed;
     chunk* c;
@@ -3743,7 +3855,7 @@ static NTSTATUS try_extend_data(device_extension* Vcb, fcb* fcb, uint64_t start_
 
         Status = insert_extent_chunk(Vcb, fcb, c, start_data, newlen, false,
                                      data, Irp, rollback, BTRFS_COMPRESS_NONE,
-                                     newlen, file_write, irp_offset);
+                                     newlen, file_write, irp_offset, batch);
 
         if (NT_SUCCESS(Status)) {
             *written += newlen;
@@ -3760,72 +3872,85 @@ static NTSTATUS try_extend_data(device_extension* Vcb, fcb* fcb, uint64_t start_
 }
 
 __attribute__((nonnull(1)))
-static NTSTATUS insert_chunk_fragmented(fcb* fcb, uint64_t start, uint64_t length, uint8_t* data, bool prealloc, LIST_ENTRY* rollback) {
+static NTSTATUS insert_chunk_fragmented(fcb* fcb, uint64_t start, uint64_t length, uint8_t* data, bool prealloc, write_batch* batch,
+                                        LIST_ENTRY* rollback) {
     LIST_ENTRY* le;
     uint64_t flags = fcb->Vcb->data_flags;
     bool page_file = fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE;
     NTSTATUS Status;
     chunk* c;
 
-    ExAcquireResourceExclusiveLite(&fcb->Vcb->chunk_lock, true);
+    while (true) {
+        ExAcquireResourceSharedLite(&fcb->Vcb->chunk_lock, true);
 
-    // first create as many chunks as we can (FIXME: this probably isn't a good idea)
-    do {
-        Status = alloc_chunk(fcb->Vcb, flags, &c, false);
-    } while (NT_SUCCESS(Status));
+        le = fcb->Vcb->chunks.Flink;
+        while (le != &fcb->Vcb->chunks) {
+            c = CONTAINING_RECORD(le, chunk, list_entry);
 
-    if (Status != STATUS_DISK_FULL) {
-        ERR("alloc_chunk returned %08lx\n", Status);
-        ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
-        return Status;
-    }
+            if (!c->readonly && !c->reloc) {
+                acquire_chunk_lock(c, fcb->Vcb);
 
-    ExConvertExclusiveToSharedLite(&fcb->Vcb->chunk_lock);
+                // (one that was too small as a whole for the write hasn't been looked into yet)
+                if (c->chunk_item->type == flags && !c->cache_loaded) {
+                    Status = load_cache_chunk(fcb->Vcb, c, NULL);
 
-    le = fcb->Vcb->chunks.Flink;
-    while (le != &fcb->Vcb->chunks) {
-        c = CONTAINING_RECORD(le, chunk, list_entry);
-
-        if (!c->readonly && !c->reloc) {
-            acquire_chunk_lock(c, fcb->Vcb);
-
-            if (c->chunk_item->type == flags) {
-                while (!IsListEmpty(&c->space.list) && length > 0) {
-                    space* s = find_largest_space(&c->space);
-                    uint64_t extlen = min(length, s->size);
-
-                    Status = insert_extent_chunk(fcb->Vcb, fcb, c, start, extlen,
-                                                 prealloc && !page_file, data, NULL,
-                                                 rollback, BTRFS_COMPRESS_NONE, extlen,
-                                                 false, 0);
-                    if (NT_SUCCESS(Status)) {
-                        start += extlen;
-                        length -= extlen;
-                        if (data)
-                            data += extlen;
-
-                        acquire_chunk_lock(c, fcb->Vcb);
-                    } else if (Status != STATUS_DISK_FULL) {
-                        release_chunk_lock(c, fcb->Vcb);
-                        ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
-                        return Status;
-                    } else
-                        break; // the same piece would be tried again and again: on to the next chunk
+                    if (!NT_SUCCESS(Status))
+                        ERR("load_cache_chunk returned %08lx\n", Status);
                 }
+
+                if (c->chunk_item->type == flags) {
+                    while (!IsListEmpty(&c->space.list) && length > 0) {
+                        space* s = find_largest_space(&c->space);
+                        uint64_t extlen = min(length, s->size);
+
+                        Status = insert_extent_chunk(fcb->Vcb, fcb, c, start, extlen,
+                                                     prealloc && !page_file, data, NULL,
+                                                     rollback, BTRFS_COMPRESS_NONE, extlen,
+                                                     false, 0, batch);
+                        if (NT_SUCCESS(Status)) {
+                            start += extlen;
+                            length -= extlen;
+                            if (data)
+                                data += extlen;
+
+                            acquire_chunk_lock(c, fcb->Vcb);
+                        } else if (Status != STATUS_DISK_FULL) {
+                            release_chunk_lock(c, fcb->Vcb);
+                            ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
+                            return Status;
+                        } else
+                            break; // the same piece would be tried again and again: on to the next chunk
+                    }
+                }
+
+                release_chunk_lock(c, fcb->Vcb);
+
+                if (length == 0)
+                    break;
             }
 
-            release_chunk_lock(c, fcb->Vcb);
-
-            if (length == 0)
-                break;
+            le = le->Flink;
         }
 
-        le = le->Flink;
+        ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
+
+        if (length == 0)
+            return STATUS_SUCCESS;
+
+        // One more chunk, if there's room, only when it's needed: what's left of the disk may have to become metadata.
+        ExAcquireResourceExclusiveLite(&fcb->Vcb->chunk_lock, true);
+
+        Status = alloc_chunk(fcb->Vcb, flags, &c, false);
+
+        ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
+
+        if (!NT_SUCCESS(Status)) {
+            if (Status != STATUS_DISK_FULL)
+                ERR("alloc_chunk returned %08lx\n", Status);
+
+            return Status;
+        }
     }
-
-    ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
-
-    return length == 0 ? STATUS_SUCCESS : STATUS_DISK_FULL;
 }
 
 __attribute__((nonnull(1,4)))
@@ -3854,7 +3979,7 @@ static NTSTATUS insert_prealloc_extent2(fcb* fcb, uint64_t start, uint64_t lengt
                     Status = insert_extent_chunk(fcb->Vcb, fcb, c, start, extlen,
                                                  !page_file, NULL, NULL, rollback,
                                                  BTRFS_COMPRESS_NONE, extlen,
-                                                 false, 0);
+                                                 false, 0, NULL);
                     if (NT_SUCCESS(Status)) {
                         ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
                         goto cont;
@@ -3893,7 +4018,7 @@ static NTSTATUS insert_prealloc_extent2(fcb* fcb, uint64_t start, uint64_t lengt
             if (c->chunk_item->type == flags && (c->chunk_item->length - c->used) >= extlen) {
                 Status = insert_extent_chunk(fcb->Vcb, fcb, c, start, extlen, !page_file,
                                              NULL, NULL, rollback, BTRFS_COMPRESS_NONE,
-                                             extlen, false, 0);
+                                             extlen, false, 0, NULL);
                 if (NT_SUCCESS(Status))
                     goto cont;
                 else if (Status != STATUS_DISK_FULL) {
@@ -3905,7 +4030,7 @@ static NTSTATUS insert_prealloc_extent2(fcb* fcb, uint64_t start, uint64_t lengt
             release_chunk_lock(c, fcb->Vcb);
         }
 
-        Status = insert_chunk_fragmented(fcb, start, length, NULL, true, rollback);
+        Status = insert_chunk_fragmented(fcb, start, length, NULL, true, NULL, rollback);
         if (!NT_SUCCESS(Status))
             ERR("insert_chunk_fragmented returned %08lx\n", Status);
 
@@ -4034,7 +4159,7 @@ NTSTATUS alloc_grown_part(fcb* fcb, PIRP Irp) {
 
 __attribute__((nonnull(1,2,5)))
 static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_data, uint64_t length, void* data,
-                              PIRP Irp, bool file_write, uint64_t irp_offset, LIST_ENTRY* rollback) {
+                              PIRP Irp, bool file_write, uint64_t irp_offset, write_batch* batch, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     LIST_ENTRY* le;
     chunk* c;
@@ -4044,7 +4169,7 @@ static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_da
 
     if (start_data > 0) {
         Status = try_extend_data(Vcb, fcb, start_data, length, data, Irp, &written,
-                                 file_write, irp_offset, rollback);
+                                 file_write, irp_offset, batch, rollback);
         if (!NT_SUCCESS(Status) && Status != STATUS_DISK_FULL)
             return Status;
 
@@ -4079,7 +4204,7 @@ static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_da
                 if (c->chunk_item->type == flags && (c->chunk_item->length - c->used) >= newlen) {
                     Status = insert_extent_chunk(Vcb, fcb, c, start_data, newlen, false,
                                                  data, Irp, rollback, BTRFS_COMPRESS_NONE,
-                                                 newlen, file_write, irp_offset);
+                                                 newlen, file_write, irp_offset, batch);
                     if (NT_SUCCESS(Status)) {
                         written += newlen;
 
@@ -4135,7 +4260,7 @@ static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_da
             if (c->chunk_item->type == flags && (c->chunk_item->length - c->used) >= newlen) {
                 Status = insert_extent_chunk(Vcb, fcb, c, start_data, newlen, false,
                                              data, Irp, rollback, BTRFS_COMPRESS_NONE,
-                                             newlen, file_write, irp_offset);
+                                             newlen, file_write, irp_offset, batch);
                 if (NT_SUCCESS(Status)) {
                     written += newlen;
 
@@ -4158,7 +4283,7 @@ static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_da
         }
 
         if (!done) {
-            Status = insert_chunk_fragmented(fcb, start_data, length, data, false, rollback);
+            Status = insert_chunk_fragmented(fcb, start_data, length, data, false, batch, rollback);
             if (!NT_SUCCESS(Status))
                 ERR("insert_chunk_fragmented returned %08lx\n", Status);
 
@@ -4668,7 +4793,7 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
 
 __attribute__((nonnull(1,2,5,6)))
 static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_data, uint64_t end_data, void* data, uint64_t* written,
-                                       PIRP Irp, bool file_write, uint64_t irp_offset, ULONG priority, LIST_ENTRY* rollback) {
+                                       PIRP Irp, bool file_write, uint64_t irp_offset, ULONG priority, write_batch* batch, LIST_ENTRY* rollback) {
     struct btrfs_file_extent_item* ed = &ext->extent_data;
     NTSTATUS Status;
     chunk* c = NULL;
@@ -4686,10 +4811,9 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
 
         newext->extent_data.type = BTRFS_FILE_EXTENT_REG;
 
-        Status = write_data_complete(fcb->Vcb, ed->disk_bytenr + ed->offset, (uint8_t*)data + ext->offset - start_data, (uint32_t)ed->num_bytes, Irp,
-                                     NULL, file_write, irp_offset + ext->offset - start_data, priority);
+        Status = write_part(fcb->Vcb, ed->disk_bytenr + ed->offset, (uint8_t*)data + ext->offset - start_data, (uint32_t)ed->num_bytes, Irp, file_write, irp_offset + ext->offset - start_data, priority, batch);
         if (!NT_SUCCESS(Status)) {
-            ERR("write_data_complete returned %08lx\n", Status);
+            ERR("write_part returned %08lx\n", Status);
             ExFreePool(newext);
             return Status;
         }
@@ -4762,10 +4886,10 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         newext2->extent_data.offset += end_data - ext->offset;
         newext2->extent_data.num_bytes -= end_data - ext->offset;
 
-        Status = write_data_complete(fcb->Vcb, ed->disk_bytenr + ed->offset, (uint8_t*)data + ext->offset - start_data, (uint32_t)(end_data - ext->offset),
-                                     Irp, NULL, file_write, irp_offset + ext->offset - start_data, priority);
+        Status = write_part(fcb->Vcb, ed->disk_bytenr + ed->offset, (uint8_t*)data + ext->offset - start_data, (uint32_t)(end_data - ext->offset),
+                                     Irp, file_write, irp_offset + ext->offset - start_data, priority, batch);
         if (!NT_SUCCESS(Status)) {
-            ERR("write_data_complete returned %08lx\n", Status);
+            ERR("write_part returned %08lx\n", Status);
             ExFreePool(newext1);
             ExFreePool(newext2);
             return Status;
@@ -4875,9 +4999,9 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         newext2->extent_data.offset += start_data - ext->offset;
         newext2->extent_data.num_bytes = ext->offset + ed->num_bytes - start_data;
 
-        Status = write_data_complete(fcb->Vcb, ed->disk_bytenr + newext2->extent_data.offset, data, (uint32_t)newext2->extent_data.num_bytes, Irp, NULL, file_write, irp_offset, priority);
+        Status = write_part(fcb->Vcb, ed->disk_bytenr + newext2->extent_data.offset, data, (uint32_t)newext2->extent_data.num_bytes, Irp, file_write, irp_offset, priority, batch);
         if (!NT_SUCCESS(Status)) {
-            ERR("write_data_complete returned %08lx\n", Status);
+            ERR("write_part returned %08lx\n", Status);
             ExFreePool(newext1);
             ExFreePool(newext2);
             return Status;
@@ -5000,9 +5124,9 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
         newext3->extent_data.offset += end_data - ext->offset;
         newext3->extent_data.num_bytes -= end_data - ext->offset;
 
-        Status = write_data_complete(fcb->Vcb, ed->disk_bytenr + newext2->extent_data.offset, data, (uint32_t)(end_data - start_data), Irp, NULL, file_write, irp_offset, priority);
+        Status = write_part(fcb->Vcb, ed->disk_bytenr + newext2->extent_data.offset, data, (uint32_t)(end_data - start_data), Irp, file_write, irp_offset, priority, batch);
         if (!NT_SUCCESS(Status)) {
-            ERR("write_data_complete returned %08lx\n", Status);
+            ERR("write_part returned %08lx\n", Status);
             ExFreePool(newext1);
             ExFreePool(newext2);
             ExFreePool(newext3);
@@ -5119,7 +5243,8 @@ static NTSTATUS do_write_file_prealloc(fcb* fcb, extent* ext, uint64_t start_dat
 }
 
 __attribute__((nonnull(1, 4)))
-NTSTATUS do_write_file(fcb* fcb, uint64_t start, uint64_t end_data, void* data, PIRP Irp, bool file_write, uint32_t irp_offset, LIST_ENTRY* rollback) {
+static NTSTATUS write_file_parts(fcb* fcb, uint64_t start, uint64_t end_data, void* data, PIRP Irp, bool file_write, uint32_t irp_offset,
+                                 write_batch* batch, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     LIST_ENTRY *le, *le2;
     uint64_t written = 0, length = end_data - start;
@@ -5165,7 +5290,7 @@ NTSTATUS do_write_file(fcb* fcb, uint64_t start, uint64_t end_data, void* data, 
                         return Status;
                     }
 
-                    Status = insert_extent(fcb->Vcb, fcb, start_write, ext->offset - start_write, (uint8_t*)data + written, Irp, file_write, irp_offset + written, rollback);
+                    Status = insert_extent(fcb->Vcb, fcb, start_write, ext->offset - start_write, (uint8_t*)data + written, Irp, file_write, irp_offset + written, batch, rollback);
                     if (!NT_SUCCESS(Status)) {
                         ERR("insert_extent returned %08lx\n", Status);
                         return Status;
@@ -5186,9 +5311,9 @@ NTSTATUS do_write_file(fcb* fcb, uint64_t start, uint64_t end_data, void* data, 
 
                     TRACE("doing non-COW write to %I64x\n", writeaddr);
 
-                    Status = write_data_complete(fcb->Vcb, writeaddr, (uint8_t*)data + written, (uint32_t)write_len, Irp, NULL, file_write, irp_offset + written, priority);
+                    Status = write_part(fcb->Vcb, writeaddr, (uint8_t*)data + written, (uint32_t)write_len, Irp, file_write, irp_offset + written, priority, batch);
                     if (!NT_SUCCESS(Status)) {
-                        ERR("write_data_complete returned %08lx\n", Status);
+                        ERR("write_part returned %08lx\n", Status);
                         return Status;
                     }
 
@@ -5214,7 +5339,7 @@ NTSTATUS do_write_file(fcb* fcb, uint64_t start, uint64_t end_data, void* data, 
                     uint64_t write_len;
 
                     Status = do_write_file_prealloc(fcb, ext, start + written, end_data, (uint8_t*)data + written, &write_len,
-                                                    Irp, file_write, irp_offset + written, priority, rollback);
+                                                    Irp, file_write, irp_offset + written, priority, batch, rollback);
                     if (!NT_SUCCESS(Status)) {
                         ERR("do_write_file_prealloc returned %08lx\n", Status);
                         return Status;
@@ -5248,7 +5373,7 @@ nextitem:
             return Status;
         }
 
-        Status = insert_extent(fcb->Vcb, fcb, start_write, end_data - start_write, (uint8_t*)data + written, Irp, file_write, irp_offset + written, rollback);
+        Status = insert_extent(fcb->Vcb, fcb, start_write, end_data - start_write, (uint8_t*)data + written, Irp, file_write, irp_offset + written, batch, rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("insert_extent returned %08lx\n", Status);
             return Status;
@@ -5284,6 +5409,21 @@ nextitem:
     }
 
     return STATUS_SUCCESS;
+}
+
+__attribute__((nonnull(1, 4)))
+NTSTATUS do_write_file(fcb* fcb, uint64_t start, uint64_t end_data, void* data, PIRP Irp, bool file_write, uint32_t irp_offset, LIST_ENTRY* rollback) {
+    write_batch batch;
+    NTSTATUS Status, Status2;
+
+    init_write_batch(&batch);
+
+    Status = write_file_parts(fcb, start, end_data, data, Irp, file_write, irp_offset, &batch, rollback);
+
+    // in any case: the data and the places on the disk are the caller's again afterwards
+    Status2 = finish_write_batch(fcb->Vcb, &batch);
+
+    return NT_SUCCESS(Status) ? Status2 : Status;
 }
 
 NTSTATUS compress_inline(fcb* fcb, uint8_t* buf, unsigned int length,
