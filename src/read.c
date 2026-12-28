@@ -2834,6 +2834,7 @@ typedef struct {
     bool mdl;
     void* data;
     uint8_t compression;
+    bool done; // read already, by read_parts_at_once
     unsigned int num_extents;
     read_part_extent extents[1];
 } read_part;
@@ -2846,6 +2847,187 @@ typedef struct {
     unsigned int offset;
     size_t length;
 } comp_calc_job;
+
+#define MAX_READS_AT_ONCE 64
+#define MAX_READ_AT_ONCE 0x40000 // of one part: a longer one keeps the disk busy by itself
+
+typedef struct {
+    LONG left;
+    KEVENT event;
+} reads_at_once;
+
+typedef struct {
+    read_part* rp;
+    PIRP Irp;
+    PMDL mdl;
+    uint8_t* buf;
+    device* dev;
+} read_at_once;
+
+_Function_class_(IO_COMPLETION_ROUTINE)
+static NTSTATUS __stdcall read_at_once_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
+    reads_at_once* all = conptr;
+
+    UNUSED(DeviceObject);
+    UNUSED(Irp);
+
+    if (InterlockedDecrement(&all->left) == 0)
+        KeSetEvent(&all->event, 0, false);
+
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+// The next copy's stripe of a chunk with whole copies (or only one), as read_data takes it, or -1.
+static int choose_copy(chunk* c) {
+    const struct btrfs_chunk* ci = c->chunk_item;
+
+    if (ci->type & (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6))
+        return -1;
+
+    for (uint16_t n = 0; n < ci->num_stripes; n++) {
+        uint16_t i = (c->last_stripe + n) % ci->num_stripes;
+
+        if (c->devices[i] && c->devices[i]->devobj) {
+            c->last_stripe = (i + 1) % ci->num_stripes;
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+static bool prepare_read_at_once(read_at_once* rao, read_part* rp, uint8_t* buf, reads_at_once* all) {
+    int stripe = choose_copy(rp->c);
+    PIO_STACK_LOCATION IrpSp;
+
+    if (stripe < 0)
+        return false;
+
+    rao->rp = rp;
+    rao->buf = buf;
+    rao->dev = rp->c->devices[stripe];
+    rao->Irp = IoAllocateIrp(rao->dev->devobj->StackSize, false);
+    rao->mdl = IoAllocateMdl(buf, rp->to_read, false, false, NULL);
+
+    if (!rao->Irp || !rao->mdl) {
+        if (rao->Irp)
+            IoFreeIrp(rao->Irp);
+
+        if (rao->mdl)
+            IoFreeMdl(rao->mdl);
+
+        return false;
+    }
+
+    MmBuildMdlForNonPagedPool(rao->mdl);
+
+    IrpSp = IoGetNextIrpStackLocation(rao->Irp);
+    IrpSp->MajorFunction = IRP_MJ_READ;
+    IrpSp->MinorFunction = IRP_MN_NORMAL;
+    IrpSp->FileObject = rao->dev->fileobj;
+    IrpSp->Parameters.Read.Length = rp->to_read;
+    IrpSp->Parameters.Read.ByteOffset.QuadPart = rp->addr - rp->c->offset + rp->c->chunk_item->stripe[stripe].offset;
+
+    if (rao->dev->devobj->Flags & DO_DIRECT_IO)
+        rao->Irp->MdlAddress = rao->mdl;
+    else {
+        rao->Irp->UserBuffer = buf;
+
+        if (rao->dev->devobj->Flags & DO_BUFFERED_IO) {
+            rao->Irp->AssociatedIrp.SystemBuffer = buf;
+            rao->Irp->Flags |= IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
+        }
+    }
+
+    IoSetCompletionRoutine(rao->Irp, read_at_once_completion, all, true, true, true);
+
+    return true;
+}
+
+/* A read of a file that lies in pieces: they are read from the disk at the same time, and not one after the other, which
+ * takes a time each. What arrives, and has the right checksum, is done. All the rest is left to read_data, which knows of
+ * other copies and repairs: a disk's error, wrong checksums, chunks with parity, and what there was no memory for. */
+static void read_parts_at_once(fcb* fcb, LIST_ENTRY* read_parts) {
+    device_extension* Vcb = fcb->Vcb;
+    read_at_once* raos = NULL;
+    LIST_ENTRY* le = read_parts->Flink;
+
+    if (!Vcb->log_to_phys_loaded || fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE)
+        return;
+
+    while (le != read_parts) {
+        LIST_ENTRY* first = le;
+        unsigned int num = 0, prepared = 0;
+        uint32_t length = 0, pos = 0;
+        reads_at_once all;
+        uint8_t* buf;
+
+        for (; le != read_parts && num < MAX_READS_AT_ONCE; le = le->Flink) {
+            read_part* rp = CONTAINING_RECORD(le, read_part, list_entry);
+
+            if (rp->to_read <= MAX_READ_AT_ONCE) {
+                num++;
+                length += rp->to_read;
+            }
+        }
+
+        if (num < 2)
+            break;
+
+        if (!raos)
+            raos = ExAllocatePoolWithTag(NonPagedPool, sizeof(read_at_once) * MAX_READS_AT_ONCE, ALLOC_TAG);
+
+        buf = raos ? ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG) : NULL;
+        if (!buf)
+            break;
+
+        for (LIST_ENTRY* le2 = first; le2 != le; le2 = le2->Flink) {
+            read_part* rp = CONTAINING_RECORD(le2, read_part, list_entry);
+
+            if (rp->to_read <= MAX_READ_AT_ONCE) {
+                if (prepare_read_at_once(&raos[prepared], rp, buf + pos, &all))
+                    prepared++;
+
+                pos += rp->to_read;
+            }
+        }
+
+        if (prepared > 0) {
+            KeInitializeEvent(&all.event, NotificationEvent, false);
+            all.left = prepared;
+
+            for (unsigned int i = 0; i < prepared; i++) {
+                call_device(raos[i].dev, raos[i].Irp);
+            }
+
+            KeWaitForSingleObject(&all.event, Executive, KernelMode, false, NULL);
+        }
+
+        length = 0;
+
+        for (unsigned int i = 0; i < prepared; i++) {
+            read_part* rp = raos[i].rp;
+
+            if (NT_SUCCESS(raos[i].Irp->IoStatus.Status) && raos[i].Irp->IoStatus.Information == rp->to_read &&
+                (!rp->csum || NT_SUCCESS(check_csum(Vcb, raos[i].buf, rp->to_read >> Vcb->sector_shift, rp->csum)))) {
+                RtlCopyMemory(rp->buf, raos[i].buf, rp->to_read);
+                rp->done = true;
+            }
+
+            length += rp->to_read;
+            IoFreeMdl(raos[i].mdl);
+            IoFreeIrp(raos[i].Irp);
+        }
+
+        if (diskacc)
+            fFsRtlUpdateDiskCounters(length, 0);
+
+        ExFreePool(buf);
+    }
+
+    if (raos)
+        ExFreePool(raos);
+}
 
 __attribute__((nonnull(1, 2)))
 NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULONG* pbr, PIRP Irp) {
@@ -3018,6 +3200,7 @@ NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULO
                     rp->bumpoff = 0;
                     rp->num_extents = 1;
                     rp->csum_free = false;
+                    rp->done = false;
 
                     rp->read = (uint32_t)(len - rp->extents[0].off);
                     if (rp->read > length) rp->read = (uint32_t)length;
@@ -3146,6 +3329,7 @@ nextitem:
                 rp2->read = last_rp->read + rp->read;
                 rp2->to_read = last_rp->to_read + rp->to_read;
                 rp2->csum_free = false;
+                rp2->done = false;
 
                 if (last_rp->csum) {
                     uint32_t sectors = (last_rp->to_read + rp->to_read) >> fcb->Vcb->sector_shift;
@@ -3218,15 +3402,19 @@ nextitem:
         }
     }
 
+    read_parts_at_once(fcb, &read_parts);
+
     le = read_parts.Flink;
     while (le != &read_parts) {
         read_part* rp = CONTAINING_RECORD(le, read_part, list_entry);
 
-        Status = read_data(fcb->Vcb, rp->addr, rp->to_read, rp->csum, false, rp->buf, rp->c, NULL, Irp, 0, rp->mdl,
-                           fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ? HighPagePriority : NormalPagePriority);
-        if (!NT_SUCCESS(Status)) {
-            ERR("read_data returned %08lx\n", Status);
-            goto exit;
+        if (!rp->done) {
+            Status = read_data(fcb->Vcb, rp->addr, rp->to_read, rp->csum, false, rp->buf, rp->c, NULL, Irp, 0, rp->mdl,
+                               fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ? HighPagePriority : NormalPagePriority);
+            if (!NT_SUCCESS(Status)) {
+                ERR("read_data returned %08lx\n", Status);
+                goto exit;
+            }
         }
 
         if (rp->compression == BTRFS_COMPRESS_NONE) {
