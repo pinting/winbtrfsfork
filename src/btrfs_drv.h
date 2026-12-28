@@ -316,6 +316,7 @@ typedef struct _fcb {
     LIST_ENTRY xattrs;
     bool marked_as_orphan;
     bool mapped_orphan; // see keep_while_mapped
+    bool unused; // it's in Vcb->unused_fcbs (protected by unused_mutex)
     LONG open_count; // handles, by all of the file's names (a file_ref counts those by its own)
     bool replaced; // another fcb is the inode's now: nothing of this one is written
     bool case_sensitive;
@@ -351,6 +352,7 @@ typedef struct _fcb {
     LIST_ENTRY list_entry;
     LIST_ENTRY list_entry_all;
     LIST_ENTRY list_entry_dirty;
+    LIST_ENTRY list_entry_unused;
 } fcb;
 
 typedef struct _file_ref {
@@ -370,10 +372,11 @@ typedef struct _file_ref {
     char* dead_utf8;
 
     bool dirty;
+    bool unused; // it's in Vcb->unused_filerefs (protected by unused_mutex)
 
     LIST_ENTRY list_entry;
     LIST_ENTRY list_entry_dirty;
-    LIST_ENTRY list_entry_reap;
+    LIST_ENTRY list_entry_unused;
 } file_ref;
 
 typedef struct {
@@ -461,6 +464,7 @@ typedef struct _tree {
     bool write;
     bool is_unique;
     bool uniqueness_determined;
+    bool own_data; // no item of this leaf has its data in buf (which it may still have)
     uint8_t* buf;
     struct _tree_data** marks; // some of the items of a long leaf, in order: see find_item_in_tree
     uint32_t num_marks;
@@ -519,15 +523,9 @@ typedef struct {
 } batch_item;
 
 typedef struct {
-    struct btrfs_key key;
-    LIST_ENTRY items;
-    unsigned int num_items;
-    LIST_ENTRY list_entry;
-} batch_item_ind;
-
-typedef struct {
     root* r;
-    LIST_ENTRY items_ind;
+    LIST_ENTRY items;
+    bool unsorted; // see sort_batch_items
     LIST_ENTRY list_entry;
 } batch_root;
 
@@ -867,6 +865,9 @@ typedef struct _device_extension {
     LIST_ENTRY* trees_ptrs[256];
     FAST_MUTEX trees_list_mutex;
     LIST_ENTRY all_fcbs;
+    LIST_ENTRY unused_fcbs; // the last reference has gone, though there may be a new one: see reap_fcbs
+    LIST_ENTRY unused_filerefs;
+    FAST_MUTEX unused_mutex;
     LIST_ENTRY dirty_fcbs;
     ERESOURCE dirty_fcbs_lock;
     LIST_ENTRY dirty_filerefs;
@@ -1472,6 +1473,7 @@ NTSTATUS do_load_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, 
 void clear_rollback(LIST_ENTRY* rollback) __attribute__((nonnull(1)));
 void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) __attribute__((nonnull(1,2)));
 void free_trees_root(device_extension* Vcb, root* r) __attribute__((nonnull(1,2)));
+int compare_batch_items(_In_ const batch_item* a, _In_ const batch_item* b);
 NTSTATUS commit_batch_list(_Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb,
                            LIST_ENTRY* batchlist, PIRP Irp) __attribute__((nonnull(1,2)));
 void clear_batch_list(device_extension* Vcb, LIST_ENTRY* batchlist) __attribute__((nonnull(1,2)));

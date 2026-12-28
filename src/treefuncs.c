@@ -81,6 +81,7 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
     t->updated_extents = false;
     t->write = false;
     t->uniqueness_determined = false;
+    t->own_data = false;
 
     InitializeListHead(&t->itemlist);
     t->marks = NULL;
@@ -1459,16 +1460,10 @@ void clear_batch_list(device_extension* Vcb, LIST_ENTRY* batchlist) {
         LIST_ENTRY* le = RemoveHeadList(batchlist);
         batch_root* br = CONTAINING_RECORD(le, batch_root, list_entry);
 
-        while (!IsListEmpty(&br->items_ind)) {
-            batch_item_ind* bii = CONTAINING_RECORD(RemoveHeadList(&br->items_ind), batch_item_ind, list_entry);
+        while (!IsListEmpty(&br->items)) {
+            batch_item* bi = CONTAINING_RECORD(RemoveHeadList(&br->items), batch_item, list_entry);
 
-            while (!IsListEmpty(&bii->items)) {
-                batch_item* bi = CONTAINING_RECORD(RemoveHeadList(&bii->items), batch_item, list_entry);
-
-                ExFreeToPagedLookasideList(&Vcb->batch_item_lookaside, bi);
-            }
-
-            ExFreePool(bii);
+            ExFreeToPagedLookasideList(&Vcb->batch_item_lookaside, bi);
         }
 
         ExFreePool(br);
@@ -2159,6 +2154,74 @@ static void delete_changed_item(device_extension* Vcb, tree* t, tree_data* td, L
     t->write = true;
 }
 
+/* By key, and what's done to the same key by the kind of operation: deletions come first. */
+int compare_batch_items(const batch_item* a, const batch_item* b) {
+    int cmp = keycmp(a->key, b->key);
+
+    if (cmp != 0)
+        return cmp;
+
+    return a->operation < b->operation ? -1 : (a->operation > b->operation ? 1 : 0);
+}
+
+/* The two sorted lists, linked by Flink and ended by NULL, as one. Of equals, those of the first come first. */
+static LIST_ENTRY* merge_batch_items(LIST_ENTRY* a, LIST_ENTRY* b) {
+    LIST_ENTRY first;
+    LIST_ENTRY* last = &first;
+
+    while (a && b) {
+        LIST_ENTRY** next = compare_batch_items(CONTAINING_RECORD(a, batch_item, list_entry), CONTAINING_RECORD(b, batch_item, list_entry)) > 0 ? &b : &a;
+
+        last->Flink = *next;
+        last = *next;
+        *next = last->Flink;
+    }
+
+    last->Flink = a ? a : b;
+
+    return first.Flink;
+}
+
+/* What a commit changes in a tree comes file by file. Sorted all at once, after the last, it takes n log n steps;
+ * finding the place for each one as it came took n² for thousands of new names, whose hashes are in no order. Items that
+ * are equal stay in the order they came in. */
+static void sort_batch_items(LIST_ENTRY* items) {
+    LIST_ENTRY* runs[32] = { NULL }; // runs[i] is a sorted list of 2^i items, or none; the higher ones came earlier
+    LIST_ENTRY *le = items->Flink, *all = NULL, *prev = items;
+    unsigned int i;
+
+    items->Blink->Flink = NULL;
+
+    while (le) {
+        LIST_ENTRY* run = le;
+
+        le = le->Flink;
+        run->Flink = NULL;
+
+        for (i = 0; i < 31 && runs[i]; i++) {
+            run = merge_batch_items(runs[i], run);
+            runs[i] = NULL;
+        }
+
+        runs[i] = runs[i] ? merge_batch_items(runs[i], run) : run;
+    }
+
+    for (i = 0; i < 32; i++) {
+        if (runs[i])
+            all = all ? merge_batch_items(runs[i], all) : runs[i];
+    }
+
+    items->Flink = all;
+
+    for (le = all; le; le = le->Flink) {
+        le->Blink = prev;
+        prev = le;
+    }
+
+    prev->Flink = items;
+    items->Blink = prev;
+}
+
 __attribute__((nonnull(1,2)))
 static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, batch_root* br, PIRP Irp) {
     LIST_ENTRY items;
@@ -2167,19 +2230,16 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
 
     TRACE("root: %I64x\n", br->r->id);
 
+    if (br->unsorted)
+        sort_batch_items(&br->items);
+
     InitializeListHead(&items);
 
-    // move sub-lists into one big list
-
-    while (!IsListEmpty(&br->items_ind)) {
-        batch_item_ind* bii = CONTAINING_RECORD(RemoveHeadList(&br->items_ind), batch_item_ind, list_entry);
-
-        items.Blink->Flink = bii->items.Flink;
-        bii->items.Flink->Blink = items.Blink;
-        items.Blink = bii->items.Blink;
-        bii->items.Blink->Flink = &items;
-
-        ExFreePool(bii);
+    if (!IsListEmpty(&br->items)) {
+        items = br->items;
+        items.Flink->Blink = &items;
+        items.Blink->Flink = &items;
+        InitializeListHead(&br->items);
     }
 
     le = items.Flink;

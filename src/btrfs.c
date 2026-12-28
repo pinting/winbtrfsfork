@@ -1490,6 +1490,7 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
 
         t->is_unique = true;
         t->uniqueness_determined = true;
+        t->own_data = true;
         t->buf = NULL;
 
         r->treeholder.tree = t;
@@ -1906,13 +1907,41 @@ void mark_fileref_dirty(_In_ file_ref* fileref) {
     fileref->fcb->Vcb->need_write = true;
 }
 
+/* Lets go of a reference unless it's the last one, which goes with unused_mutex held: what has none is on a list then, and
+ * a commit finds it there, without looking at every file that's in memory. */
+static bool drop_reference(_Inout_ LONG* refcount) {
+    LONG n = *refcount;
+
+    while (n > 1) {
+        LONG now = InterlockedCompareExchange(refcount, n - 1, n);
+
+        if (now == n)
+            return true;
+
+        n = now;
+    }
+
+    return false;
+}
+
 #ifdef DEBUG_FCB_REFCOUNTS
 void _free_fcb(_Inout_ fcb* fcb, _In_ const char* func) {
-    LONG rc = InterlockedDecrement(&fcb->refcount);
+    LONG rc = fcb->refcount - 1;
 #else
 void free_fcb(_Inout_ fcb* fcb) {
-    InterlockedDecrement(&fcb->refcount);
 #endif
+    if (!drop_reference(&fcb->refcount)) {
+        device_extension* Vcb = fcb->Vcb;
+
+        ExAcquireFastMutex(&Vcb->unused_mutex);
+
+        if (InterlockedDecrement(&fcb->refcount) == 0 && !fcb->unused) {
+            fcb->unused = true;
+            InsertTailList(&Vcb->unused_fcbs, &fcb->list_entry_unused);
+        }
+
+        ExReleaseFastMutex(&Vcb->unused_mutex);
+    }
 
 #ifdef DEBUG_FCB_REFCOUNTS
     ERR("fcb %p (%s): refcount now %i (subvol %I64x, inode %I64x)\n", fcb, func, rc, fcb->subvol ? fcb->subvol->id : 0, fcb->inode);
@@ -1921,6 +1950,13 @@ void free_fcb(_Inout_ fcb* fcb) {
 
 void reap_fcb(fcb* fcb) {
     uint8_t c = fcb->hash >> 24;
+
+    ExAcquireFastMutex(&fcb->Vcb->unused_mutex);
+
+    if (fcb->unused)
+        RemoveEntryList(&fcb->list_entry_unused);
+
+    ExReleaseFastMutex(&fcb->Vcb->unused_mutex);
 
     forget_log_ranges(fcb);
 
@@ -2131,25 +2167,42 @@ void purge_mapped_orphans(fcb** cached, unsigned int num_cached) {
     }
 }
 
+/* Frees the files that nobody has open. Called with tree_lock held exclusively, so nobody can find one of them now. */
 void reap_fcbs(device_extension* Vcb) {
-    LIST_ENTRY* le;
+    LIST_ENTRY keep;
 
-    le = Vcb->all_fcbs.Flink;
-    while (le != &Vcb->all_fcbs) {
-        fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
-        LIST_ENTRY* le2 = le->Flink;
+    InitializeListHead(&keep);
 
-        // (free_mapped_orphans has yet to free the extents of a deleted file that was mapped)
-        if (fcb->refcount == 0 && !(is_mapped_orphan(fcb) && !Vcb->readonly && !Vcb->removing))
+    ExAcquireFastMutex(&Vcb->unused_mutex);
+
+    while (!IsListEmpty(&Vcb->unused_fcbs)) {
+        fcb* fcb = CONTAINING_RECORD(RemoveHeadList(&Vcb->unused_fcbs), struct _fcb, list_entry_unused);
+
+        if (fcb->refcount == 0 && is_mapped_orphan(fcb) && !Vcb->readonly && !Vcb->removing) {
+            // free_mapped_orphans has yet to free the extents of a deleted file that was mapped
+            InsertTailList(&keep, &fcb->list_entry_unused);
+            continue;
+        }
+
+        fcb->unused = false;
+
+        if (fcb->refcount == 0) {
+            ExReleaseFastMutex(&Vcb->unused_mutex);
             reap_fcb(fcb);
-
-        le = le2;
+            ExAcquireFastMutex(&Vcb->unused_mutex);
+        }
     }
+
+    while (!IsListEmpty(&keep)) {
+        InsertTailList(&Vcb->unused_fcbs, RemoveHeadList(&keep));
+    }
+
+    ExReleaseFastMutex(&Vcb->unused_mutex);
 }
 
 void free_fileref(_Inout_ file_ref* fr) {
 #if defined(_DEBUG) || defined(DEBUG_FCB_REFCOUNTS)
-    LONG rc = InterlockedDecrement(&fr->refcount);
+    LONG rc = fr->refcount - 1;
 
 #ifdef DEBUG_FCB_REFCOUNTS
     ERR("fileref %p: refcount now %i\n", fr, rc);
@@ -2161,9 +2214,20 @@ void free_fileref(_Inout_ file_ref* fr) {
         int3;
     }
 #endif
-#else
-    InterlockedDecrement(&fr->refcount);
 #endif
+
+    if (!drop_reference(&fr->refcount)) {
+        device_extension* Vcb = fr->fcb->Vcb;
+
+        ExAcquireFastMutex(&Vcb->unused_mutex);
+
+        if (InterlockedDecrement(&fr->refcount) == 0 && !fr->unused) {
+            fr->unused = true;
+            InsertTailList(&Vcb->unused_filerefs, &fr->list_entry_unused);
+        }
+
+        ExReleaseFastMutex(&Vcb->unused_mutex);
+    }
 }
 
 void reap_fileref(device_extension* Vcb, file_ref* fr) {
@@ -2172,6 +2236,13 @@ void reap_fileref(device_extension* Vcb, file_ref* fr) {
     // FIXME - do delete if needed
 
     // FIXME - throw error if children not empty
+
+    ExAcquireFastMutex(&Vcb->unused_mutex);
+
+    if (fr->unused)
+        RemoveEntryList(&fr->list_entry_unused);
+
+    ExReleaseFastMutex(&Vcb->unused_mutex);
 
     if (fr->fcb->fileref == fr)
         fr->fcb->fileref = NULL;
@@ -2207,28 +2278,23 @@ void reap_fileref(device_extension* Vcb, file_ref* fr) {
     ExFreeToPagedLookasideList(&Vcb->fileref_lookaside, fr);
 }
 
+/* The same for their names. Freeing one lets go of the folder it's in, which may put that on the list too. */
 void reap_filerefs(device_extension* Vcb) {
-    LIST_ENTRY list = { &list, &list };
+    ExAcquireFastMutex(&Vcb->unused_mutex);
 
-    InsertTailList(&list, &Vcb->root_fileref->list_entry_reap);
+    while (!IsListEmpty(&Vcb->unused_filerefs)) {
+        file_ref* fr = CONTAINING_RECORD(RemoveHeadList(&Vcb->unused_filerefs), file_ref, list_entry_unused);
 
-    for (LIST_ENTRY* le = list.Flink; le != &list; le = le->Flink) {
-        file_ref* fr = CONTAINING_RECORD(le, file_ref, list_entry_reap);
+        fr->unused = false;
 
-        for (LIST_ENTRY* le2 = fr->children.Flink; le2 != &fr->children; le2 = le2->Flink) {
-            file_ref* c = CONTAINING_RECORD(le2, file_ref, list_entry);
-            InsertTailList(&list, &c->list_entry_reap);
+        if (fr->refcount == 0) {
+            ExReleaseFastMutex(&Vcb->unused_mutex);
+            reap_fileref(Vcb, fr);
+            ExAcquireFastMutex(&Vcb->unused_mutex);
         }
     }
 
-    while (!IsListEmpty(&list)) {
-        file_ref* fr = CONTAINING_RECORD(list.Blink, file_ref, list_entry_reap);
-
-        RemoveEntryList(&fr->list_entry_reap);
-
-        if (fr->refcount == 0)
-            reap_fileref(Vcb, fr);
-    }
+    ExReleaseFastMutex(&Vcb->unused_mutex);
 }
 
 static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp) {
@@ -2419,6 +2485,9 @@ static void init_volume(_Out_ device_extension* Vcb) {
     InitializeListHead(&Vcb->trees);
     InitializeListHead(&Vcb->trees_hash);
     InitializeListHead(&Vcb->all_fcbs);
+    InitializeListHead(&Vcb->unused_fcbs);
+    InitializeListHead(&Vcb->unused_filerefs);
+    ExInitializeFastMutex(&Vcb->unused_mutex);
     InitializeListHead(&Vcb->dirty_fcbs);
     InitializeListHead(&Vcb->dirty_filerefs);
     InitializeListHead(&Vcb->dirty_subvols);
