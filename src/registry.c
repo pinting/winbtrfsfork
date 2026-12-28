@@ -39,7 +39,7 @@ NTSTATUS registry_load_volume_options(device_extension* Vcb) {
     mount_options* options = &Vcb->options;
     UNICODE_STRING path, ignoreus, compressus, compressforceus, compresstypeus, readonlyus, zliblevelus, flushintervalus,
                    maxinlineus, subvolidus, skipbalanceus, nobarrierus, notrimus, clearcacheus, allowdegradedus, zstdlevelus,
-                   norootdirus, nodatacowus, filemodeus, dirmodeus;
+                   norootdirus, nodatacowus, nologtreeus, filemodeus, dirmodeus;
     OBJECT_ATTRIBUTES oa;
     NTSTATUS Status;
     ULONG i, j, kvfilen, index, retlen;
@@ -62,6 +62,7 @@ NTSTATUS registry_load_volume_options(device_extension* Vcb) {
     options->subvol_id = 0;
     options->no_root_dir = mount_no_root_dir;
     options->nodatacow = mount_nodatacow;
+    options->no_log = mount_no_log_tree;
     options->file_mode = mount_file_mode;
     options->dir_mode = mount_dir_mode;
 
@@ -129,6 +130,7 @@ NTSTATUS registry_load_volume_options(device_extension* Vcb) {
     RtlInitUnicodeString(&zstdlevelus, L"ZstdLevel");
     RtlInitUnicodeString(&norootdirus, L"NoRootDir");
     RtlInitUnicodeString(&nodatacowus, L"NoDataCOW");
+    RtlInitUnicodeString(&nologtreeus, L"NoLogTree");
     RtlInitUnicodeString(&filemodeus, L"DefaultFileMode");
     RtlInitUnicodeString(&dirmodeus, L"DefaultDirMode");
 
@@ -211,6 +213,10 @@ NTSTATUS registry_load_volume_options(device_extension* Vcb) {
                 DWORD* val = (DWORD*)((uint8_t*)kvfi + kvfi->DataOffset);
 
                 options->nodatacow = *val;
+            } else if (FsRtlAreNamesEqual(&nologtreeus, &us, true, NULL) && kvfi->DataOffset > 0 && kvfi->DataLength > 0 && kvfi->Type == REG_DWORD) {
+                DWORD* val = (DWORD*)((uint8_t*)kvfi + kvfi->DataOffset);
+
+                options->no_log = *val;
             } else if (FsRtlAreNamesEqual(&filemodeus, &us, true, NULL) && kvfi->DataOffset > 0 && kvfi->DataLength > 0 && kvfi->Type == REG_DWORD) {
                 DWORD* val = (DWORD*)((uint8_t*)kvfi + kvfi->DataOffset);
 
@@ -833,6 +839,7 @@ void read_registry(PUNICODE_STRING regpath, bool refresh) {
     get_registry_value(h, L"ZstdLevel", REG_DWORD, &mount_zstd_level, sizeof(mount_zstd_level));
     get_registry_value(h, L"NoRootDir", REG_DWORD, &mount_no_root_dir, sizeof(mount_no_root_dir));
     get_registry_value(h, L"NoDataCOW", REG_DWORD, &mount_nodatacow, sizeof(mount_nodatacow));
+    get_registry_value(h, L"NoLogTree", REG_DWORD, &mount_no_log_tree, sizeof(mount_no_log_tree));
     get_registry_value(h, L"AllowRemovable", REG_DWORD, &mount_allow_removable, sizeof(mount_allow_removable));
     get_registry_value(h, L"DefaultFileMode", REG_DWORD, &mount_file_mode, sizeof(mount_file_mode));
     get_registry_value(h, L"DefaultDirMode", REG_DWORD, &mount_dir_mode, sizeof(mount_dir_mode));

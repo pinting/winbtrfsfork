@@ -5603,7 +5603,7 @@ again:
         // a new or emptied file's write-through handle: that is on the disk already when the call returns
         if ((Status == STATUS_SUCCESS || Status == STATUS_OPLOCK_BREAK_IN_PROGRESS) && !skip_lock && top_level &&
             IrpSp->Parameters.Create.Options & FILE_WRITE_THROUGH && !(IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) && Irp->IoStatus.Information != FILE_OPENED)
-            commit_for_flush(Vcb, false, Irp);
+            commit_for_flush(Vcb, NULL, false, Irp);
     }
 
 exit:

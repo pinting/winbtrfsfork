@@ -2428,7 +2428,10 @@ static void calc_superblock_checksum(struct btrfs_super_block* sb) {
     }
 }
 
-static NTSTATUS write_superblock(device_extension* Vcb, device* device, write_superblocks_context* context) {
+/* values: the superblock's contents, but for what is the device's own. A log only needs the first one: the other copies stay
+ * as the last commit has left them. */
+static NTSTATUS write_superblock(device_extension* Vcb, device* device, const struct btrfs_super_block* values,
+                                 const struct btrfs_dev_item* devitem, bool first_only, write_superblocks_context* context) {
     unsigned int i = 0;
 
     // All the documentation says that the Linux driver only writes one superblock
@@ -2446,12 +2449,12 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, write_su
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        RtlCopyMemory(sb, &Vcb->superblock, sizeof(struct btrfs_super_block));
+        RtlCopyMemory(sb, values, sizeof(struct btrfs_super_block));
 
         if (sblen > sizeof(struct btrfs_super_block))
             RtlZeroMemory((uint8_t*)sb + sizeof(struct btrfs_super_block), sblen - sizeof(struct btrfs_super_block));
 
-        RtlCopyMemory(&sb->dev_item, &device->devitem, sizeof(struct btrfs_dev_item));
+        RtlCopyMemory(&sb->dev_item, devitem, sizeof(struct btrfs_dev_item));
         sb->bytenr = superblock_addrs[i];
 
         calc_superblock_checksum(sb);
@@ -2521,6 +2524,9 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, write_su
         context->left++;
 
         i++;
+
+        if (first_only)
+            break;
     }
 
     if (i == 0)
@@ -2529,37 +2535,10 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, write_su
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS write_superblocks(device_extension* Vcb, PIRP Irp) {
-    uint64_t i;
+static NTSTATUS send_superblocks(device_extension* Vcb, const struct btrfs_super_block* values, bool log) {
     NTSTATUS Status;
     LIST_ENTRY* le;
     write_superblocks_context context;
-
-    TRACE("(%p)\n", Vcb);
-
-    le = Vcb->trees.Flink;
-    while (le != &Vcb->trees) {
-        tree* t = CONTAINING_RECORD(le, tree, list_entry);
-
-        if (t->write && !t->parent) {
-            if (t->root == Vcb->root_root) {
-                Vcb->superblock.root = t->new_address;
-                Vcb->superblock.root_level = t->header.level;
-            } else if (t->root == Vcb->chunk_root) {
-                Vcb->superblock.chunk_root = t->new_address;
-                Vcb->superblock.chunk_root_generation = t->header.generation;
-                Vcb->superblock.chunk_root_level = t->header.level;
-            }
-        }
-
-        le = le->Flink;
-    }
-
-    for (i = 0; i < BTRFS_NUM_BACKUP_ROOTS - 1; i++) {
-        RtlCopyMemory(&Vcb->superblock.super_roots[i], &Vcb->superblock.super_roots[i+1], sizeof(struct btrfs_root_backup));
-    }
-
-    update_backup_superblock(Vcb, &Vcb->superblock.super_roots[BTRFS_NUM_BACKUP_ROOTS - 1], Irp);
 
     KeInitializeEvent(&context.Event, NotificationEvent, false);
     InitializeListHead(&context.stripes);
@@ -2570,7 +2549,7 @@ static NTSTATUS write_superblocks(device_extension* Vcb, PIRP Irp) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
         if (dev->devobj && !dev->readonly) {
-            Status = write_superblock(Vcb, dev, &context);
+            Status = write_superblock(Vcb, dev, values, log ? &dev->committed_devitem : &dev->devitem, log, &context);
             if (!NT_SUCCESS(Status)) {
                 ERR("write_superblock returned %08lx\n", Status);
                 goto end;
@@ -2634,6 +2613,39 @@ end:
     }
 
     return Status;
+}
+
+static NTSTATUS write_superblocks(device_extension* Vcb, PIRP Irp) {
+    uint64_t i;
+    LIST_ENTRY* le;
+
+    TRACE("(%p)\n", Vcb);
+
+    le = Vcb->trees.Flink;
+    while (le != &Vcb->trees) {
+        tree* t = CONTAINING_RECORD(le, tree, list_entry);
+
+        if (t->write && !t->parent) {
+            if (t->root == Vcb->root_root) {
+                Vcb->superblock.root = t->new_address;
+                Vcb->superblock.root_level = t->header.level;
+            } else if (t->root == Vcb->chunk_root) {
+                Vcb->superblock.chunk_root = t->new_address;
+                Vcb->superblock.chunk_root_generation = t->header.generation;
+                Vcb->superblock.chunk_root_level = t->header.level;
+            }
+        }
+
+        le = le->Flink;
+    }
+
+    for (i = 0; i < BTRFS_NUM_BACKUP_ROOTS - 1; i++) {
+        RtlCopyMemory(&Vcb->superblock.super_roots[i], &Vcb->superblock.super_roots[i+1], sizeof(struct btrfs_root_backup));
+    }
+
+    update_backup_superblock(Vcb, &Vcb->superblock.super_roots[BTRFS_NUM_BACKUP_ROOTS - 1], Irp);
+
+    return send_superblocks(Vcb, &Vcb->superblock, false);
 }
 
 static NTSTATUS flush_changed_extent(device_extension* Vcb, chunk* c, changed_extent* ce,
@@ -4885,7 +4897,6 @@ typedef struct {
     uint32_t num;
 } extent_range;
 
-static __inline uint64_t csum_address(const extent* ext);
 
 static __inline bool extent_before(const extent* a, const extent* b, bool by_csum) {
     if (by_csum)
@@ -4932,24 +4943,6 @@ static void sort_extents(extent** exts, uint32_t num, bool by_csum) {
         exts[0] = last;
         sift_extent_down(exts, 0, i - 1, by_csum);
     }
-}
-
-// the sectors on the disk that an extent's checksums are of
-static __inline uint64_t csum_address(const extent* ext) {
-    const struct btrfs_file_extent_item* ed = &ext->extent_data;
-
-    return ed->compression == BTRFS_COMPRESS_NONE ? ed->disk_bytenr + ed->offset : ed->disk_bytenr;
-}
-
-static __inline uint64_t csum_sectors(const fcb* fcb, const extent* ext) {
-    const struct btrfs_file_extent_item* ed = &ext->extent_data;
-
-    return (ed->compression == BTRFS_COMPRESS_NONE ? ed->num_bytes : ed->disk_num_bytes) >> fcb->Vcb->sector_shift;
-}
-
-static __inline bool has_new_checksums(const extent* ext) {
-    return ext->inserted && ext->csum && ext->extent_data.type == BTRFS_FILE_EXTENT_REG &&
-           ext->extent_data.disk_num_bytes > 0; // not sparse
 }
 
 #define CSUM_RUN_SECTORS 65536
@@ -5835,6 +5828,8 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
     Status = STATUS_SUCCESS;
 
 end:
+    forget_log_ranges(fcb);
+
     if (fcb->dirty) {
         bool lock = false;
 
@@ -7738,6 +7733,42 @@ static NTSTATUS flush_subvol(device_extension* Vcb, root* r, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+// What has been written so far is on the disk before the superblock is, and that before this returns.
+NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t level) {
+    NTSTATUS Status;
+
+    if (!Vcb->options.no_barrier) {
+        Status = flush_disk_caches(Vcb);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    Vcb->log.superblock.log_root = log_root;
+    Vcb->log.superblock.log_root_level = level;
+
+    Status = send_superblocks(Vcb, &Vcb->log.superblock, true);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    return Vcb->options.no_barrier ? STATUS_SUCCESS : flush_disk_caches(Vcb);
+}
+
+// The last commit's superblock, for the log: from now on, Vcb->superblock is the next one's.
+static void keep_superblock(device_extension* Vcb) {
+    Vcb->log.superblock = Vcb->superblock;
+    Vcb->log.possible = Vcb->root_root->treeholder.tree != NULL;
+
+    if (Vcb->log.possible)
+        RtlCopyMemory(Vcb->log.chunk_tree_uuid, Vcb->root_root->treeholder.tree->header.chunk_tree_uuid, BTRFS_UUID_SIZE);
+
+    for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices; le = le->Flink) {
+        device* dev = CONTAINING_RECORD(le, device, list_entry);
+
+        dev->committed_devitem = dev->devitem;
+        dev->committed = dev->devobj && !dev->readonly;
+    }
+}
+
 static NTSTATUS test_not_full(device_extension* Vcb) {
     uint64_t reserve, could_alloc, free_space;
     LIST_ENTRY* le;
@@ -8108,6 +8139,12 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
     // block that can't be read from now on fails the commit before the superblock is written.
     Vcb->tree_load_failed = false;
 
+    Status = end_log(Vcb);
+    if (!NT_SUCCESS(Status)) {
+        ERR("end_log returned %08lx\n", Status);
+        return Status;
+    }
+
 #ifdef DEBUG_FLUSH_TIMES
     time1 = KeQueryPerformanceCounter(&freq);
 #endif
@@ -8457,6 +8494,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
     }
 
     note_committed_roots(Vcb);
+    keep_superblock(Vcb);
 
     vde = Vcb->vde;
 

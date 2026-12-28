@@ -5598,7 +5598,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
     bool append = offset.LowPart == FILE_WRITE_TO_END_OF_FILE && offset.HighPart == -1;
     ULONG filter = 0, orig_length = *length;
     old_sizes old;
-    bool grown = false, write_out = false;
+    bool grown = false, write_out = false, logging = false;
+    PKTHREAD outer_writer = NULL;
 
     TRACE("(%p, %p, %I64x, %p, %lx, %u, %u)\n", Vcb, FileObject, offset.QuadPart, buf, *length, paging_io, no_cache);
 
@@ -5779,6 +5780,18 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         make_inline = false;
     else
         make_inline = may_be_inline(fcb, newlength);
+
+    /* From here to the end, what this thread changes in the file is noted for the log: see logtree.c. Data within the inode
+     * isn't logged. (A page file's writes hold the file's lock shared, and change nothing but the data.) */
+    if (!fcb->ads && !pagefile && !make_inline && !fcb_is_inline(fcb) && ExIsResourceAcquiredExclusiveLite(fcb->Header.Resource)) {
+        outer_writer = fcb->plain_writer; // (the copy to the cache can bring a paging write of its own)
+        fcb->plain_writer = KeGetCurrentThread();
+        logging = true;
+
+        if (changed_length)
+            add_log_range(fcb, fcb->inode_item.size & ~(uint64_t)(Vcb->superblock.sectorsize - 1),
+                          sector_align(newlength, Vcb->superblock.sectorsize));
+    }
 
     if (changed_length) {
         if (newlength > (uint64_t)fcb->Header.AllocationSize.QuadPart) {
@@ -5966,6 +5979,9 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                 end_data = max(end_data, inline_end);
             }
         }
+
+        if (logging)
+            add_log_range(fcb, start_data, end_data);
 
         fcb->Header.ValidDataLength.QuadPart = newlength;
         TRACE("fcb %p FileSize = %I64x\n", fcb, fcb->Header.FileSize.QuadPart);
@@ -6211,6 +6227,13 @@ end:
         }
     }
 
+    if (logging) {
+        fcb->plain_writer = outer_writer;
+
+        if (!NT_SUCCESS(Status))
+            fcb->log_full = true;
+    }
+
     if (acquired_fcb_lock)
         ExReleaseResourceLite(fcb->Header.Resource);
 
@@ -6334,7 +6357,7 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
     // FILE_FLAG_WRITE_THROUGH: what the call wrote is on the disk when it returns, and can be found there
     if (NT_SUCCESS(Status) && Status != STATUS_PENDING && IrpSp->FileObject->Flags & FO_WRITE_THROUGH &&
         !(Irp->Flags & IRP_PAGING_IO) && IoGetTopLevelIrp() == Irp)
-        Status = commit_for_flush(Vcb, false, Irp);
+        Status = commit_for_flush(Vcb, IrpSp->FileObject->FsContext, false, Irp);
 
     return Status;
 }
@@ -6437,7 +6460,7 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
             Status = STATUS_SUCCESS;
 
             if (FileObject->Flags & FO_WRITE_THROUGH && top_level)
-                Status = commit_for_flush(Vcb, false, Irp);
+                Status = commit_for_flush(Vcb, fcb, false, Irp);
         } else {
             Status = Irp->Flags & IRP_PAGING_IO ? STATUS_SUCCESS : wait_for_oplock(fcb, Irp, false);
 

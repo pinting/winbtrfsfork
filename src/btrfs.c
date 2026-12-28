@@ -86,6 +86,7 @@ uint32_t mount_allow_degraded = 0;
 uint32_t mount_readonly = 0;
 uint32_t mount_no_root_dir = 0;
 uint32_t mount_nodatacow = 0;
+uint32_t mount_no_log_tree = 0;
 uint32_t mount_allow_removable = 1;
 uint32_t mount_file_mode = MODE_INHERIT;
 uint32_t mount_dir_mode = MODE_INHERIT;
@@ -649,7 +650,7 @@ end:
 
 /* Writes out the current transaction, so that what's been flushed is still there after a power
  * cut - the data on its own is of no use if the metadata doesn't refer to it yet. */
-NTSTATUS commit_for_flush(device_extension* Vcb, bool whole_volume, PIRP Irp) {
+NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, bool whole_volume, PIRP Irp) {
     NTSTATUS Status = STATUS_SUCCESS, flush_status = STATUS_SUCCESS;
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
@@ -658,7 +659,8 @@ NTSTATUS commit_for_flush(device_extension* Vcb, bool whole_volume, PIRP Irp) {
         if (whole_volume)
             flush_status = flush_fcb_caches(Vcb);
 
-        if (Vcb->need_write) {
+        // If it's only this file that has to be safe, noting its changes in the log does.
+        if (Vcb->need_write && (whole_volume || !fcb || !NT_SUCCESS(log_writes(Vcb, fcb)))) {
             Status = do_write(Vcb, Irp);
 
             if (!NT_SUCCESS(Status))
@@ -711,7 +713,7 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
     Irp->IoStatus.Information = 0;
 
     if (fcb == Vcb->volume_fcb) {
-        Status = commit_for_flush(Vcb, true, Irp);
+        Status = commit_for_flush(Vcb, NULL, true, Irp);
         Irp->IoStatus.Status = Status;
         goto end;
     }
@@ -735,7 +737,7 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
     }
 
     if (NT_SUCCESS(Status)) {
-        Status = commit_for_flush(Vcb, false, Irp);
+        Status = commit_for_flush(Vcb, fcb, false, Irp);
         Irp->IoStatus.Status = Status;
     }
 
@@ -1852,6 +1854,11 @@ void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In
 }
 
 void mark_fcb_dirty(_In_ fcb* fcb) {
+    fcb->log_changed = true;
+
+    if (fcb->plain_writer != KeGetCurrentThread())
+        fcb->log_full = true;
+
     if (!fcb->dirty) {
         ExAcquireResourceExclusiveLite(&fcb->Vcb->dirty_fcbs_lock, true);
 
@@ -1914,6 +1921,8 @@ void free_fcb(_Inout_ fcb* fcb) {
 
 void reap_fcb(fcb* fcb) {
     uint8_t c = fcb->hash >> 24;
+
+    forget_log_ranges(fcb);
 
     InterlockedDecrement(&fcb->Vcb->num_fcbs);
     release_data_space(fcb, 0, UINT64_MAX);
@@ -2406,6 +2415,7 @@ static void init_volume(_Out_ device_extension* Vcb) {
     InitializeListHead(&Vcb->sys_chunks);
     InitializeListHead(&Vcb->chunks);
     InitializeListHead(&Vcb->dropped_chunks);
+    init_log(Vcb);
     InitializeListHead(&Vcb->trees);
     InitializeListHead(&Vcb->trees_hash);
     InitializeListHead(&Vcb->all_fcbs);
@@ -2438,6 +2448,7 @@ static void free_volume(_In_ device_extension* Vcb) {
     LIST_ENTRY* le;
 
     free_loaded_trees(Vcb);
+    free_log(Vcb);
 
     if (Vcb->volume_fcb)
         reap_fcb(Vcb->volume_fcb);
@@ -3218,7 +3229,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
         // a file deleted through a write-through handle is gone from the disk when CloseHandle returns
         if (fileref && fileref->delete_on_close && FileObject->Flags & FO_WRITE_THROUGH && top_level)
-            commit_for_flush(fcb->Vcb, false, Irp);
+            commit_for_flush(fcb->Vcb, NULL, false, Irp);
 
         if (fcb->Vcb->quick_removal && fcb->Vcb->need_write && !fcb->Vcb->readonly && !fcb->Vcb->removing)
             commit_soon(fcb->Vcb, true);
@@ -5503,13 +5514,6 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     Vcb->superblock.generation++;
     Vcb->superblock.incompat_flags |= BTRFS_FEATURE_INCOMPAT_MIXED_BACKREF;
 
-    // What programs on Linux had made safe with fsync since the last commit is only there, and Linux takes it in when
-    // it mounts the volume. We can't, and a commit of ours would end the log: so there's none.
-    if (Vcb->superblock.log_root != 0 && !Vcb->readonly) {
-        WARN("mounting read-only because there's a log that Linux has yet to replay\n");
-        Vcb->readonly = true;
-    }
-
     switch (Vcb->superblock.csum_type) {
         case BTRFS_CSUM_TYPE_CRC32:
             Vcb->csum_size = sizeof(uint32_t);
@@ -5916,6 +5920,10 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
     Vcb->devobj = NewDeviceObject;
     Vcb->mounted_on = DeviceToMount;
+
+    // What programs had made safe since the last commit is only there: a commit without it would lose it.
+    if (Vcb->superblock.log_root != 0 && !Vcb->readonly)
+        replay_log(Vcb, Irp);
 
 exit:
     if (Vcb) {

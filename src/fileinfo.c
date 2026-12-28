@@ -4621,7 +4621,7 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
     if (NT_SUCCESS(Status) && IrpSp->FileObject->Flags & FO_WRITE_THROUGH && top_level && !(Irp->Flags & IRP_PAGING_IO) &&
         IrpSp->Parameters.SetFile.FileInformationClass != FilePositionInformation &&
         !(IrpSp->Parameters.SetFile.FileInformationClass == FileEndOfFileInformation && IrpSp->Parameters.SetFile.AdvanceOnly))
-        Status = commit_for_flush(Vcb, false, Irp);
+        Status = commit_for_flush(Vcb, NULL, false, Irp);
 
     if (Vcb->quick_removal && NT_SUCCESS(Status) && Vcb->need_write && !Vcb->readonly && top_level && !(Irp->Flags & IRP_PAGING_IO))
         commit_soon(Vcb, false);

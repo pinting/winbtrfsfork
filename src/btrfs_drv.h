@@ -268,6 +268,18 @@ typedef struct {
     char data[1];
 } xattr;
 
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} log_range_t;
+
+// parts of a file that have been written to since they were last logged or committed, in order and apart from each other
+typedef struct {
+    log_range_t* range;
+    uint32_t num;
+    uint32_t max;
+} log_ranges;
+
 typedef struct _fcb {
     FSRTL_ADVANCED_FCB_HEADER Header;
     struct _fcb_nonpaged* nonpaged;
@@ -325,6 +337,10 @@ typedef struct _fcb {
     bool prop_compression_changed;
     bool xattrs_changed;
     bool created;
+    PKTHREAD plain_writer; // the thread that is changing the file by a plain write, which can be logged (see logtree.c)
+    bool log_full; // something else has changed since the last commit: it takes a commit
+    bool log_changed; // since the last commit or the last time it was logged
+    log_ranges log_ranges;
 
     bool ads;
     uint32_t adshash;
@@ -552,6 +568,8 @@ typedef struct {
     LIST_ENTRY list_entry;
     ULONG num_trim_entries;
     LIST_ENTRY trim_list;
+    bool committed; // the last commit has written its superblock, with this in it
+    struct btrfs_dev_item committed_devitem;
 } device;
 
 typedef struct {
@@ -704,6 +722,7 @@ typedef struct {
     bool allow_degraded;
     bool no_root_dir;
     bool nodatacow;
+    bool no_log;
     uint32_t file_mode; // of new files and directories
     uint32_t dir_mode;
 } mount_options;
@@ -891,6 +910,17 @@ typedef struct _device_extension {
     uint64_t data_free_at_commit; // what data could use when the last commit ended
     LONG unreserved_since_commit; // a paging write has written data no reservation covered (a mapped view's)
     LONG commit_wanted;
+
+    struct { // see logtree.c; protected by tree_lock
+        bool possible; // superblock is the last commit's
+        bool broken; // it takes a commit before anything can be logged again
+        struct btrfs_super_block superblock;
+        uint8_t chunk_tree_uuid[BTRFS_UUID_SIZE];
+        LIST_ENTRY trees;
+        struct _log_block* top; // the root of the trees' roots
+        LIST_ENTRY space; // what the log's blocks take
+        uint32_t num_blocks;
+    } log;
 } device_extension;
 
 typedef struct {
@@ -1155,7 +1185,7 @@ void __stdcall do_xor_avx2(uint8_t* buf1, uint8_t* buf2, uint32_t len);
 _Ret_maybenull_
 device* find_device_from_uuid(_In_ device_extension* Vcb, _In_ uint8_t* uuid);
 
-NTSTATUS commit_for_flush(device_extension* Vcb, bool whole_volume, PIRP Irp);
+NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, bool whole_volume, PIRP Irp);
 
 _Success_(return)
 bool get_file_attributes_from_xattr(_In_reads_bytes_(len) char* val, _In_ uint16_t len, _Out_ ULONG* atts);
@@ -1294,6 +1324,7 @@ extern uint32_t mount_allow_degraded;
 extern uint32_t mount_readonly;
 extern uint32_t mount_no_root_dir;
 extern uint32_t mount_nodatacow;
+extern uint32_t mount_no_log_tree;
 extern uint32_t mount_allow_removable;
 extern uint32_t mount_file_mode;
 extern uint32_t mount_dir_mode;
@@ -1630,6 +1661,33 @@ void write_unwritten(device_extension* Vcb);
 void purge_fcb_caches(device_extension* Vcb);
 void volume_lost(device_extension* Vcb);
 
+// the sectors on the disk that an extent's checksums are of
+static __inline uint64_t csum_address(const extent* ext) {
+    const struct btrfs_file_extent_item* ed = &ext->extent_data;
+
+    return ed->compression == BTRFS_COMPRESS_NONE ? ed->disk_bytenr + ed->offset : ed->disk_bytenr;
+}
+
+static __inline uint64_t csum_sectors(const fcb* fcb, const extent* ext) {
+    const struct btrfs_file_extent_item* ed = &ext->extent_data;
+
+    return (ed->compression == BTRFS_COMPRESS_NONE ? ed->num_bytes : ed->disk_num_bytes) >> fcb->Vcb->sector_shift;
+}
+
+static __inline bool has_new_checksums(const extent* ext) {
+    return ext->inserted && ext->csum && ext->extent_data.type == BTRFS_FILE_EXTENT_REG &&
+           ext->extent_data.disk_num_bytes > 0; // not sparse
+}
+
+// in logtree.c
+void init_log(device_extension* Vcb);
+void free_log(device_extension* Vcb);
+NTSTATUS end_log(device_extension* Vcb);
+NTSTATUS log_writes(device_extension* Vcb, fcb* fcb);
+void add_log_range(fcb* fcb, uint64_t start, uint64_t end);
+void forget_log_ranges(fcb* fcb);
+void replay_log(device_extension* Vcb, PIRP Irp);
+
 // in flushthread.c
 
 _Function_class_(KSTART_ROUTINE)
@@ -1660,6 +1718,7 @@ NTSTATUS write_data_phys(_In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT fileobj, 
 bool is_tree_unique(device_extension* Vcb, tree* t, PIRP Irp);
 NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc);
 NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_free);
+NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t level);
 NTSTATUS add_checksum_entry(device_extension* Vcb, uint64_t address, ULONG length,
                             void* csum, PIRP Irp);
 bool find_metadata_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t* address);

@@ -99,6 +99,7 @@ set(SRC_FILES src/balance.c
     src/fsctl.c
     src/fsrtl.c
     src/galois.c
+    src/logtree.c
     src/pnp.c
     src/power.c
     src/read.c
