@@ -4203,21 +4203,13 @@ static NTSTATUS check_inode_used(_In_ _Requires_exclusive_lock_held_(_Curr_->tre
     struct btrfs_key searchkey;
     traverse_ptr tp;
     NTSTATUS Status;
-    uint8_t c = hash >> 24;
+    LIST_ENTRY* list;
 
-    if (subvol->fcbs_ptrs[c]) {
-        LIST_ENTRY* le = subvol->fcbs_ptrs[c];
+    list = fcb_hash_list(subvol, hash);
 
-        while (le != &subvol->fcbs) {
-            struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry);
-
-            if (fcb2->inode == inode)
-                return STATUS_SUCCESS;
-            else if (fcb2->hash > hash)
-                break;
-
-            le = le->Flink;
-        }
+    for (LIST_ENTRY* le = list->Flink; le != list; le = le->Flink) {
+        if (CONTAINING_RECORD(le, struct _fcb, list_entry_hash)->inode == inode)
+            return STATUS_SUCCESS;
     }
 
     searchkey.objectid = inode;

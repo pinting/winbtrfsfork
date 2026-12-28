@@ -940,66 +940,81 @@ static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb
     return STATUS_SUCCESS;
 }
 
+/* A subvolume's fcbs are all in its list fcbs, and those of an inode (its streams have their own) are found by the inode's
+ * hash. This table, too, grows with their number: creating many files leaves one fcb for each until the next commit. */
+
+void init_fcb_lists(root* r) {
+    InitializeListHead(&r->fcbs);
+
+    for (unsigned int i = 0; i < FIRST_FCB_HASH_SIZE; i++) {
+        InitializeListHead(&r->first_fcb_hash[i]);
+    }
+
+    r->fcb_hash = r->first_fcb_hash;
+    r->fcb_hash_size = FIRST_FCB_HASH_SIZE;
+    r->num_fcbs = 0;
+}
+
+void free_fcb_hash(root* r) {
+    if (r->fcb_hash && r->fcb_hash != r->first_fcb_hash)
+        ExFreePool(r->fcb_hash);
+
+    r->fcb_hash = NULL;
+}
+
+// The list with the inode's fcbs (by list_entry_hash), and with others. Under fcb_lock.
+LIST_ENTRY* fcb_hash_list(root* r, uint32_t hash) {
+    return &r->fcb_hash[hash & (r->fcb_hash_size - 1)];
+}
+
+static void grow_fcb_hash(root* r) {
+    LIST_ENTRY* old = r->fcb_hash;
+    uint32_t old_size = r->fcb_hash_size, size = old_size * 4;
+    LIST_ENTRY* lists = old_size < 0x100000 ? ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY) * size, ALLOC_TAG) : NULL;
+
+    if (!lists) // then the lists get longer
+        return;
+
+    for (uint32_t i = 0; i < size; i++) {
+        InitializeListHead(&lists[i]);
+    }
+
+    r->fcb_hash = lists;
+    r->fcb_hash_size = size;
+
+    for (uint32_t i = 0; i < old_size; i++) {
+        while (!IsListEmpty(&old[i])) { // (in their order)
+            fcb* fcb = CONTAINING_RECORD(RemoveHeadList(&old[i]), struct _fcb, list_entry_hash);
+
+            InsertTailList(fcb_hash_list(r, fcb->hash), &fcb->list_entry_hash);
+        }
+    }
+
+    if (old != r->first_fcb_hash)
+        ExFreePool(old);
+}
+
 void add_fcb_to_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb) {
-    LIST_ENTRY* lastle = NULL;
-    uint32_t hash = fcb->hash;
+    if (fcb->subvol->num_fcbs >= fcb->subvol->fcb_hash_size)
+        grow_fcb_hash(fcb->subvol);
 
-    if (fcb->subvol->fcbs_ptrs[hash >> 24]) {
-        LIST_ENTRY* le = fcb->subvol->fcbs_ptrs[hash >> 24];
+    InsertTailList(&fcb->subvol->fcbs, &fcb->list_entry);
+    InsertTailList(fcb_hash_list(fcb->subvol, fcb->hash), &fcb->list_entry_hash);
+    fcb->subvol->num_fcbs++;
+}
 
-        while (le != &fcb->subvol->fcbs) {
-            struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry);
-
-            if (fcb2->hash > hash) {
-                lastle = le->Blink;
-                break;
-            }
-
-            le = le->Flink;
-        }
-    }
-
-    if (!lastle) {
-        uint8_t c = hash >> 24;
-
-        if (c != 0xff) {
-            uint8_t d = c + 1;
-
-            do {
-                if (fcb->subvol->fcbs_ptrs[d]) {
-                    lastle = fcb->subvol->fcbs_ptrs[d]->Blink;
-                    break;
-                }
-
-                d++;
-            } while (d != 0);
-        }
-    }
-
-    if (lastle) {
-        InsertHeadList(lastle, &fcb->list_entry);
-
-        if (lastle == &fcb->subvol->fcbs || (CONTAINING_RECORD(lastle, struct _fcb, list_entry)->hash >> 24) != (hash >> 24))
-            fcb->subvol->fcbs_ptrs[hash >> 24] = &fcb->list_entry;
-    } else {
-        InsertTailList(&fcb->subvol->fcbs, &fcb->list_entry);
-
-        if (fcb->list_entry.Blink == &fcb->subvol->fcbs || (CONTAINING_RECORD(fcb->list_entry.Blink, struct _fcb, list_entry)->hash >> 24) != (hash >> 24))
-            fcb->subvol->fcbs_ptrs[hash >> 24] = &fcb->list_entry;
-    }
+// The same, but this one is found before others of the same inode.
+void add_fcb_to_subvol_first(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb) {
+    add_fcb_to_subvol(fcb);
+    RemoveEntryList(&fcb->list_entry_hash);
+    InsertHeadList(fcb_hash_list(fcb->subvol, fcb->hash), &fcb->list_entry_hash);
 }
 
 void remove_fcb_from_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb) {
-    uint8_t c = fcb->hash >> 24;
-
-    if (fcb->subvol->fcbs_ptrs[c] == &fcb->list_entry) {
-        if (fcb->list_entry.Flink != &fcb->subvol->fcbs && (CONTAINING_RECORD(fcb->list_entry.Flink, struct _fcb, list_entry)->hash >> 24) == c)
-            fcb->subvol->fcbs_ptrs[c] = fcb->list_entry.Flink;
-        else
-            fcb->subvol->fcbs_ptrs[c] = NULL;
-    }
-
     RemoveEntryList(&fcb->list_entry);
+    RemoveEntryList(&fcb->list_entry_hash);
+    fcb->list_entry.Flink = NULL;
+    fcb->subvol->num_fcbs--;
 }
 
 // For a rename that has failed halfway, and can't be undone: it must not get to the disk.
@@ -1203,8 +1218,7 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
                     me->fileref->fcb->inode = me->parent->fileref->fcb->inode;
                     me->fileref->fcb->hash = me->parent->fileref->fcb->hash;
 
-                    // put stream after parent in FCB list
-                    InsertHeadList(&me->parent->fileref->fcb->list_entry, &me->fileref->fcb->list_entry);
+                    add_fcb_to_subvol(me->fileref->fcb);
                 }
 
                 me->fileref->fcb->created = true;
@@ -1712,17 +1726,10 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
     acquire_fcb_lock_exclusive(Vcb);
 
-    RemoveEntryList(&fileref->fcb->list_entry);
-    InsertHeadList(ofr->fcb->list_entry.Blink, &fileref->fcb->list_entry);
-
-    if (fileref->fcb->subvol->fcbs_ptrs[fileref->fcb->hash >> 24] == &ofr->fcb->list_entry)
-        fileref->fcb->subvol->fcbs_ptrs[fileref->fcb->hash >> 24] = &fileref->fcb->list_entry;
-
-    RemoveEntryList(&ofr->fcb->list_entry);
+    // (the stream's fcb, which is the file's now, stays where it is)
+    remove_fcb_from_subvol(ofr->fcb);
 
     release_fcb_lock(Vcb);
-
-    ofr->fcb->list_entry.Flink = ofr->fcb->list_entry.Blink = NULL;
 
     mark_fcb_dirty(fileref->fcb);
 
@@ -2487,13 +2494,9 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
     acquire_fcb_lock_exclusive(Vcb);
     InsertTailList(&Vcb->all_fcbs, &dummyfcb->list_entry_all);
 
-    // The new fcb is the file's, and goes right before the old one, which is the stream's from now on. (It was taken off
+    // The new fcb is the file's, and is found before the old one, which is the stream's from now on. (It was taken off
     // the list, and nobody found it: opened by another name, the stream had a second fcb, and deleting the file left it.)
-    InsertHeadList(fileref->fcb->list_entry.Blink, &dummyfcb->list_entry);
-
-    if (fileref->fcb->subvol->fcbs_ptrs[dummyfcb->hash >> 24] == &fileref->fcb->list_entry)
-        fileref->fcb->subvol->fcbs_ptrs[dummyfcb->hash >> 24] = &dummyfcb->list_entry;
-
+    add_fcb_to_subvol_first(dummyfcb);
     fileref->fcb->subvol->fcbs_version++;
     release_fcb_lock(Vcb);
 

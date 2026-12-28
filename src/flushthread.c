@@ -8483,6 +8483,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
         if (IsListEmpty(&r->fcbs)) {
             ExDeleteResourceLite(&r->nonpaged->load_tree_lock);
             ExFreePool(r->nonpaged);
+            free_fcb_hash(r);
             ExFreePool(r);
         } else
             r->dropped = true;

@@ -1448,8 +1448,7 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
     r->fcbs_version = 0;
     r->checked_for_orphans = true;
     r->dropped = false;
-    InitializeListHead(&r->fcbs);
-    RtlZeroMemory(r->fcbs_ptrs, sizeof(LIST_ENTRY*) * 256);
+    init_fcb_lists(r);
 
     RtlCopyMemory(ri, &r->root_item, sizeof(struct btrfs_root_item));
 
@@ -1951,8 +1950,6 @@ void free_fcb(_Inout_ fcb* fcb) {
 }
 
 void reap_fcb(fcb* fcb) {
-    uint8_t c = fcb->hash >> 24;
-
     ExAcquireFastMutex(&fcb->Vcb->unused_mutex);
 
     if (fcb->unused)
@@ -1965,17 +1962,11 @@ void reap_fcb(fcb* fcb) {
     InterlockedDecrement(&fcb->Vcb->num_fcbs);
     release_data_space(fcb, 0, UINT64_MAX);
 
-    if (fcb->subvol && fcb->subvol->fcbs_ptrs[c] == &fcb->list_entry) {
-        if (fcb->list_entry.Flink != &fcb->subvol->fcbs && (CONTAINING_RECORD(fcb->list_entry.Flink, struct _fcb, list_entry)->hash >> 24) == c)
-            fcb->subvol->fcbs_ptrs[c] = fcb->list_entry.Flink;
-        else
-            fcb->subvol->fcbs_ptrs[c] = NULL;
-    }
-
     if (fcb->list_entry.Flink) {
-        RemoveEntryList(&fcb->list_entry);
+        remove_fcb_from_subvol(fcb);
 
-        if (fcb->subvol && fcb->subvol->dropped && IsListEmpty(&fcb->subvol->fcbs)) {
+        if (fcb->subvol->dropped && IsListEmpty(&fcb->subvol->fcbs)) {
+            free_fcb_hash(fcb->subvol);
             ExDeleteResourceLite(&fcb->subvol->nonpaged->load_tree_lock);
             ExFreePool(fcb->subvol->nonpaged);
             ExFreePool(fcb->subvol);
@@ -2501,6 +2492,7 @@ static void init_volume(_Out_ device_extension* Vcb) {
 static void free_root(_In_ _Post_ptr_invalid_ root* r) {
     ExDeleteResourceLite(&r->nonpaged->load_tree_lock);
     ExFreePool(r->nonpaged);
+    free_fcb_hash(r);
     ExFreePool(r);
 }
 
@@ -2805,15 +2797,11 @@ void set_inode_deleted(_In_ fcb* fcb) {
 
     acquire_fcb_lock_shared(Vcb);
 
-    // The list is sorted by the inode's hash: they come after it, or before, if a rename has made the file's fcb anew.
-    for (unsigned int back = 0; back < 2 && fcb->list_entry.Flink; back++) {
-        LIST_ENTRY* le = &fcb->list_entry;
+    if (fcb->list_entry.Flink) {
+        LIST_ENTRY* list = fcb_hash_list(fcb->subvol, fcb->hash);
 
-        while ((le = back ? le->Blink : le->Flink) != &fcb->subvol->fcbs) {
-            struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry);
-
-            if (fcb2->hash != fcb->hash)
-                break;
+        for (LIST_ENTRY* le = list->Flink; le != list; le = le->Flink) {
+            struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry_hash);
 
             if (fcb2->ads && fcb2->inode == fcb->inode && !fcb2->deleted) {
                 fcb2->deleted = true;
@@ -3892,8 +3880,7 @@ static NTSTATUS add_root(_Inout_ device_extension* Vcb, _In_ uint64_t id, _In_ u
     r->fcbs_version = 0;
     r->checked_for_orphans = false;
     r->dropped = false;
-    InitializeListHead(&r->fcbs);
-    RtlZeroMemory(r->fcbs_ptrs, sizeof(LIST_ENTRY*) * 256);
+    init_fcb_lists(r);
 
     r->nonpaged = ExAllocatePoolWithTag(NonPagedPool, sizeof(root_nonpaged), ALLOC_TAG);
     if (!r->nonpaged) {
@@ -5861,10 +5848,8 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     }
 
     Vcb->root_fileref->fcb = root_fcb;
-    InsertTailList(&root_fcb->subvol->fcbs, &root_fcb->list_entry);
+    add_fcb_to_subvol(root_fcb);
     InsertTailList(&Vcb->all_fcbs, &root_fcb->list_entry_all);
-
-    root_fcb->subvol->fcbs_ptrs[root_fcb->hash >> 24] = &root_fcb->list_entry;
 
     root_fcb->fileref = Vcb->root_fileref;
 

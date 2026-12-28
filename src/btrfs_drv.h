@@ -355,6 +355,7 @@ typedef struct _fcb {
     ANSI_STRING adsdata;
 
     LIST_ENTRY list_entry;
+    LIST_ENTRY list_entry_hash; // in subvol->fcb_hash
     LIST_ENTRY list_entry_all;
     LIST_ENTRY list_entry_dirty;
     LIST_ENTRY list_entry_unused;
@@ -483,6 +484,8 @@ typedef struct {
     ERESOURCE load_tree_lock;
 } root_nonpaged;
 
+#define FIRST_FCB_HASH_SIZE 64
+
 typedef struct _root {
     uint64_t id;
     LONGLONG lastinode; // signed so we can use InterlockedIncrement64
@@ -501,7 +504,10 @@ typedef struct _root {
     bool checked_for_orphans;
     bool dropped; // deleted, and the commit is on the disk: its trees and extents are gone, but files in it are still open
     LIST_ENTRY fcbs;
-    LIST_ENTRY* fcbs_ptrs[256];
+    LIST_ENTRY* fcb_hash; // the same fcbs, by their inode: fcb_hash_size lists (see fcb_hash_list)
+    uint32_t fcb_hash_size;
+    uint32_t num_fcbs;
+    LIST_ENTRY first_fcb_hash[FIRST_FCB_HASH_SIZE];
     LIST_ENTRY list_entry;
     LIST_ENTRY list_entry_dirty;
 } root;
@@ -1657,6 +1663,10 @@ void remove_dir_child_from_hash_lists(fcb* fcb, dir_child* dc);
 NTSTATUS add_dir_hash(fcb* fcb);
 dir_child* find_dir_child(fcb* fcb, const UNICODE_STRING* name, uint32_t hash, bool case_sensitive);
 void add_fcb_to_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb);
+void add_fcb_to_subvol_first(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb);
+LIST_ENTRY* fcb_hash_list(root* r, uint32_t hash);
+void init_fcb_lists(root* r);
+void free_fcb_hash(root* r);
 void remove_fcb_from_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb);
 
 // in reparse.c

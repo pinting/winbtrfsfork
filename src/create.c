@@ -707,72 +707,55 @@ static NTSTATUS load_hardlink(fcb* fcb, POOL_TYPE pooltype, uint64_t parent, uin
     return STATUS_SUCCESS;
 }
 
+// The inode's fcb, if there is one: a deleted one only if there's no other. Under fcb_lock.
+static fcb* find_open_fcb(root* subvol, uint64_t inode, uint32_t hash) {
+    LIST_ENTRY* list = fcb_hash_list(subvol, hash);
+    fcb* deleted_fcb = NULL;
+
+    for (LIST_ENTRY* le = list->Flink; le != list; le = le->Flink) {
+        fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_hash);
+
+        if (fcb->inode != inode || fcb->ads)
+            continue;
+
+        if (!fcb->deleted)
+            return fcb;
+
+        deleted_fcb = fcb;
+    }
+
+    return deleted_fcb;
+}
+
 NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
                   root* subvol, uint64_t inode, uint8_t type, PANSI_STRING utf8, bool always_add_hl, fcb* parent, fcb** pfcb, POOL_TYPE pooltype, PIRP Irp) {
     struct btrfs_key searchkey;
     traverse_ptr tp;
     NTSTATUS Status;
-    fcb *fcb, *deleted_fcb = NULL;
+    fcb* fcb;
     bool atts_set = false, sd_set = false, no_data;
-    LIST_ENTRY* lastle = NULL;
     struct btrfs_file_extent_item* ed = NULL;
     const check_params params = { Vcb->superblock.nodesize, Vcb->superblock.sectorsize, Vcb->csum_size };
-    uint64_t fcbs_version = 0, extents_end = 0;
+    uint64_t fcbs_version, extents_end = 0;
     uint32_t hash;
 
     hash = calc_crc32c(0xffffffff, (uint8_t*)&inode, sizeof(uint64_t));
 
     acquire_fcb_lock_shared(Vcb);
 
-    if (subvol->fcbs_ptrs[hash >> 24]) {
-        LIST_ENTRY* le = subvol->fcbs_ptrs[hash >> 24];
+    fcb = find_open_fcb(subvol, inode, hash);
 
-        while (le != &subvol->fcbs) {
-            fcb = CONTAINING_RECORD(le, struct _fcb, list_entry);
+    if (fcb) {
+        InterlockedIncrement(&fcb->refcount);
+        release_fcb_lock(Vcb);
+        *pfcb = fcb;
 
-            if (fcb->inode == inode) {
-                if (!fcb->ads) {
-                    if (fcb->deleted)
-                        deleted_fcb = fcb;
-                    else {
-#ifdef DEBUG_FCB_REFCOUNTS
-                        LONG rc = InterlockedIncrement(&fcb->refcount);
-
-                        WARN("fcb %p: refcount now %i (subvol %I64x, inode %I64x)\n", fcb, rc, fcb->subvol->id, fcb->inode);
-#else
-                        InterlockedIncrement(&fcb->refcount);
-#endif
-
-                        *pfcb = fcb;
-                        release_fcb_lock(Vcb);
-                        return STATUS_SUCCESS;
-                    }
-                }
-            } else if (fcb->hash > hash) {
-                if (deleted_fcb) {
-                    InterlockedIncrement(&deleted_fcb->refcount);
-                    *pfcb = deleted_fcb;
-                    release_fcb_lock(Vcb);
-                    return STATUS_SUCCESS;
-                }
-
-                lastle = le->Blink;
-                fcbs_version = subvol->fcbs_version;
-
-                break;
-            }
-
-            le = le->Flink;
-        }
-    }
-
-    release_fcb_lock(Vcb);
-
-    if (deleted_fcb) {
-        InterlockedIncrement(&deleted_fcb->refcount);
-        *pfcb = deleted_fcb;
         return STATUS_SUCCESS;
     }
+
+    fcbs_version = subvol->fcbs_version;
+
+    release_fcb_lock(Vcb);
 
     fcb = create_fcb(Vcb, pooltype);
     if (!fcb) {
@@ -1194,94 +1177,29 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
 
     acquire_fcb_lock_exclusive(Vcb);
 
-    if (lastle && subvol->fcbs_version == fcbs_version) {
-        InsertHeadList(lastle, &fcb->list_entry);
+    if (subvol->fcbs_version != fcbs_version) { // somebody else may have opened it meanwhile
+        struct _fcb* fcb2 = find_open_fcb(subvol, inode, hash);
 
-        if (!subvol->fcbs_ptrs[hash >> 24] || CONTAINING_RECORD(subvol->fcbs_ptrs[hash >> 24], struct _fcb, list_entry)->hash > hash)
-            subvol->fcbs_ptrs[hash >> 24] = &fcb->list_entry;
-    } else {
-        lastle = NULL;
+        if (fcb2) {
+            InterlockedIncrement(&fcb2->refcount);
+            *pfcb = fcb2;
+            reap_fcb(fcb);
+            release_fcb_lock(Vcb);
 
-        if (subvol->fcbs_ptrs[hash >> 24]) {
-            LIST_ENTRY* le = subvol->fcbs_ptrs[hash >> 24];
-
-            while (le != &subvol->fcbs) {
-                struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry);
-
-                if (fcb2->inode == inode) {
-                    if (!fcb2->ads) {
-                        if (fcb2->deleted)
-                            deleted_fcb = fcb2;
-                        else {
-#ifdef DEBUG_FCB_REFCOUNTS
-                            LONG rc = InterlockedIncrement(&fcb2->refcount);
-
-                            WARN("fcb %p: refcount now %i (subvol %I64x, inode %I64x)\n", fcb2, rc, fcb2->subvol->id, fcb2->inode);
-#else
-                            InterlockedIncrement(&fcb2->refcount);
-#endif
-
-                            *pfcb = fcb2;
-                            reap_fcb(fcb);
-                            release_fcb_lock(Vcb);
-                            return STATUS_SUCCESS;
-                        }
-                    }
-                } else if (fcb2->hash > hash) {
-                    if (deleted_fcb) {
-                        InterlockedIncrement(&deleted_fcb->refcount);
-                        *pfcb = deleted_fcb;
-                        reap_fcb(fcb);
-                        release_fcb_lock(Vcb);
-                        return STATUS_SUCCESS;
-                    }
-
-                    lastle = le->Blink;
-                    break;
-                }
-
-                le = le->Flink;
-            }
-        }
-
-        if (fcb->type == BTRFS_FT_DIR && fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT && fcb->reparse_xattr.Length == 0) {
-            fcb->atts &= ~FILE_ATTRIBUTE_REPARSE_POINT;
-
-            if (!Vcb->readonly && !is_subvol_readonly(subvol, Irp)) {
-                fcb->atts_changed = true;
-                mark_fcb_dirty(fcb);
-            }
-        }
-
-        if (!lastle) {
-            uint8_t c = hash >> 24;
-
-            if (c != 0xff) {
-                uint8_t d = c + 1;
-
-                do {
-                    if (subvol->fcbs_ptrs[d]) {
-                        lastle = subvol->fcbs_ptrs[d]->Blink;
-                        break;
-                    }
-
-                    d++;
-                } while (d != 0);
-            }
-        }
-
-        if (lastle) {
-            InsertHeadList(lastle, &fcb->list_entry);
-
-            if (lastle == &subvol->fcbs || (CONTAINING_RECORD(lastle, struct _fcb, list_entry)->hash >> 24) != (hash >> 24))
-                subvol->fcbs_ptrs[hash >> 24] = &fcb->list_entry;
-        } else {
-            InsertTailList(&subvol->fcbs, &fcb->list_entry);
-
-            if (fcb->list_entry.Blink == &subvol->fcbs || (CONTAINING_RECORD(fcb->list_entry.Blink, struct _fcb, list_entry)->hash >> 24) != (hash >> 24))
-                subvol->fcbs_ptrs[hash >> 24] = &fcb->list_entry;
+            return STATUS_SUCCESS;
         }
     }
+
+    if (fcb->type == BTRFS_FT_DIR && fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT && fcb->reparse_xattr.Length == 0) {
+        fcb->atts &= ~FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if (!Vcb->readonly && !is_subvol_readonly(subvol, Irp)) {
+            fcb->atts_changed = true;
+            mark_fcb_dirty(fcb);
+        }
+    }
+
+    add_fcb_to_subvol(fcb);
 
     if (fcb->inode == BTRFS_FIRST_FREE_OBJECTID && fcb->subvol->id == BTRFS_FS_TREE_OBJECTID && fcb->subvol != Vcb->root_fileref->fcb->subvol)
         fcb->atts |= FILE_ATTRIBUTE_HIDDEN;
@@ -1506,29 +1424,22 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
 
         acquire_fcb_lock_exclusive(Vcb);
 
-        if (sf->fcb->subvol->fcbs_ptrs[fcb->hash >> 24]) {
-            le = sf->fcb->subvol->fcbs_ptrs[fcb->hash >> 24];
+        LIST_ENTRY* list = fcb_hash_list(sf->fcb->subvol, fcb->hash);
 
-            while (le != &sf->fcb->subvol->fcbs) {
-                struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry);
+        for (le = list->Flink; le != list; le = le->Flink) {
+            struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry_hash);
 
-                if (fcb2->inode == fcb->inode) {
-                    // (a deleted one that someone still has open isn't the one that has its name now)
-                    if (fcb2->ads && !fcb2->deleted && fcb2->adshash == fcb->adshash && fcb2->adsxattr.Length == fcb->adsxattr.Length &&
-                        RtlCompareMemory(fcb2->adsxattr.Buffer, fcb->adsxattr.Buffer, fcb->adsxattr.Length) == fcb->adsxattr.Length) {
-                        duff_fcb = fcb;
-                        fcb = fcb2;
-                        break;
-                    }
-                } else if (fcb2->hash > fcb->hash)
-                    break;
-
-                le = le->Flink;
+            // (a deleted one that someone still has open isn't the one that has its name now)
+            if (fcb2->inode == fcb->inode && fcb2->ads && !fcb2->deleted && fcb2->adshash == fcb->adshash && fcb2->adsxattr.Length == fcb->adsxattr.Length &&
+                RtlCompareMemory(fcb2->adsxattr.Buffer, fcb->adsxattr.Buffer, fcb->adsxattr.Length) == fcb->adsxattr.Length) {
+                duff_fcb = fcb;
+                fcb = fcb2;
+                break;
             }
         }
 
         if (!duff_fcb) {
-            InsertHeadList(&sf->fcb->list_entry, &fcb->list_entry);
+            add_fcb_to_subvol(fcb);
             InsertTailList(&Vcb->all_fcbs, &fcb->list_entry_all);
             fcb->subvol->fcbs_version++;
         }
@@ -2257,7 +2168,6 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     file_ref* fileref;
     dir_child* dc;
     ANSI_STRING utf8as;
-    LIST_ENTRY* lastle = NULL;
     file_ref* existing_fileref = NULL;
 
     if (parfileref->fcb == Vcb->dummy_fcb)
@@ -2414,50 +2324,7 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 
     acquire_fcb_lock_exclusive(Vcb);
 
-    if (fcb->subvol->fcbs_ptrs[fcb->hash >> 24]) {
-        LIST_ENTRY* le = fcb->subvol->fcbs_ptrs[fcb->hash >> 24];
-
-        while (le != &fcb->subvol->fcbs) {
-            struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry);
-
-            if (fcb2->hash > fcb->hash) {
-                lastle = le->Blink;
-                break;
-            }
-
-            le = le->Flink;
-        }
-    }
-
-    if (!lastle) {
-        uint8_t c = fcb->hash >> 24;
-
-        if (c != 0xff) {
-            uint8_t d = c + 1;
-
-            do {
-                if (fcb->subvol->fcbs_ptrs[d]) {
-                    lastle = fcb->subvol->fcbs_ptrs[d]->Blink;
-                    break;
-                }
-
-                d++;
-            } while (d != 0);
-        }
-    }
-
-    if (lastle) {
-        InsertHeadList(lastle, &fcb->list_entry);
-
-        if (lastle == &fcb->subvol->fcbs || (CONTAINING_RECORD(lastle, struct _fcb, list_entry)->hash >> 24) != (fcb->hash >> 24))
-            fcb->subvol->fcbs_ptrs[fcb->hash >> 24] = &fcb->list_entry;
-    } else {
-        InsertTailList(&fcb->subvol->fcbs, &fcb->list_entry);
-
-        if (fcb->list_entry.Blink == &fcb->subvol->fcbs || (CONTAINING_RECORD(fcb->list_entry.Blink, struct _fcb, list_entry)->hash >> 24) != (fcb->hash >> 24))
-            fcb->subvol->fcbs_ptrs[fcb->hash >> 24] = &fcb->list_entry;
-    }
-
+    add_fcb_to_subvol(fcb);
     InsertTailList(&Vcb->all_fcbs, &fcb->list_entry_all);
 
     fcb->subvol->fcbs_version++;
@@ -2874,7 +2741,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     fcb->deleted = true;
 
     acquire_fcb_lock_exclusive(Vcb);
-    InsertHeadList(&parfileref->fcb->list_entry, &fcb->list_entry); // insert in list after parent fcb
+    add_fcb_to_subvol(fcb);
     InsertTailList(&Vcb->all_fcbs, &fcb->list_entry_all);
     parfileref->fcb->subvol->fcbs_version++;
     release_fcb_lock(Vcb);
