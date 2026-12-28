@@ -116,8 +116,10 @@ static NTSTATUS query_remove_direct_mount(device_extension* Vcb, PIRP Irp) {
         ExReleaseResourceLite(&Vcb->tree_lock);
     }
 
-    if (NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status)) {
+        finish_mapped_orphans(Vcb);
         Status = pass_down_and_wait(Vcb, Irp);
+    }
 
     if (!NT_SUCCESS(Status))
         unlock_for_removal(Vcb);

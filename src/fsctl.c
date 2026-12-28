@@ -2636,8 +2636,10 @@ end:
 
     if (!NT_SUCCESS(Status))
         FsRtlNotifyVolumeEvent(IrpSp->FileObject, FSRTL_VOLUME_LOCK_FAILED);
-    else
+    else {
         purge_fcb_caches(Vcb); // whoever locks a volume may write to it: nothing cached may be older than that
+        finish_mapped_orphans(Vcb);
+    }
 
     return Status;
 }
@@ -2735,6 +2737,7 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
 
         RtlZeroMemory(newvpb, sizeof(VPB));
 
+        finish_mapped_orphans(Vcb);
         lock_tree_for_dismount(Vcb);
 
         Vcb->removing = true;
@@ -2993,8 +2996,12 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
 
     if (shutdown) // (nothing mounts the volume again, and the next mount goes on with the balance)
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
-    else
+    else {
+        if (!Vcb->locked)
+            finish_mapped_orphans(Vcb);
+
         lock_tree_for_dismount(Vcb);
+    }
 
     // A volume already being removed has been flushed by its dismount, or has lost its disk:
     // there is nothing to write, and maybe nowhere to write it (at shutdown, for one).

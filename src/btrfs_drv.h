@@ -1635,6 +1635,7 @@ void volume_lost(device_extension* Vcb);
 _Function_class_(KSTART_ROUTINE)
 #define COMMIT_IN_A_SECOND 1
 #define COMMIT_IN_A_MOMENT 2
+void finish_mapped_orphans(device_extension* Vcb);
 void commit_soon(device_extension* Vcb, bool closed);
 bool keep_while_mapped(fcb* fcb);
 bool is_unused_orphan(_In_ fcb* fcb);

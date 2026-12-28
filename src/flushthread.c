@@ -8614,6 +8614,47 @@ static void do_flush(device_extension* Vcb) {
     purge_mapped_orphans(cached, num_cached);
 }
 
+/* Files that were deleted while programs had them mapped, and that nobody has mapped any more, are freed by the flush
+ * thread when it comes round. Before the volume goes away, they are freed at once: otherwise their space would be missing
+ * until the next mount. Called without tree_lock, while the volume can still be written to. */
+void finish_mapped_orphans(device_extension* Vcb) {
+    fcb* cached[MAX_CACHED_ORPHANS];
+    unsigned int num_cached;
+
+    if (!Vcb->mapped_orphans)
+        return;
+
+    // (the first time round, what's cached of them may still hold them)
+    for (unsigned int i = 0; i < 4; i++) {
+        num_cached = 0;
+
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+        if (!Vcb->readonly && !Vcb->removing)
+            num_cached = free_mapped_orphans(Vcb, cached);
+
+        ExReleaseResourceLite(&Vcb->tree_lock);
+
+        if (num_cached == 0)
+            break;
+
+        purge_mapped_orphans(cached, num_cached);
+    }
+
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    if (Vcb->need_write && !Vcb->readonly && !Vcb->removing) {
+        NTSTATUS Status = do_write(Vcb, NULL);
+
+        if (!NT_SUCCESS(Status))
+            ERR("do_write returned %08lx\n", Status);
+
+        free_trees(Vcb);
+    }
+
+    ExReleaseResourceLite(&Vcb->tree_lock);
+}
+
 _Function_class_(KSTART_ROUTINE)
 #define COMMIT_SOON_TIME -1000000 // 100 ms
 #define COMMIT_OPEN_TIME -10000000 // 1 second
