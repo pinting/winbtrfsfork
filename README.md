@@ -10,6 +10,8 @@
 >
 > Everything is provided as is with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
+>
+> **Work in progress!**
 
 A fork of [WinBtrfs](https://github.com/maharmstone/btrfs). Reads and writes Btrfs file systems.
 Subvolumes, snapshots, compression and RAID work as well. It is only tested on Windows 11 (x64). The
