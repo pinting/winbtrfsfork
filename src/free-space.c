@@ -183,74 +183,6 @@ NTSTATUS clear_free_space_cache(device_extension* Vcb, LIST_ENTRY* batchlist, PI
     return Status;
 }
 
-NTSTATUS add_space_entry(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t offset, uint64_t size) {
-    space* s;
-
-    s = alloc_patiently(PagedPool, sizeof(space));
-
-    if (!s) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    s->address = offset;
-    s->size = size;
-
-    if (IsListEmpty(list))
-        InsertTailList(list, &s->list_entry);
-    else {
-        space* s2 = CONTAINING_RECORD(list->Blink, space, list_entry);
-
-        if (s2->address < offset)
-            InsertTailList(list, &s->list_entry);
-        else {
-            LIST_ENTRY* le;
-
-            le = list->Flink;
-            while (le != list) {
-                s2 = CONTAINING_RECORD(le, space, list_entry);
-
-                if (s2->address > offset) {
-                    InsertTailList(le, &s->list_entry);
-                    goto size;
-                }
-
-                le = le->Flink;
-            }
-        }
-    }
-
-size:
-    if (!list_size)
-        return STATUS_SUCCESS;
-
-    if (IsListEmpty(list_size))
-        InsertTailList(list_size, &s->list_entry_size);
-    else {
-        space* s2 = CONTAINING_RECORD(list_size->Blink, space, list_entry_size);
-
-        if (s2->size >= size)
-            InsertTailList(list_size, &s->list_entry_size);
-        else {
-            LIST_ENTRY* le;
-
-            le = list_size->Flink;
-            while (le != list_size) {
-                s2 = CONTAINING_RECORD(le, space, list_entry_size);
-
-                if (s2->size <= size) {
-                    InsertHeadList(le->Blink, &s->list_entry_size);
-                    return STATUS_SUCCESS;
-                }
-
-                le = le->Flink;
-            }
-        }
-    }
-
-    return STATUS_SUCCESS;
-}
-
 static void load_free_space_bitmap(device_extension* Vcb, chunk* c, uint64_t offset, void* data, uint64_t* total_space) {
     RTL_BITMAP bmph;
     uint32_t i, len, *dwords = data;
@@ -284,36 +216,12 @@ static void load_free_space_bitmap(device_extension* Vcb, chunk* c, uint64_t off
         addr = offset + (index << Vcb->sector_shift);
         length = runlength << Vcb->sector_shift;
 
-        add_space_entry(&c->space, &c->space_size, addr, length);
+        space_list_add2(&c->space, addr, length, NULL, NULL);
         index += runlength;
         *total_space += length;
 
         runlength = RtlFindNextForwardRunClear(&bmph, index, &index);
     }
-}
-
-static void order_space_entry(space* s, LIST_ENTRY* list_size) {
-    LIST_ENTRY* le;
-
-    if (IsListEmpty(list_size)) {
-        InsertHeadList(list_size, &s->list_entry_size);
-        return;
-    }
-
-    le = list_size->Flink;
-
-    while (le != list_size) {
-        space* s2 = CONTAINING_RECORD(le, space, list_entry_size);
-
-        if (s2->size <= s->size) {
-            InsertHeadList(le->Blink, &s->list_entry_size);
-            return;
-        }
-
-        le = le->Flink;
-    }
-
-    InsertTailList(list_size, &s->list_entry_size);
 }
 
 typedef struct {
@@ -468,7 +376,7 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
     uint32_t *checksums, crc32, num_sectors, num_valid_sectors, size;
     struct btrfs_free_space_entry* fse;
     uint64_t num_entries, num_bitmaps, extent_length, bmpnum, off, total_space = 0, superblock_size;
-    LIST_ENTRY *le, rollback;
+    LIST_ENTRY rollback;
 
     // FIXME - does this break if Vcb->superblock.sectorsize is not 4096?
 
@@ -607,9 +515,9 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
         fse = (struct btrfs_free_space_entry*)&data[off];
 
         if (fse->type == BTRFS_FREE_SPACE_EXTENT) {
-            Status = add_space_entry(&c->space, &c->space_size, fse->offset, fse->bytes);
+            Status = space_list_add2(&c->space, fse->offset, fse->bytes, NULL, NULL);
             if (!NT_SUCCESS(Status)) {
-                ERR("add_space_entry returned %08lx\n", Status);
+                ERR("space_list_add2 returned %08lx\n", Status);
                 ExFreePool(data);
                 return Status;
             }
@@ -660,31 +568,6 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
         goto clearcache;
     }
 
-    le = c->space.Flink;
-    while (le != &c->space) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
-        LIST_ENTRY* le2 = le->Flink;
-
-        if (le2 != &c->space) {
-            space* s2 = CONTAINING_RECORD(le2, space, list_entry);
-
-            if (s2->address == s->address + s->size) {
-                s->size += s2->size;
-
-                RemoveEntryList(&s2->list_entry);
-                RemoveEntryList(&s2->list_entry_size);
-                ExFreePool(s2);
-
-                RemoveEntryList(&s->list_entry_size);
-                order_space_entry(s, &c->space_size);
-
-                le2 = le;
-            }
-        }
-
-        le = le2;
-    }
-
     ExFreePool(data);
 
     return STATUS_SUCCESS;
@@ -715,17 +598,7 @@ clearcache:
     c->old_cache = c->cache;
     c->cache = NULL;
 
-    le = c->space.Flink;
-    while (le != &c->space) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
-        LIST_ENTRY* le2 = le->Flink;
-
-        RemoveEntryList(&s->list_entry);
-        RemoveEntryList(&s->list_entry_size);
-        ExFreePool(s);
-
-        le = le2;
-    }
+    clear_space_list(&c->space);
 
     return STATUS_NOT_FOUND;
 }
@@ -737,7 +610,6 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
     NTSTATUS Status;
     ULONG* bmparr = NULL;
     ULONG bmplen = 0;
-    LIST_ENTRY* le;
 
     TRACE("(%p, %I64x)\n", Vcb, c->offset);
 
@@ -785,9 +657,9 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
             break;
 
         if (tp.item->key.type == BTRFS_FREE_SPACE_EXTENT_KEY) {
-            Status = add_space_entry(&c->space, &c->space_size, tp.item->key.objectid, tp.item->key.offset);
+            Status = space_list_add2(&c->space, tp.item->key.objectid, tp.item->key.offset, NULL, NULL);
             if (!NT_SUCCESS(Status)) {
-                ERR("add_space_entry returned %08lx\n", Status);
+                ERR("space_list_add2 returned %08lx\n", Status);
                 if (bmparr) ExFreePool(bmparr);
                 return Status;
             }
@@ -801,9 +673,11 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
 
             if (tp.item->size < explen) {
                 WARN("(%I64x,%x,%I64x) was %u bytes, expected %lu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, explen);
+                if (bmparr) ExFreePool(bmparr);
                 return STATUS_NOT_FOUND;
             } else if (tp.item->size == 0) {
                 WARN("(%I64x,%x,%I64x) has size of 0\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset);
+                if (bmparr) ExFreePool(bmparr);
                 return STATUS_NOT_FOUND;
             }
 
@@ -847,9 +721,9 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
                 runend = runstart + (runlength << Vcb->sector_shift);
 
                 if (runstart > lastoff) {
-                    Status = add_space_entry(&c->space, &c->space_size, lastoff, runstart - lastoff);
+                    Status = space_list_add2(&c->space, lastoff, runstart - lastoff, NULL, NULL);
                     if (!NT_SUCCESS(Status)) {
-                        ERR("add_space_entry returned %08lx\n", Status);
+                        ERR("space_list_add2 returned %08lx\n", Status);
                         if (bmparr) ExFreePool(bmparr);
                         return Status;
                     }
@@ -861,9 +735,9 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
             }
 
             if (lastoff < tp.item->key.objectid + tp.item->key.offset) {
-                Status = add_space_entry(&c->space, &c->space_size, lastoff, tp.item->key.objectid + tp.item->key.offset - lastoff);
+                Status = space_list_add2(&c->space, lastoff, tp.item->key.objectid + tp.item->key.offset - lastoff, NULL, NULL);
                 if (!NT_SUCCESS(Status)) {
-                    ERR("add_space_entry returned %08lx\n", Status);
+                    ERR("space_list_add2 returned %08lx\n", Status);
                     if (bmparr) ExFreePool(bmparr);
                     return Status;
                 }
@@ -874,40 +748,11 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
     if (bmparr)
         ExFreePool(bmparr);
 
-    le = c->space.Flink;
-    while (le != &c->space) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
-        LIST_ENTRY* le2 = le->Flink;
-
-        if (le2 != &c->space) {
-            space* s2 = CONTAINING_RECORD(le2, space, list_entry);
-
-            if (s2->address == s->address + s->size) {
-                s->size += s2->size;
-
-                RemoveEntryList(&s2->list_entry);
-                RemoveEntryList(&s2->list_entry_size);
-                ExFreePool(s2);
-
-                RemoveEntryList(&s->list_entry_size);
-                order_space_entry(s, &c->space_size);
-
-                le2 = le;
-            }
-        }
-
-        le = le2;
-    }
-
     return STATUS_SUCCESS;
 }
 
 static void forget_space(chunk* c) {
-    while (!IsListEmpty(&c->space)) {
-        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&c->space), space, list_entry));
-    }
-
-    InitializeListHead(&c->space_size);
+    clear_space_list(&c->space);
 }
 
 static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp) {
@@ -915,7 +760,6 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
     struct btrfs_key searchkey;
     uint64_t lastaddr;
     bool end;
-    space* s;
     NTSTATUS Status;
 
     if (Vcb->superblock.compat_ro_flags & BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE && Vcb->superblock.compat_ro_flags & BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE_VALID) {
@@ -958,28 +802,11 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
 
             if (tp.item->key.objectid >= c->offset && (tp.item->key.type == BTRFS_EXTENT_ITEM_KEY || tp.item->key.type == BTRFS_METADATA_ITEM_KEY)) {
                 if (tp.item->key.objectid > lastaddr) {
-                    s = alloc_patiently(PagedPool, sizeof(space));
-
-                    if (!s) {
-                        ERR("out of memory\n");
-
-                        while (!IsListEmpty(&c->space)) {
-                            space* s2 = CONTAINING_RECORD(RemoveHeadList(&c->space), space, list_entry);
-                            ExFreePool(s2);
-                        }
-
-                        InitializeListHead(&c->space_size);
-
-                        return STATUS_INSUFFICIENT_RESOURCES;
+                    Status = space_list_add2(&c->space, lastaddr, tp.item->key.objectid - lastaddr, NULL, NULL);
+                    if (!NT_SUCCESS(Status)) {
+                        ERR("space_list_add2 returned %08lx\n", Status);
+                        return Status;
                     }
-
-                    s->address = lastaddr;
-                    s->size = tp.item->key.objectid - lastaddr;
-                    InsertTailList(&c->space, &s->list_entry);
-
-                    order_space_entry(s, &c->space_size);
-
-                    TRACE("(%I64x,%I64x)\n", s->address, s->size);
                 }
 
                 if (tp.item->key.type == BTRFS_METADATA_ITEM_KEY)
@@ -994,28 +821,11 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
         } while (!end);
 
         if (lastaddr < c->offset + c->chunk_item->length) {
-            s = alloc_patiently(PagedPool, sizeof(space));
-
-            if (!s) {
-                ERR("out of memory\n");
-
-                while (!IsListEmpty(&c->space)) {
-                    space* s2 = CONTAINING_RECORD(RemoveHeadList(&c->space), space, list_entry);
-                    ExFreePool(s2);
-                }
-
-                InitializeListHead(&c->space_size);
-
-                return STATUS_INSUFFICIENT_RESOURCES;
+            Status = space_list_add2(&c->space, lastaddr, c->offset + c->chunk_item->length - lastaddr, NULL, NULL);
+            if (!NT_SUCCESS(Status)) {
+                ERR("space_list_add2 returned %08lx\n", Status);
+                return Status;
             }
-
-            s->address = lastaddr;
-            s->size = c->offset + c->chunk_item->length - lastaddr;
-            InsertTailList(&c->space, &s->list_entry);
-
-            order_space_entry(s, &c->space_size);
-
-            TRACE("(%I64x,%I64x)\n", s->address, s->size);
         }
     }
 
@@ -1117,28 +927,9 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
 
     *changed = false;
 
-    num_entries = 0;
-
-    // num_entries is the number of entries in c->space and c->deleting - it might
-    // be slightly higher then what we end up writing, but doing it this way is much
+    // It might be slightly higher than what we end up writing, but doing it this way is much
     // quicker and simpler.
-    if (!IsListEmpty(&c->space)) {
-        le = c->space.Flink;
-        while (le != &c->space) {
-            num_entries++;
-
-            le = le->Flink;
-        }
-    }
-
-    if (!IsListEmpty(&c->deleting)) {
-        le = c->deleting.Flink;
-        while (le != &c->deleting) {
-            num_entries++;
-
-            le = le->Flink;
-        }
-    }
+    num_entries = c->space.num + c->deleting.num;
 
     new_cache_size = sizeof(uint64_t) + (num_entries * sizeof(struct btrfs_free_space_entry));
 
@@ -1487,370 +1278,51 @@ NTSTATUS allocate_cache(device_extension* Vcb, bool* changed, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS add_rollback_space(LIST_ENTRY* rollback, bool add, LIST_ENTRY* list,
-                                   LIST_ENTRY* list_size, uint64_t address,
-                                   uint64_t length, chunk* c) {
-    rollback_item* ri;
-
-    ri = alloc_patiently(PagedPool, sizeof(rollback_item));
-    if (!ri) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    ri->type = add ? ROLLBACK_ADD_SPACE : ROLLBACK_SUBTRACT_SPACE;
-    ri->space.list = list;
-    ri->space.list_size = list_size;
-    ri->space.address = address;
-    ri->space.length = length;
-    ri->space.chunk = c;
-
-    InsertTailList(rollback, &ri->list_entry);
-
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS space_list_add2(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t address,
-                         uint64_t length, chunk* c, LIST_ENTRY* rollback) {
-    NTSTATUS Status;
-    LIST_ENTRY* le;
-    space *s, *s2;
-
-    if (IsListEmpty(list)) {
-        s = alloc_patiently(PagedPool, sizeof(space));
-
-        if (!s) {
-            ERR("out of memory\n");
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        s->address = address;
-        s->size = length;
-        InsertTailList(list, &s->list_entry);
-
-        if (list_size)
-            InsertTailList(list_size, &s->list_entry_size);
-
-        if (rollback) {
-            Status = add_rollback_space(rollback, true, list, list_size,
-                                        address, length, c);
-            if (!NT_SUCCESS(Status))
-                return Status;
-        }
-
-        return STATUS_SUCCESS;
-    }
-
-    le = list->Flink;
-    do {
-        s2 = CONTAINING_RECORD(le, space, list_entry);
-
-        // old entry envelops new one completely
-        if (s2->address <= address && s2->address + s2->size >= address + length)
-            return STATUS_SUCCESS;
-
-        // new entry envelops old one completely
-        if (address <= s2->address && address + length >= s2->address + s2->size) {
-            if (address < s2->address) {
-                if (rollback) {
-                    Status = add_rollback_space(rollback, true, list, list_size,
-                                                address, s2->address - address,
-                                                c);
-                    if (!NT_SUCCESS(Status))
-                        return Status;
-                }
-
-                s2->size += s2->address - address;
-                s2->address = address;
-
-                while (s2->list_entry.Blink != list) {
-                    space* s3 = CONTAINING_RECORD(s2->list_entry.Blink, space, list_entry);
-
-                    if (s3->address + s3->size == s2->address) {
-                        s2->address = s3->address;
-                        s2->size += s3->size;
-
-                        RemoveEntryList(&s3->list_entry);
-
-                        if (list_size)
-                            RemoveEntryList(&s3->list_entry_size);
-
-                        ExFreePool(s3);
-                    } else
-                        break;
-                }
-            }
-
-            if (length > s2->size) {
-                if (rollback) {
-                    Status = add_rollback_space(rollback, true, list, list_size,
-                                                s2->address + s2->size, address + length - s2->address - s2->size,
-                                                c);
-                    if (!NT_SUCCESS(Status))
-                        return Status;
-                }
-
-                s2->size = length;
-
-                while (s2->list_entry.Flink != list) {
-                    space* s3 = CONTAINING_RECORD(s2->list_entry.Flink, space, list_entry);
-
-                    if (s3->address <= s2->address + s2->size) {
-                        s2->size = max(s2->size, s3->address + s3->size - s2->address);
-
-                        RemoveEntryList(&s3->list_entry);
-
-                        if (list_size)
-                            RemoveEntryList(&s3->list_entry_size);
-
-                        ExFreePool(s3);
-                    } else
-                        break;
-                }
-            }
-
-            if (list_size) {
-                RemoveEntryList(&s2->list_entry_size);
-                order_space_entry(s2, list_size);
-            }
-
-            return STATUS_SUCCESS;
-        }
-
-        // new entry overlaps start of old one
-        if (address < s2->address && address + length >= s2->address) {
-            if (rollback) {
-                Status = add_rollback_space(rollback, true, list, list_size,
-                                            address, s2->address - address, c);
-                if (!NT_SUCCESS(Status))
-                    return Status;
-            }
-
-            s2->size += s2->address - address;
-            s2->address = address;
-
-            while (s2->list_entry.Blink != list) {
-                space* s3 = CONTAINING_RECORD(s2->list_entry.Blink, space, list_entry);
-
-                if (s3->address + s3->size == s2->address) {
-                    s2->address = s3->address;
-                    s2->size += s3->size;
-
-                    RemoveEntryList(&s3->list_entry);
-
-                    if (list_size)
-                        RemoveEntryList(&s3->list_entry_size);
-
-                    ExFreePool(s3);
-                } else
-                    break;
-            }
-
-            if (list_size) {
-                RemoveEntryList(&s2->list_entry_size);
-                order_space_entry(s2, list_size);
-            }
-
-            return STATUS_SUCCESS;
-        }
-
-        // new entry overlaps end of old one
-        if (address <= s2->address + s2->size && address + length > s2->address + s2->size) {
-            if (rollback) { // what is new, not what they have in common
-                Status = add_rollback_space(rollback, true, list, list_size, s2->address + s2->size,
-                                            address + length - s2->address - s2->size, c);
-                if (!NT_SUCCESS(Status))
-                    return Status;
-            }
-
-            s2->size = address + length - s2->address;
-
-            while (s2->list_entry.Flink != list) {
-                space* s3 = CONTAINING_RECORD(s2->list_entry.Flink, space, list_entry);
-
-                if (s3->address <= s2->address + s2->size) {
-                    s2->size = max(s2->size, s3->address + s3->size - s2->address);
-
-                    RemoveEntryList(&s3->list_entry);
-
-                    if (list_size)
-                        RemoveEntryList(&s3->list_entry_size);
-
-                    ExFreePool(s3);
-                } else
-                    break;
-            }
-
-            if (list_size) {
-                RemoveEntryList(&s2->list_entry_size);
-                order_space_entry(s2, list_size);
-            }
-
-            return STATUS_SUCCESS;
-        }
-
-        // add completely separate entry
-        if (s2->address > address + length) {
-            s = alloc_patiently(PagedPool, sizeof(space));
-
-            if (!s) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            if (rollback) {
-                Status = add_rollback_space(rollback, true, list, list_size,
-                                            address, length, c);
-                if (!NT_SUCCESS(Status)) {
-                    ExFreePool(s);
-                    return Status;
-                }
-            }
-
-            s->address = address;
-            s->size = length;
-            InsertHeadList(s2->list_entry.Blink, &s->list_entry);
-
-            if (list_size)
-                order_space_entry(s, list_size);
-
-            return STATUS_SUCCESS;
-        }
-
-        le = le->Flink;
-    } while (le != list);
-
-    // check if contiguous with last entry
-    if (s2->address + s2->size == address) {
-        s2->size += length;
-
-        if (list_size) {
-            RemoveEntryList(&s2->list_entry_size);
-            order_space_entry(s2, list_size);
-        }
-
-        return STATUS_SUCCESS;
-    }
-
-    // otherwise, insert at end
-    s = alloc_patiently(PagedPool, sizeof(space));
-
-    if (!s) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    if (rollback) {
-        Status = add_rollback_space(rollback, true, list, list_size, address,
-                                    length, c);
-        if (!NT_SUCCESS(Status)) {
-            ExFreePool(s);
-            return Status;
-        }
-    }
-
-    s->address = address;
-    s->size = length;
-    InsertTailList(list, &s->list_entry);
-
-    if (list_size)
-        order_space_entry(s, list_size);
-
-    return STATUS_SUCCESS;
-}
-
-/* Adds deleting to spacelist. Both are sorted by address, so it's once through each: a commit can free
- * thousands of pieces in a chunk that has as many already. */
-NTSTATUS space_list_merge(LIST_ENTRY* spacelist, LIST_ENTRY* spacelist_size,
-                          LIST_ENTRY* deleting) {
-    LIST_ENTRY* pos = spacelist->Flink;
-
-    for (LIST_ENTRY* le = deleting->Flink; le != deleting; le = le->Flink) {
-        space* add = CONTAINING_RECORD(le, space, list_entry);
+/* What will be free after this commit: c->space and c->deleting together, by address, one range at a time. */
+typedef struct {
+    space_list* lists[2];
+    LIST_ENTRY* next[2];
+    uint64_t address;
+    uint64_t size; // 0 after the last one
+} free_range;
+
+static void next_free_range(free_range* r) {
+    uint64_t end = 0;
+
+    r->size = 0;
+
+    while (true) {
         space* s = NULL;
+        unsigned int which = 0;
 
-        while (pos != spacelist) {
-            s = CONTAINING_RECORD(pos, space, list_entry);
+        for (unsigned int i = 0; i < 2; i++) {
+            space* s2 = CONTAINING_RECORD(r->next[i], space, list_entry);
 
-            if (s->address + s->size >= add->address)
-                break;
-
-            pos = pos->Flink;
+            if (r->next[i] != &r->lists[i]->list && (!s || s2->address < s->address)) {
+                s = s2;
+                which = i;
+            }
         }
 
-        if (pos == spacelist || s->address > add->address + add->size) { // it touches none
-            s = alloc_patiently(PagedPool, sizeof(space));
-            if (!s) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
+        if (!s || (r->size != 0 && s->address > end))
+            return;
 
-            s->address = add->address;
-            s->size = add->size;
-            InsertTailList(pos, &s->list_entry);
-            pos = &s->list_entry;
-        } else {
-            uint64_t end = max(s->address + s->size, add->address + add->size);
+        if (r->size == 0)
+            r->address = s->address;
 
-            s->address = min(s->address, add->address);
-
-            while (s->list_entry.Flink != spacelist) {
-                space* next = CONTAINING_RECORD(s->list_entry.Flink, space, list_entry);
-
-                if (next->address > end)
-                    break;
-
-                end = max(end, next->address + next->size);
-                RemoveEntryList(&next->list_entry);
-
-                if (spacelist_size)
-                    RemoveEntryList(&next->list_entry_size);
-
-                ExFreePool(next);
-            }
-
-            s->size = end - s->address;
-
-            if (spacelist_size)
-                RemoveEntryList(&s->list_entry_size);
-        }
-
-        if (spacelist_size)
-            order_space_entry(s, spacelist_size);
+        end = max(end, s->address + s->size);
+        r->size = end - r->address;
+        r->next[which] = s->list_entry.Flink;
     }
-
-    return STATUS_SUCCESS;
 }
 
-static NTSTATUS copy_space_list(LIST_ENTRY* old_list, LIST_ENTRY* new_list) {
-    LIST_ENTRY* le;
+static void first_free_range(chunk* c, free_range* r) {
+    r->lists[0] = &c->space;
+    r->lists[1] = &c->deleting;
+    r->next[0] = c->space.list.Flink;
+    r->next[1] = c->deleting.list.Flink;
 
-    le = old_list->Flink;
-    while (le != old_list) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
-        space* s2;
-
-        s2 = alloc_patiently(PagedPool, sizeof(space));
-        if (!s2) {
-            ERR("out of memory\n");
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        s2->address = s->address;
-        s2->size = s->size;
-
-        InsertTailList(new_list, &s2->list_entry);
-
-        le = le->Flink;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-static void free_space_list(LIST_ENTRY* list) {
-    while (!IsListEmpty(list)) {
-        ExFreePool(CONTAINING_RECORD(RemoveHeadList(list), space, list_entry));
-    }
+    next_free_range(r);
 }
 
 static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs_timespec* now,
@@ -1862,7 +1334,7 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
     void* data;
     uint64_t num_entries, *cachegen, off;
     uint32_t *checksums, num_sectors;
-    LIST_ENTRY space_list;
+    free_range r;
 
     data = alloc_patiently(NonPagedPool, (ULONG)c->cache->inode_item.size);
     if (!data) {
@@ -1872,39 +1344,24 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
 
     RtlZeroMemory(data, (ULONG)c->cache->inode_item.size);
 
-    InitializeListHead(&space_list);
-
-    Status = copy_space_list(&c->space, &space_list);
-    if (!NT_SUCCESS(Status)) {
-        ERR("copy_space_list returned %08lx\n", Status);
-        goto end;
-    }
-
-    Status = space_list_merge(&space_list, NULL, &c->deleting);
-    if (!NT_SUCCESS(Status))
-        goto end;
-
     num_entries = 0;
     num_sectors = (uint32_t)(c->cache->inode_item.size >> Vcb->sector_shift);
     off = (sizeof(uint32_t) * num_sectors) + sizeof(uint64_t);
 
-    while (!IsListEmpty(&space_list)) {
+    for (first_free_range(c, &r); r.size != 0; next_free_range(&r)) {
         struct btrfs_free_space_entry* fse;
-
-        space* s = CONTAINING_RECORD(RemoveHeadList(&space_list), space, list_entry);
 
         if ((off + sizeof(struct btrfs_free_space_entry)) >> Vcb->sector_shift != off >> Vcb->sector_shift)
             off = sector_align(off, Vcb->superblock.sectorsize);
 
         fse = (struct btrfs_free_space_entry*)((uint8_t*)data + off);
 
-        fse->offset = s->address;
-        fse->bytes = s->size;
+        fse->offset = r.address;
+        fse->bytes = r.size;
         fse->type = BTRFS_FREE_SPACE_EXTENT;
         num_entries++;
 
         off += sizeof(struct btrfs_free_space_entry);
-        ExFreePool(s);
     }
 
     // update INODE_ITEM
@@ -1984,15 +1441,13 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
     Status = STATUS_SUCCESS;
 
 end:
-    free_space_list(&space_list);
     ExFreePool(data);
 
     return Status;
 }
 
-static bool should_write_fst_bitmaps(device_extension* Vcb, chunk* c,
-                                     LIST_ENTRY* space_list) {
-    LIST_ENTRY* le;
+static bool should_write_fst_bitmaps(device_extension* Vcb, chunk* c) {
+    free_range r;
     size_t num_bitmaps, bitmap_size, extent_size = 0;
     size_t bitmap_range = (BTRFS_FREE_SPACE_BITMAP_SIZE * 8) << Vcb->sector_shift;
 
@@ -2004,14 +1459,11 @@ static bool should_write_fst_bitmaps(device_extension* Vcb, chunk* c,
         bitmap_size += sector_align((c->chunk_item->length % bitmap_range) >> Vcb->sector_shift, 8) / 8;
     }
 
-    le = space_list->Flink;
-    while (le != space_list) {
+    for (first_free_range(c, &r); r.size != 0; next_free_range(&r)) {
         extent_size += sizeof(struct btrfs_item);
 
         if (extent_size > bitmap_size)
             return true;
-
-        le = le->Flink;
     }
 
     if (extent_size == 0)
@@ -2249,8 +1701,8 @@ recreate:
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS update_chunk_cache_tree_bitmaps(device_extension* Vcb, chunk* c,
-                                                PIRP Irp, LIST_ENTRY* space_list) {
+static NTSTATUS update_chunk_cache_tree_bitmaps(device_extension* Vcb, chunk* c, PIRP Irp) {
+    free_range r;
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
@@ -2289,6 +1741,8 @@ static NTSTATUS update_chunk_cache_tree_bitmaps(device_extension* Vcb, chunk* c,
 
     exp_start = c->offset;
     max_len = c->chunk_item->length;
+
+    first_free_range(c, &r);
 
     do {
         RTL_BITMAP bmph;
@@ -2339,29 +1793,18 @@ static NTSTATUS update_chunk_cache_tree_bitmaps(device_extension* Vcb, chunk* c,
 
         RtlClearAllBits(&bmph);
 
-        while (!IsListEmpty(space_list)) {
-            space* s = CONTAINING_RECORD(space_list->Flink, space, list_entry);
+        while (r.size != 0 && r.address < tp.item->key.objectid + tp.item->key.offset) {
+            uint64_t len = min(r.size, tp.item->key.objectid + tp.item->key.offset - r.address);
 
-            if (s->address >= tp.item->key.objectid + tp.item->key.offset)
-                break;
+            RtlSetBits(&bmph, (ULONG)((r.address - tp.item->key.objectid) >> Vcb->sector_shift),
+                       (ULONG)(len >> Vcb->sector_shift));
 
-            if (s->address + s->size <= tp.item->key.objectid + tp.item->key.offset) {
-                RtlSetBits(&bmph, (s->address - tp.item->key.objectid) >> Vcb->sector_shift,
-                           s->size >> Vcb->sector_shift);
-                RemoveEntryList(&s->list_entry);
-                ExFreePool(s);
-
+            if (len == r.size) {
+                next_free_range(&r);
                 fsi_count++;
-            } else {
-                uint64_t overrun = s->address + s->size - tp.item->key.objectid - tp.item->key.offset;
-
-                RtlSetBits(&bmph, (s->address - tp.item->key.objectid) >> Vcb->sector_shift,
-                           (s->size - overrun) >> Vcb->sector_shift);
-
-                s->address += s->size - overrun;
-                s->size = overrun;
-
-                break;
+            } else { // the rest is for the next bitmap
+                r.address += len;
+                r.size -= len;
             }
         }
 
@@ -2380,7 +1823,7 @@ static NTSTATUS update_chunk_cache_tree_bitmaps(device_extension* Vcb, chunk* c,
         tp = next_tp;
     } while (true);
 
-    if (!IsListEmpty(space_list)) {
+    if (r.size != 0) {
         ERR("space list was not empty\n");
         return STATUS_INTERNAL_ERROR;
     }
@@ -2399,34 +1842,15 @@ static NTSTATUS update_chunk_cache_tree_bitmaps(device_extension* Vcb, chunk* c,
 
 static NTSTATUS update_chunk_cache_tree(device_extension* Vcb, chunk* c, PIRP Irp) {
     NTSTATUS Status;
-    LIST_ENTRY space_list;
+    free_range r;
     struct btrfs_key searchkey;
     traverse_ptr tp;
     uint32_t fsi_count = 0;
 
-    InitializeListHead(&space_list);
+    if (should_write_fst_bitmaps(Vcb, c))
+        return update_chunk_cache_tree_bitmaps(Vcb, c, Irp);
 
-    Status = copy_space_list(&c->space, &space_list);
-    if (!NT_SUCCESS(Status)) {
-        ERR("copy_space_list returned %08lx\n", Status);
-        return Status;
-    }
-
-    Status = space_list_merge(&space_list, NULL, &c->deleting);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
-    if (should_write_fst_bitmaps(Vcb, c, &space_list)) {
-        Status = update_chunk_cache_tree_bitmaps(Vcb, c, Irp, &space_list);
-
-        if (!NT_SUCCESS(Status)) {
-            while (!IsListEmpty(&space_list)) {
-                ExFreePool(CONTAINING_RECORD(RemoveHeadList(&space_list), space, list_entry));
-            }
-        }
-
-        return Status;
-    }
+    first_free_range(c, &r);
 
     searchkey.objectid = c->offset;
     searchkey.type = BTRFS_FREE_SPACE_EXTENT_KEY;
@@ -2437,10 +1861,6 @@ static NTSTATUS update_chunk_cache_tree(device_extension* Vcb, chunk* c, PIRP Ir
         goto after_tree_walk;
     else if (!NT_SUCCESS(Status)) {
         ERR("find_item returned %08lx\n", Status);
-
-        while (!IsListEmpty(&space_list)) {
-            ExFreePool(CONTAINING_RECORD(RemoveHeadList(&space_list), space, list_entry));
-        }
 
         return Status;
     }
@@ -2455,49 +1875,37 @@ static NTSTATUS update_chunk_cache_tree(device_extension* Vcb, chunk* c, PIRP Ir
         tp = next_tp;
     }
 
-    while (!IsListEmpty(&space_list) && tp.item->key.objectid < c->offset + c->chunk_item->length) {
+    while (r.size != 0 && tp.item->key.objectid < c->offset + c->chunk_item->length) {
         traverse_ptr next_tp;
 
         if (tp.item->key.type == BTRFS_FREE_SPACE_EXTENT_KEY) {
-            space* s = CONTAINING_RECORD(space_list.Flink, space, list_entry);
-
-            if (s->address < tp.item->key.objectid || (s->address == tp.item->key.objectid && s->size < tp.item->key.offset)) {
+            if (r.address < tp.item->key.objectid || (r.address == tp.item->key.objectid && r.size < tp.item->key.offset)) {
                 // add entry
 
-                Status = insert_tree_item(Vcb, Vcb->space_root, s->address, BTRFS_FREE_SPACE_EXTENT_KEY, s->size, NULL, 0,
+                Status = insert_tree_item(Vcb, Vcb->space_root, r.address, BTRFS_FREE_SPACE_EXTENT_KEY, r.size, NULL, 0,
                                           NULL, Irp);
                 if (!NT_SUCCESS(Status)) {
                     ERR("insert_tree_item returned %08lx\n", Status);
-
-                    while (!IsListEmpty(&space_list)) {
-                        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&space_list), space, list_entry));
-                    }
 
                     return Status;
                 }
 
                 fsi_count++;
 
-                RemoveHeadList(&space_list);
-                ExFreePool(s);
+                next_free_range(&r);
                 continue;
-            } else if (s->address == tp.item->key.objectid && s->size == tp.item->key.offset) {
+            } else if (r.address == tp.item->key.objectid && r.size == tp.item->key.offset) {
                 // unchanged entry
 
                 fsi_count++;
 
-                RemoveHeadList(&space_list);
-                ExFreePool(s);
+                next_free_range(&r);
             } else {
                 // remove entry
 
                 Status = delete_tree_item(Vcb, &tp);
                 if (!NT_SUCCESS(Status)) {
                     ERR("delete_tree_item returned %08lx\n", Status);
-
-                    while (!IsListEmpty(&space_list)) {
-                        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&space_list), space, list_entry));
-                    }
 
                     return Status;
                 }
@@ -2506,10 +1914,6 @@ static NTSTATUS update_chunk_cache_tree(device_extension* Vcb, chunk* c, PIRP Ir
             Status = delete_tree_item(Vcb, &tp);
             if (!NT_SUCCESS(Status)) {
                 ERR("delete_tree_item returned %08lx\n", Status);
-
-                while (!IsListEmpty(&space_list)) {
-                    ExFreePool(CONTAINING_RECORD(RemoveHeadList(&space_list), space, list_entry));
-                }
 
                 return Status;
             }
@@ -2543,24 +1947,16 @@ static NTSTATUS update_chunk_cache_tree(device_extension* Vcb, chunk* c, PIRP Ir
 after_tree_walk:
     // after loop, insert remaining space_list entries
 
-    while (!IsListEmpty(&space_list)) {
-        space* s = CONTAINING_RECORD(RemoveHeadList(&space_list), space, list_entry);
-
-        Status = insert_tree_item(Vcb, Vcb->space_root, s->address, BTRFS_FREE_SPACE_EXTENT_KEY, s->size, NULL, 0,
+    for (; r.size != 0; next_free_range(&r)) {
+        Status = insert_tree_item(Vcb, Vcb->space_root, r.address, BTRFS_FREE_SPACE_EXTENT_KEY, r.size, NULL, 0,
                                   NULL, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("insert_tree_item returned %08lx\n", Status);
-
-            while (!IsListEmpty(&space_list)) {
-                ExFreePool(CONTAINING_RECORD(RemoveHeadList(&space_list), space, list_entry));
-            }
 
             return Status;
         }
 
         fsi_count++;
-
-        ExFreePool(s);
     }
 
     c->using_fst_bitmaps = false;
@@ -2675,133 +2071,4 @@ NTSTATUS update_chunk_caches_tree(device_extension* Vcb, PIRP Irp) {
     ExReleaseResourceLite(&Vcb->chunk_lock);
 
     return STATUS_SUCCESS;
-}
-
-NTSTATUS space_list_add(chunk* c, uint64_t address, uint64_t length,
-                        LIST_ENTRY* rollback) {
-    TRACE("(%p, %I64x, %I64x, %p)\n", c, address, length, rollback);
-
-    c->changed = true;
-    c->space_changed = true;
-
-    return space_list_add2(&c->deleting, NULL, address, length, c, rollback);
-}
-
-NTSTATUS space_list_subtract2(LIST_ENTRY* list, LIST_ENTRY* list_size,
-                              uint64_t address, uint64_t length, chunk* c,
-                              LIST_ENTRY* rollback) {
-    NTSTATUS Status;
-    LIST_ENTRY *le, *le2;
-    space *s, *s2;
-
-    if (IsListEmpty(list))
-        return STATUS_SUCCESS;
-
-    le = list->Flink;
-    while (le != list) {
-        s2 = CONTAINING_RECORD(le, space, list_entry);
-        le2 = le->Flink;
-
-        if (s2->address >= address + length)
-            return STATUS_SUCCESS;
-
-        if (s2->address >= address && s2->address + s2->size <= address + length) { // remove entry entirely
-            if (rollback) {
-                Status = add_rollback_space(rollback, false, list, list_size,
-                                            s2->address, s2->size, c);
-                if (!NT_SUCCESS(Status))
-                    return Status;
-            }
-
-            RemoveEntryList(&s2->list_entry);
-
-            if (list_size)
-                RemoveEntryList(&s2->list_entry_size);
-
-            ExFreePool(s2);
-        } else if (address + length > s2->address && address + length < s2->address + s2->size) {
-            if (address > s2->address) { // cut out hole
-                s = alloc_patiently(PagedPool, sizeof(space));
-
-                if (!s) {
-                    ERR("out of memory\n");
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-
-                if (rollback) {
-                    Status = add_rollback_space(rollback, false, list, list_size,
-                                                address, length, c);
-                    if (!NT_SUCCESS(Status)) {
-                        ExFreePool(s);
-                        return Status;
-                    }
-                }
-
-                s->address = s2->address;
-                s->size = address - s2->address;
-                InsertHeadList(s2->list_entry.Blink, &s->list_entry);
-
-                s2->size = s2->address + s2->size - address - length;
-                s2->address = address + length;
-
-                if (list_size) {
-                    RemoveEntryList(&s2->list_entry_size);
-                    order_space_entry(s2, list_size);
-                    order_space_entry(s, list_size);
-                }
-
-                return STATUS_SUCCESS;
-            } else { // remove start of entry
-                if (rollback) {
-                    Status = add_rollback_space(rollback, false, list, list_size,
-                                                s2->address, address + length - s2->address,
-                                                c);
-                    if (!NT_SUCCESS(Status))
-                        return Status;
-                }
-
-                s2->size -= address + length - s2->address;
-                s2->address = address + length;
-
-                if (list_size) {
-                    RemoveEntryList(&s2->list_entry_size);
-                    order_space_entry(s2, list_size);
-                }
-            }
-        } else if (address > s2->address && address < s2->address + s2->size) { // remove end of entry
-            if (rollback) {
-                Status = add_rollback_space(rollback, false, list, list_size,
-                                            address, s2->address + s2->size - address,
-                                            c);
-                if (!NT_SUCCESS(Status))
-                    return Status;
-            }
-
-            s2->size = address - s2->address;
-
-            if (list_size) {
-                RemoveEntryList(&s2->list_entry_size);
-                order_space_entry(s2, list_size);
-            }
-        }
-
-        le = le2;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS space_list_subtract(chunk* c, uint64_t address, uint64_t length, LIST_ENTRY* rollback) {
-    NTSTATUS Status;
-
-    c->changed = true;
-    c->space_changed = true;
-
-    Status = space_list_subtract2(&c->space, &c->space_size, address, length,
-                                  c, rollback);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
-    return space_list_subtract2(&c->deleting, NULL, address, length, c,
-                                rollback);
 }

@@ -973,7 +973,7 @@ static void log_is_written(device_extension* Vcb) {
 
         acquire_chunk_lock(c, Vcb);
 
-        if (NT_SUCCESS(space_list_add2(&c->space, &c->space_size, ls->address, Vcb->superblock.nodesize, c, NULL))) {
+        if (NT_SUCCESS(space_list_add2(&c->space, ls->address, Vcb->superblock.nodesize, c, NULL))) {
             RemoveEntryList(&ls->list_entry);
             ExFreePool(ls);
         }
@@ -1298,14 +1298,9 @@ static NTSTATUS find_exact(device_extension* Vcb, root* r, const struct btrfs_ke
 }
 
 static bool is_free_space(chunk* c, uint64_t address, uint64_t length) {
-    for (LIST_ENTRY* le = c->space.Flink; le != &c->space; le = le->Flink) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
+    space* s = find_space(&c->space, address);
 
-        if (s->address <= address && s->address + s->size >= address + length)
-            return true;
-    }
-
-    return false;
+    return s && s->address <= address && s->address + s->size >= address + length;
 }
 
 /* Finds out what the log's extent is to the last commit: one that it has, or free space, of which it's taken here so that

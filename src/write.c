@@ -115,9 +115,9 @@ static uint64_t data_space_available(device_extension* Vcb) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
         if (dev->devobj && !dev->readonly && !dev->reloc) {
-            LIST_ENTRY* le2 = dev->space.Flink;
+            LIST_ENTRY* le2 = dev->space.list.Flink;
 
-            while (le2 != &dev->space) {
+            while (le2 != &dev->space.list) {
                 space* s = CONTAINING_RECORD(le2, space, list_entry);
 
                 unalloc += s->size;
@@ -536,7 +536,6 @@ void make_room_for_mapping(fcb* fcb) {
 
 __attribute__((nonnull(1, 2, 4)))
 bool find_data_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t length, uint64_t* address) {
-    LIST_ENTRY* le;
     space* s;
 
     TRACE("(%p, %I64x, %I64x, %p)\n", Vcb, c->offset, length, address);
@@ -553,37 +552,13 @@ bool find_data_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t length
         }
     }
 
-    if (IsListEmpty(&c->space_size))
+    s = find_space_of_size(&c->space, length);
+    if (!s)
         return false;
 
-    le = c->space_size.Flink;
-    while (le != &c->space_size) {
-        s = CONTAINING_RECORD(le, space, list_entry_size);
+    *address = s->address;
 
-        if (s->size == length) {
-            *address = s->address;
-            return true;
-        } else if (s->size < length) {
-            if (le == c->space_size.Flink)
-                return false;
-
-            s = CONTAINING_RECORD(le->Blink, space, list_entry_size);
-
-            *address = s->address;
-            return true;
-        }
-
-        le = le->Flink;
-    }
-
-    s = CONTAINING_RECORD(c->space_size.Blink, space, list_entry_size);
-
-    if (s->size > length) {
-        *address = s->address;
-        return true;
-    }
-
-    return false;
+    return true;
 }
 
 __attribute__((nonnull(1)))
@@ -665,12 +640,12 @@ static bool find_new_dup_stripes(device_extension* Vcb, stripe* stripes, uint64_
 
             // favour devices which have been used the least
             if (usage < devusage) {
-                if (!IsListEmpty(&dev->space)) {
+                if (!IsListEmpty(&dev->space.list)) {
                     LIST_ENTRY* le2;
                     space *dh1 = NULL, *dh2 = NULL;
 
-                    le2 = dev->space.Flink;
-                    while (le2 != &dev->space) {
+                    le2 = dev->space.list.Flink;
+                    while (le2 != &dev->space.list) {
                         space* dh = CONTAINING_RECORD(le2, space, list_entry);
 
                         if (dh->size >= max_stripe_size && (!dh1 || !dh2 || dh->size < dh1->size)) {
@@ -707,12 +682,12 @@ static bool find_new_dup_stripes(device_extension* Vcb, stripe* stripes, uint64_
             device* dev = CONTAINING_RECORD(le, device, list_entry);
 
             if (!dev->readonly && !dev->reloc) {
-                if (!IsListEmpty(&dev->space)) {
+                if (!IsListEmpty(&dev->space.list)) {
                     LIST_ENTRY* le2;
                     space *dh1 = NULL, *dh2 = NULL;
 
-                    le2 = dev->space.Flink;
-                    while (le2 != &dev->space) {
+                    le2 = dev->space.list.Flink;
+                    while (le2 != &dev->space.list) {
                         space* dh = CONTAINING_RECORD(le2, space, list_entry);
 
                         if (!dh1 || !dh2 || dh->size < dh1->size) {
@@ -793,11 +768,11 @@ static bool find_new_stripe(device_extension* Vcb, stripe* stripes, uint16_t i, 
 
             // favour devices which have been used the least
             if (usage < devusage) {
-                if (!IsListEmpty(&dev->space)) {
+                if (!IsListEmpty(&dev->space.list)) {
                     LIST_ENTRY* le2;
 
-                    le2 = dev->space.Flink;
-                    while (le2 != &dev->space) {
+                    le2 = dev->space.list.Flink;
+                    while (le2 != &dev->space.list) {
                         space* dh = CONTAINING_RECORD(le2, space, list_entry);
 
                         if ((dev2 != dev && dh->size >= max_stripe_size) ||
@@ -844,11 +819,11 @@ static bool find_new_stripe(device_extension* Vcb, stripe* stripes, uint16_t i, 
             }
 
             if (!skip) {
-                if (!IsListEmpty(&dev->space)) {
+                if (!IsListEmpty(&dev->space.list)) {
                     LIST_ENTRY* le2;
 
-                    le2 = dev->space.Flink;
-                    while (le2 != &dev->space) {
+                    le2 = dev->space.list.Flink;
+                    while (le2 != &dev->space.list) {
                         space* dh = CONTAINING_RECORD(le2, space, list_entry);
 
                         if (!devdh || devdh->size < dh->size) {
@@ -1137,10 +1112,9 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
     c->using_fst_bitmaps = false;
     c->balance_num = 0;
 
-    InitializeListHead(&c->space);
-    InitializeListHead(&c->space_size);
-    InitializeListHead(&c->deleting);
-    InitializeListHead(&c->untrimmed);
+    init_space_list(&c->space);
+    init_space_list(&c->deleting);
+    init_space_list(&c->untrimmed);
     InitializeListHead(&c->changed_extents);
     c->num_changed_extents = 0;
     c->changed_index = NULL;
@@ -1157,24 +1131,16 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
 
     resources_init = true;
 
-    s = alloc_patiently(NonPagedPool, sizeof(space));
-    if (!s) {
-        ERR("out of memory\n");
-        Status = STATUS_INSUFFICIENT_RESOURCES;
+    Status = space_list_add2(&c->space, c->offset, c->chunk_item->length, NULL, NULL);
+    if (!NT_SUCCESS(Status))
         goto end;
-    }
-
-    s->address = c->offset;
-    s->size = c->chunk_item->length;
-    InsertTailList(&c->space, &s->list_entry);
-    InsertTailList(&c->space_size, &s->list_entry_size);
 
     Status = protect_superblocks(c);
     if (!NT_SUCCESS(Status))
         goto end;
 
     for (i = 0; i < num_stripes; i++) {
-        Status = space_list_subtract2(&stripes[i].device->space, NULL,
+        Status = space_list_subtract2(&stripes[i].device->space,
                                       c->chunk_item->stripe[i].offset,
                                       stripe_size, NULL, NULL);
         if (!NT_SUCCESS(Status))
@@ -1199,18 +1165,14 @@ end:
         for (i = 0; i < stripes_used; i++) {
             stripes[i].device->devitem.bytes_used -= stripe_size;
 
-            if (!NT_SUCCESS(space_list_add2(&stripes[i].device->space, NULL, c->chunk_item->stripe[i].offset,
+            if (!NT_SUCCESS(space_list_add2(&stripes[i].device->space, c->chunk_item->stripe[i].offset,
                                             stripe_size, NULL, NULL)))
                 ERR("couldn't give back free space of device %I64x\n", stripes[i].device->devitem.devid);
         }
 
         if (c) {
             if (resources_init) {
-                while (!IsListEmpty(&c->space)) {
-                    space* s2 = CONTAINING_RECORD(RemoveHeadList(&c->space), space, list_entry);
-
-                    ExFreePool(s2);
-                }
+                clear_space_list(&c->space);
 
                 ExDeleteResourceLite(&c->range_locks_lock);
                 ExDeleteResourceLite(&c->partial_stripes_lock);
@@ -3730,6 +3692,7 @@ static NTSTATUS try_extend_data(device_extension* Vcb, fcb* fcb, uint64_t start_
     struct btrfs_file_extent_item* ed;
     chunk* c;
     LIST_ENTRY* le;
+    space* s;
     extent* ext = NULL;
 
     le = first_extent_for(fcb, start_data);
@@ -3787,28 +3750,22 @@ static NTSTATUS try_extend_data(device_extension* Vcb, fcb* fcb, uint64_t start_
         }
     }
 
-    le = c->space.Flink;
-    while (le != &c->space) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
+    s = find_space(&c->space, ed->disk_bytenr + ed->disk_num_bytes);
 
-        if (s->address == ed->disk_bytenr + ed->disk_num_bytes) {
-            uint64_t newlen = min(min(s->size, length), MAX_EXTENT_SIZE);
+    if (s && s->address == ed->disk_bytenr + ed->disk_num_bytes) {
+        uint64_t newlen = min(min(s->size, length), MAX_EXTENT_SIZE);
 
-            Status = insert_extent_chunk(Vcb, fcb, c, start_data, newlen, false,
-                                         data, Irp, rollback, BTRFS_COMPRESS_NONE,
-                                         newlen, file_write, irp_offset);
+        Status = insert_extent_chunk(Vcb, fcb, c, start_data, newlen, false,
+                                     data, Irp, rollback, BTRFS_COMPRESS_NONE,
+                                     newlen, file_write, irp_offset);
 
-            if (NT_SUCCESS(Status)) {
-                *written += newlen;
-                return STATUS_SUCCESS;
-            } else if (Status != STATUS_DISK_FULL) {
-                release_chunk_lock(c, Vcb);
-                return Status;
-            }
-        } else if (s->address > ed->disk_bytenr + ed->disk_num_bytes)
-            break;
-
-        le = le->Flink;
+        if (NT_SUCCESS(Status)) {
+            *written += newlen;
+            return STATUS_SUCCESS;
+        } else if (Status != STATUS_DISK_FULL) {
+            release_chunk_lock(c, Vcb);
+            return Status;
+        }
     }
 
     release_chunk_lock(c, Vcb);
@@ -3847,8 +3804,8 @@ static NTSTATUS insert_chunk_fragmented(fcb* fcb, uint64_t start, uint64_t lengt
             acquire_chunk_lock(c, fcb->Vcb);
 
             if (c->chunk_item->type == flags) {
-                while (!IsListEmpty(&c->space_size) && length > 0) {
-                    space* s = CONTAINING_RECORD(c->space_size.Flink, space, list_entry_size);
+                while (!IsListEmpty(&c->space.list) && length > 0) {
+                    space* s = find_largest_space(&c->space);
                     uint64_t extlen = min(length, s->size);
 
                     Status = insert_extent_chunk(fcb->Vcb, fcb, c, start, extlen,

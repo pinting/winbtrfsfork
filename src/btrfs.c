@@ -2403,23 +2403,11 @@ static void free_root_file(_In_ device_extension* Vcb) {
 }
 
 void free_chunk(_In_ _Post_ptr_invalid_ chunk* c) {
-    while (!IsListEmpty(&c->space)) {
-        space* s = CONTAINING_RECORD(RemoveHeadList(&c->space), space, list_entry);
+    clear_space_list(&c->space);
 
-        ExFreePool(s);
-    }
+    clear_space_list(&c->deleting);
 
-    while (!IsListEmpty(&c->deleting)) {
-        space* s = CONTAINING_RECORD(RemoveHeadList(&c->deleting), space, list_entry);
-
-        ExFreePool(s);
-    }
-
-    while (!IsListEmpty(&c->untrimmed)) {
-        space* s = CONTAINING_RECORD(RemoveHeadList(&c->untrimmed), space, list_entry);
-
-        ExFreePool(s);
-    }
+    clear_space_list(&c->untrimmed);
 
     if (c->devices)
         ExFreePool(c->devices);
@@ -2578,9 +2566,7 @@ static void free_volume(_In_ device_extension* Vcb) {
     while (!IsListEmpty(&Vcb->devices)) {
         device* dev = CONTAINING_RECORD(RemoveHeadList(&Vcb->devices), device, list_entry);
 
-        while (!IsListEmpty(&dev->space)) {
-            ExFreePool(CONTAINING_RECORD(RemoveHeadList(&dev->space), space, list_entry));
-        }
+        clear_space_list(&dev->space);
 
         while (!IsListEmpty(&dev->trim_list)) {
             ExFreePool(CONTAINING_RECORD(RemoveHeadList(&dev->trim_list), space, list_entry));
@@ -4118,7 +4104,7 @@ device* new_device(void) {
 
     if (dev) {
         RtlZeroMemory(dev, sizeof(device));
-        InitializeListHead(&dev->space);
+        init_space_list(&dev->space);
         InitializeListHead(&dev->trim_list);
     }
 
@@ -4158,9 +4144,9 @@ static NTSTATUS find_disk_holes(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
                 struct btrfs_dev_extent* de = (struct btrfs_dev_extent*)tp.item->data;
 
                 if (tp.item->key.offset > lastaddr) {
-                    Status = add_space_entry(&dev->space, NULL, lastaddr, tp.item->key.offset - lastaddr);
+                    Status = space_list_add2(&dev->space, lastaddr, tp.item->key.offset - lastaddr, NULL, NULL);
                     if (!NT_SUCCESS(Status)) {
-                        ERR("add_space_entry returned %08lx\n", Status);
+                        ERR("space_list_add2 returned %08lx\n", Status);
                         return Status;
                     }
                 }
@@ -4180,16 +4166,16 @@ static NTSTATUS find_disk_holes(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
     } while (!end);
 
     if (lastaddr < dev->devitem.total_bytes) {
-        Status = add_space_entry(&dev->space, NULL, lastaddr, dev->devitem.total_bytes - lastaddr);
+        Status = space_list_add2(&dev->space, lastaddr, dev->devitem.total_bytes - lastaddr, NULL, NULL);
         if (!NT_SUCCESS(Status)) {
-            ERR("add_space_entry returned %08lx\n", Status);
+            ERR("space_list_add2 returned %08lx\n", Status);
             return Status;
         }
     }
 
     // The Linux driver doesn't like to allocate chunks within the first megabyte of a device.
 
-    Status = space_list_subtract2(&dev->space, NULL, 0, 0x100000, NULL, NULL);
+    Status = space_list_subtract2(&dev->space, 0, 0x100000, NULL, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -4618,10 +4604,9 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
                 ExInitializeResourceLite(&c->lock);
                 ExInitializeResourceLite(&c->changed_extents_lock);
 
-                InitializeListHead(&c->space);
-                InitializeListHead(&c->space_size);
-                InitializeListHead(&c->deleting);
-                InitializeListHead(&c->untrimmed);
+                init_space_list(&c->space);
+                init_space_list(&c->deleting);
+                init_space_list(&c->untrimmed);
                 InitializeListHead(&c->changed_extents);
                 c->num_changed_extents = 0;
                 c->changed_index = NULL;

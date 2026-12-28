@@ -547,12 +547,24 @@ typedef struct _root_cache {
     struct _root_cache* next;
 } root_cache;
 
-typedef struct {
+typedef struct _space {
     uint64_t address;
     uint64_t size;
     LIST_ENTRY list_entry;
-    LIST_ENTRY list_entry_size;
+    ULONG rank;
+
+    struct {
+        struct _space* lower;
+        struct _space* higher;
+    } node[2]; // in the two trees
 } space;
+
+typedef struct { // see space.c
+    LIST_ENTRY list;
+    space* root[2]; // by address, by size
+    ULONG random;
+    ULONG num;
+} space_list;
 
 typedef struct {
     PDEVICE_OBJECT devobj;
@@ -570,7 +582,7 @@ typedef struct {
     ULONG part_num;
     uint64_t stats[5];
     bool stats_changed;
-    LIST_ENTRY space;
+    space_list space;
     LIST_ENTRY list_entry;
     ULONG num_trim_entries;
     LIST_ENTRY trim_list;
@@ -603,10 +615,9 @@ typedef struct {
     device** devices;
     fcb* cache;
     fcb* old_cache;
-    LIST_ENTRY space;
-    LIST_ENTRY space_size;
-    LIST_ENTRY deleting;
-    LIST_ENTRY untrimmed; // what commits have freed since trim_freed_space was called; some may be in use again
+    space_list space;
+    space_list deleting;
+    space_list untrimmed; // what commits have freed since trim_freed_space was called; some may be in use again
     LIST_ENTRY changed_extents;
     uint32_t num_changed_extents;
     LIST_ENTRY* changed_index; // the same by address once there are many, see add_changed_extent
@@ -1426,8 +1437,7 @@ typedef struct {
 
     union {
         struct {
-            LIST_ENTRY* list;
-            LIST_ENTRY* list_size;
+            space_list* list;
             uint64_t address;
             uint64_t length;
             chunk* chunk;
@@ -1782,24 +1792,25 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 NTSTATUS pnp_surprise_removal(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 NTSTATUS pnp_query_remove_device(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 
+// in space.c
+void init_space_list(space_list* list);
+void clear_space_list(space_list* list);
+space* find_space(space_list* list, uint64_t address);
+space* find_space_of_size(space_list* list, uint64_t size);
+space* find_largest_space(space_list* list);
+space* next_space(space_list* list, space* s);
+NTSTATUS space_list_add(chunk* c, uint64_t address, uint64_t length, LIST_ENTRY* rollback);
+NTSTATUS space_list_add2(space_list* list, uint64_t address, uint64_t length, chunk* c, LIST_ENTRY* rollback);
+NTSTATUS space_list_subtract(chunk* c, uint64_t address, uint64_t length, LIST_ENTRY* rollback);
+NTSTATUS space_list_subtract2(space_list* list, uint64_t address, uint64_t length, chunk* c, LIST_ENTRY* rollback);
+NTSTATUS space_list_merge(space_list* list, space_list* other);
+
 // in free-space.c
 NTSTATUS load_cache_chunk(device_extension* Vcb, chunk* c, PIRP Irp);
 NTSTATUS clear_free_space_cache(device_extension* Vcb, LIST_ENTRY* batchlist, PIRP Irp);
 NTSTATUS allocate_cache(device_extension* Vcb, bool* changed, PIRP Irp);
 NTSTATUS update_chunk_caches(device_extension* Vcb, PIRP Irp);
 NTSTATUS update_chunk_caches_tree(device_extension* Vcb, PIRP Irp);
-NTSTATUS add_space_entry(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t offset, uint64_t size);
-NTSTATUS space_list_add(chunk* c, uint64_t address, uint64_t length,
-                        LIST_ENTRY* rollback);
-NTSTATUS space_list_add2(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t address,
-                         uint64_t length, chunk* c, LIST_ENTRY* rollback);
-NTSTATUS space_list_subtract(chunk* c, uint64_t address, uint64_t length,
-                             LIST_ENTRY* rollback);
-NTSTATUS space_list_subtract2(LIST_ENTRY* list, LIST_ENTRY* list_size,
-                              uint64_t address, uint64_t length, chunk* c,
-                              LIST_ENTRY* rollback);
-NTSTATUS space_list_merge(LIST_ENTRY* spacelist, LIST_ENTRY* spacelist_size,
-                          LIST_ENTRY* deleting);
 NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load_only, PIRP Irp);
 
 // in extent-tree.c

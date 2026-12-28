@@ -109,6 +109,7 @@ set(SRC_FILES src/balance.c
     src/search.c
     src/security.c
     src/send.c
+    src/space.c
     src/sha256.c
     src/treefuncs.c
     src/volume.c

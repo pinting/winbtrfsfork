@@ -3318,9 +3318,9 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     init_device(Vcb, dev, true);
 
     if (size > 0x100000) { // add disk hole - the first MB is marked as used
-        Status = add_space_entry(&dev->space, NULL, 0x100000, size - 0x100000);
+        Status = space_list_add2(&dev->space, 0x100000, size - 0x100000, NULL, NULL);
         if (!NT_SUCCESS(Status)) {
-            ERR("add_space_entry returned %08lx\n", Status);
+            ERR("space_list_add2 returned %08lx\n", Status);
             goto end;
         }
     }
@@ -3526,9 +3526,7 @@ end:
         ExReleaseResourceLite(&pdode->child_lock);
 
     if (dev) { // not added
-        while (!IsListEmpty(&dev->space)) {
-            ExFreePool(CONTAINING_RECORD(RemoveHeadList(&dev->space), space, list_entry));
-        }
+        clear_space_list(&dev->space);
 
         ExFreePool(dev);
     }
@@ -5376,8 +5374,8 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
         bool need_balance = true;
         uint64_t old_size, delta;
 
-        le = dev->space.Flink;
-        while (le != &dev->space) {
+        le = dev->space.list.Flink;
+        while (le != &dev->space.list) {
             space* s = CONTAINING_RECORD(le, space, list_entry);
 
             if (s->address <= br->size && s->address + s->size >= dev->devitem.total_bytes) {
@@ -5410,7 +5408,7 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
             Vcb->balance.removing = false; // (is still set if a device was removed before)
             Vcb->balance.shrinking = true;
 
-            Status = space_list_subtract2(&dev->space, NULL, br->size, delta,
+            Status = space_list_subtract2(&dev->space, br->size, delta,
                                           NULL, NULL);
             if (!NT_SUCCESS(Status))
                 goto end;
@@ -5440,7 +5438,7 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
             goto end;
         }
 
-        Status = space_list_subtract2(&dev->space, NULL, br->size, delta,
+        Status = space_list_subtract2(&dev->space, br->size, delta,
                                       NULL, NULL);
         if (!NT_SUCCESS(Status)) {
             dev->devitem.total_bytes = old_size;
@@ -5491,7 +5489,7 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
             goto end;
         }
 
-        Status = space_list_add2(&dev->space, NULL, old_size, delta, NULL, NULL);
+        Status = space_list_add2(&dev->space, old_size, delta, NULL, NULL);
         if (!NT_SUCCESS(Status)) {
             dev->devitem.total_bytes = old_size;
             goto end;

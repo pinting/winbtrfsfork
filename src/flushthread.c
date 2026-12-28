@@ -582,32 +582,26 @@ static void trim_freed_space(device_extension* Vcb) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
         LIST_ENTRY* le2;
 
-        if (IsListEmpty(&c->untrimmed))
+        if (IsListEmpty(&c->untrimmed.list))
             continue;
 
         acquire_chunk_lock(c, Vcb);
 
-        le2 = c->space.Flink;
+        for (le2 = c->untrimmed.list.Flink; le2 != &c->untrimmed.list; le2 = le2->Flink) {
+            space* s = CONTAINING_RECORD(le2, space, list_entry);
+            space* s2 = find_space(&c->space, s->address);
 
-        // both lists are sorted by address
-        while (!IsListEmpty(&c->untrimmed)) {
-            space* s = CONTAINING_RECORD(RemoveHeadList(&c->untrimmed), space, list_entry);
-
-            while (le2 != &c->space) {
-                space* s2 = CONTAINING_RECORD(le2, space, list_entry);
+            while (s2 && s2->address < s->address + s->size) {
                 uint64_t start = max(s->address, s2->address), end = min(s->address + s->size, s2->address + s2->size);
 
                 if (start < end)
                     trim_chunk_range(c, start, end - start);
 
-                if (s2->address + s2->size > s->address + s->size)
-                    break;
-
-                le2 = le2->Flink;
+                s2 = next_space(&c->space, s2);
             }
-
-            ExFreePool(s);
         }
+
+        clear_space_list(&c->untrimmed);
 
         release_chunk_lock(c, Vcb);
     }
@@ -634,7 +628,7 @@ static NTSTATUS clean_space_cache(device_extension* Vcb) {
             acquire_chunk_lock(c, Vcb);
 
             if (c->space_changed) {
-                Status = space_list_merge(&c->space, &c->space_size,
+                Status = space_list_merge(&c->space,
                                           &c->deleting);
                 if (!NT_SUCCESS(Status)) {
                     release_chunk_lock(c, Vcb);
@@ -642,17 +636,13 @@ static NTSTATUS clean_space_cache(device_extension* Vcb) {
                     return Status;
                 }
 
-                if (Vcb->trim && !Vcb->options.no_trim && !IsListEmpty(&c->deleting) &&
+                if (Vcb->trim && !Vcb->options.no_trim && !IsListEmpty(&c->deleting.list) &&
                     (!Vcb->options.no_barrier || !(c->chunk_item->type & BTRFS_BLOCK_GROUP_METADATA))) {
-                    if (NT_SUCCESS(space_list_merge(&c->untrimmed, NULL, &c->deleting)))
+                    if (NT_SUCCESS(space_list_merge(&c->untrimmed, &c->deleting)))
                         Vcb->num_untrimmed++;
                 }
 
-                while (!IsListEmpty(&c->deleting)) {
-                    space* s = CONTAINING_RECORD(RemoveHeadList(&c->deleting), space, list_entry);
-
-                    ExFreePool(s);
-                }
+                clear_space_list(&c->deleting);
             }
 
             c->space_changed = false;
@@ -843,7 +833,6 @@ static NTSTATUS insert_tree_extent_skinny(device_extension* Vcb, uint8_t level,
 }
 
 bool find_metadata_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t* address) {
-    LIST_ENTRY* le;
     space* s;
 
     TRACE("(%p, %I64x, %p)\n", Vcb, c->offset, address);
@@ -860,67 +849,32 @@ bool find_metadata_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t* a
         }
     }
 
-    if (IsListEmpty(&c->space_size))
+    if (IsListEmpty(&c->space.list))
         return false;
 
     if (!c->last_alloc_set) {
-        s = CONTAINING_RECORD(c->space.Blink, space, list_entry);
+        s = CONTAINING_RECORD(c->space.list.Blink, space, list_entry);
 
         c->last_alloc = s->address;
         c->last_alloc_set = true;
-
-        if (s->size >= Vcb->superblock.nodesize) {
-            *address = s->address;
-            c->last_alloc += Vcb->superblock.nodesize;
-            return true;
-        }
     }
 
-    le = c->space.Flink;
-    while (le != &c->space) {
-        s = CONTAINING_RECORD(le, space, list_entry);
+    s = find_space(&c->space, c->last_alloc);
 
-        if (s->address <= c->last_alloc && s->address + s->size >= c->last_alloc + Vcb->superblock.nodesize) {
-            *address = c->last_alloc;
-            c->last_alloc += Vcb->superblock.nodesize;
-            return true;
-        }
-
-        le = le->Flink;
-    }
-
-    le = c->space_size.Flink;
-    while (le != &c->space_size) {
-        s = CONTAINING_RECORD(le, space, list_entry_size);
-
-        if (s->size == Vcb->superblock.nodesize) {
-            *address = s->address;
-            c->last_alloc = s->address + Vcb->superblock.nodesize;
-            return true;
-        } else if (s->size < Vcb->superblock.nodesize) {
-            if (le == c->space_size.Flink)
-                return false;
-
-            s = CONTAINING_RECORD(le->Blink, space, list_entry_size);
-
-            *address = s->address;
-            c->last_alloc = s->address + Vcb->superblock.nodesize;
-
-            return true;
-        }
-
-        le = le->Flink;
-    }
-
-    s = CONTAINING_RECORD(c->space_size.Blink, space, list_entry_size);
-
-    if (s->size > Vcb->superblock.nodesize) {
-        *address = s->address;
-        c->last_alloc = s->address + Vcb->superblock.nodesize;
+    if (s && s->address <= c->last_alloc && s->address + s->size >= c->last_alloc + Vcb->superblock.nodesize) {
+        *address = c->last_alloc;
+        c->last_alloc += Vcb->superblock.nodesize;
         return true;
     }
 
-    return false;
+    s = find_space_of_size(&c->space, Vcb->superblock.nodesize);
+    if (!s)
+        return false;
+
+    *address = s->address;
+    c->last_alloc = s->address + Vcb->superblock.nodesize;
+
+    return true;
 }
 
 static NTSTATUS insert_tree_extent(device_extension* Vcb, uint8_t level,
@@ -5871,7 +5825,7 @@ static void give_back_chunk_space(device_extension* Vcb, chunk* c) {
             end = min(end, Vcb->balance.opts[0].drange_start);
 
         if (start < end) {
-            NTSTATUS Status = space_list_add2(&dev->space, NULL, start, end - start, NULL, NULL);
+            NTSTATUS Status = space_list_add2(&dev->space, start, end - start, NULL, NULL);
 
             if (!NT_SUCCESS(Status)) // left out until the next mount
                 ERR("couldn't give back free space of device %I64x: %08lx\n", dev->devitem.devid, Status);
@@ -6543,36 +6497,24 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
     }
 
     // set unallocated data to 0
-    le = c->space.Flink;
-    while (le != &c->space) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
+    for (space* s = find_space(&c->space, ps->address); s && s->address < ps->address + ps_length; s = next_space(&c->space, s)) {
+        uint64_t start = max(ps->address, s->address);
+        uint64_t end = min(ps->address + ps_length, s->address + s->size);
 
-        if (s->address + s->size > ps->address && s->address < ps->address + ps_length) {
-            uint64_t start = max(ps->address, s->address);
-            uint64_t end = min(ps->address + ps_length, s->address + s->size);
-
+        if (start < end) {
             RtlZeroMemory(ps->data + start - ps->address, (ULONG)(end - start));
             RtlClearBits(&ps->bmp, (ULONG)((start - ps->address) >> Vcb->sector_shift), (ULONG)((end - start) >> Vcb->sector_shift));
-        } else if (s->address >= ps->address + ps_length)
-            break;
-
-        le = le->Flink;
+        }
     }
 
-    le = c->deleting.Flink;
-    while (le != &c->deleting) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
+    for (space* s = find_space(&c->deleting, ps->address); s && s->address < ps->address + ps_length; s = next_space(&c->deleting, s)) {
+        uint64_t start = max(ps->address, s->address);
+        uint64_t end = min(ps->address + ps_length, s->address + s->size);
 
-        if (s->address + s->size > ps->address && s->address < ps->address + ps_length) {
-            uint64_t start = max(ps->address, s->address);
-            uint64_t end = min(ps->address + ps_length, s->address + s->size);
-
+        if (start < end) {
             RtlZeroMemory(ps->data + start - ps->address, (ULONG)(end - start));
             RtlClearBits(&ps->bmp, (ULONG)((start - ps->address) >> Vcb->sector_shift), (ULONG)((end - start) >> Vcb->sector_shift));
-        } else if (s->address >= ps->address + ps_length)
-            break;
-
-        le = le->Flink;
+        }
     }
 
     check_kept_sectors(Vcb, c, ps, startoff, parity2);

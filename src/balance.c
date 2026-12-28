@@ -3057,13 +3057,7 @@ static NTSTATUS finish_removing_device(_Requires_exclusive_lock_held_(_Curr_->tr
             trim_whole_device(dev);
     }
 
-    while (!IsListEmpty(&dev->space)) {
-        LIST_ENTRY* le2 = RemoveHeadList(&dev->space);
-        space* s = CONTAINING_RECORD(le2, space, list_entry);
-
-        ExFreePool(s);
-    }
-
+    clear_space_list(&dev->space);
     ExFreePool(dev);
 
     if (Vcb->trim) {
@@ -3293,15 +3287,11 @@ NTSTATUS regenerate_space_list(device_extension* Vcb, device* dev) {
     NTSTATUS Status;
     LIST_ENTRY* le;
 
-    while (!IsListEmpty(&dev->space)) {
-        space* s = CONTAINING_RECORD(RemoveHeadList(&dev->space), space, list_entry);
-
-        ExFreePool(s);
-    }
+    clear_space_list(&dev->space);
 
     // The Linux driver doesn't like to allocate chunks within the first megabyte of a device.
 
-    Status = space_list_add2(&dev->space, NULL, 0x100000,
+    Status = space_list_add2(&dev->space, 0x100000,
                              dev->devitem.total_bytes - 0x100000, NULL, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
@@ -3332,7 +3322,7 @@ NTSTATUS regenerate_space_list(device_extension* Vcb, device* dev) {
                     stripe_size = c->chunk_item->length / factor;
                 }
 
-                Status = space_list_subtract2(&dev->space, NULL,
+                Status = space_list_subtract2(&dev->space,
                                               c->chunk_item->stripe[n].offset,
                                               stripe_size, NULL, NULL);
                 if (!NT_SUCCESS(Status))

@@ -1323,7 +1323,7 @@ void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) {
                     acquire_chunk_lock(ri->space.chunk, Vcb);
 
                 if (ri->type == ROLLBACK_ADD_SPACE) {
-                    Status = space_list_subtract2(ri->space.list, ri->space.list_size,
+                    Status = space_list_subtract2(ri->space.list,
                                                   ri->space.address, ri->space.length,
                                                   NULL, NULL);
                     if (!NT_SUCCESS(Status)) {
@@ -1337,7 +1337,7 @@ void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) {
                         goto fail;
                     }
                 } else {
-                    Status = space_list_add2(ri->space.list, ri->space.list_size,
+                    Status = space_list_add2(ri->space.list,
                                              ri->space.address, ri->space.length,
                                              NULL, NULL);
                     if (!NT_SUCCESS(Status)) {
@@ -1370,7 +1370,6 @@ void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) {
                             if (ri2->space.chunk == ri->space.chunk) {
                                 if (ri2->type == ROLLBACK_ADD_SPACE) {
                                     Status = space_list_subtract2(ri2->space.list,
-                                                                  ri2->space.list_size,
                                                                   ri2->space.address,
                                                                   ri2->space.length,
                                                                   NULL, NULL);
@@ -1384,7 +1383,6 @@ void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) {
                                     ri->space.chunk->used += ri2->space.length;
                                 } else {
                                     Status = space_list_add2(ri2->space.list,
-                                                             ri2->space.list_size,
                                                              ri2->space.address,
                                                              ri2->space.length,
                                                              NULL, NULL);
