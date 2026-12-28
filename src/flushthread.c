@@ -968,7 +968,7 @@ NTSTATUS get_tree_new_address(device_extension* Vcb, tree* t, PIRP Irp) {
     while (le != &Vcb->chunks) {
         c = CONTAINING_RECORD(le, chunk, list_entry);
 
-        if (!c->readonly && !c->reloc) {
+        if (chunk_may_have_room(c, flags, Vcb->superblock.nodesize)) {
             acquire_chunk_lock(c, Vcb);
 
             if (c != origchunk && c->chunk_item->type == flags && (c->chunk_item->length - c->used) >= Vcb->superblock.nodesize) {
@@ -5893,6 +5893,8 @@ static void restore_dropped_chunks(device_extension* Vcb) {
         InsertTailList(le, &c->list_entry); // before le: the list is sorted
     }
 
+    index_chunks(Vcb);
+
     ExReleaseResourceLite(&Vcb->chunk_lock);
 }
 
@@ -6091,6 +6093,7 @@ static NTSTATUS drop_chunk(device_extension* Vcb, chunk* c, LIST_ENTRY* batchlis
         remove_from_bootstrap(Vcb, 0x100, BTRFS_CHUNK_ITEM_KEY, c->offset);
 
     RemoveEntryList(&c->list_entry);
+    index_chunks(Vcb);
 
     // clear raid56 incompat flag if dropping last RAID5/6 chunk
 
@@ -6447,7 +6450,6 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
     uint8_t* data;
     uint64_t startoff;
     ULONG runlength, index, last1;
-    LIST_ENTRY* le;
     uint16_t k, num_data_stripes = c->chunk_item->num_stripes - (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5 ? 1 : 2);
     uint64_t ps_length = num_data_stripes * c->chunk_item->stripe_len;
     ULONG stripe_length = (ULONG)c->chunk_item->stripe_len;

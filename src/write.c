@@ -561,6 +561,57 @@ bool find_data_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t length
     return true;
 }
 
+/* Every address that's looked at needs its chunk, of which a disk has one for each gigabyte: this makes the array that
+ * get_chunk_from_address searches. Has to be called, holding chunk_lock exclusively, whenever Vcb->chunks has changed. */
+void index_chunks(device_extension* Vcb) {
+    ULONG num = 0;
+
+    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+        num++;
+    }
+
+    Vcb->chunk_index_ok = false;
+
+    if (num > Vcb->chunk_index_size) {
+        ULONG size = num + 64;
+        chunk_place* index = alloc_patiently(NonPagedPool, size * sizeof(chunk_place));
+
+        if (!index) // the list will do
+            return;
+
+        if (Vcb->chunk_index)
+            ExFreePool(Vcb->chunk_index);
+
+        Vcb->chunk_index = index;
+        Vcb->chunk_index_size = size;
+    }
+
+    num = 0;
+
+    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+        chunk_place* p = &Vcb->chunk_index[num];
+
+        p->start = c->offset;
+        p->end = c->offset + c->chunk_item->length;
+        p->c = c;
+
+        if (num > 0 && p->start < Vcb->chunk_index[num - 1].end) // (only if the volume is damaged)
+            return;
+
+        num++;
+    }
+
+    Vcb->chunk_index_num = num;
+    Vcb->chunk_index_ok = true;
+}
+
+/* Whether it's worth to lock the chunk and to look for so much space in it. On a disk that's nearly full, most of the
+ * chunks that an allocation passes aren't. Without the lock, this is only a hint: who gets true has to look again. */
+bool chunk_may_have_room(const chunk* c, uint64_t type, uint64_t length) {
+    return !c->readonly && !c->reloc && c->chunk_item->type == type && c->chunk_item->length - c->used >= length;
+}
+
 __attribute__((nonnull(1)))
 chunk* get_chunk_from_address(device_extension* Vcb, uint64_t address) {
     LIST_ENTRY* le2;
@@ -570,8 +621,31 @@ chunk* get_chunk_from_address(device_extension* Vcb, uint64_t address) {
     // here) holding a chunk's changed_extents_lock, while insert_extent holds chunk_lock shared and waits
     // for that changed_extents_lock: with an exclusive waiter queued between them, a plain shared acquire
     // here waited behind it, and the writers, the balance and the flush thread hung for good. We hold
-    // chunk_lock only to walk the list, so the waiter is held up for no longer than that.
+    // chunk_lock only for the search, so the waiter is held up for no longer than that.
     ExAcquireSharedStarveExclusive(&Vcb->chunk_lock, true);
+
+    if (Vcb->chunk_index_ok) {
+        ULONG first = 0, behind = Vcb->chunk_index_num; // it's one of those from first on, before behind
+        chunk* c = NULL;
+
+        while (first < behind) {
+            ULONG mid = first + ((behind - first) / 2);
+            const chunk_place* p = &Vcb->chunk_index[mid];
+
+            if (address < p->start)
+                behind = mid;
+            else if (address >= p->end)
+                first = mid + 1;
+            else {
+                c = p->c;
+                break;
+            }
+        }
+
+        ExReleaseResourceLite(&Vcb->chunk_lock);
+
+        return c;
+    }
 
     le2 = Vcb->chunks.Flink;
     while (le2 != &Vcb->chunks) {
@@ -1210,6 +1284,8 @@ end:
 
         if (!done)
             InsertTailList(&Vcb->chunks, &c->list_entry);
+
+        index_chunks(Vcb);
 
         c->created = true;
         c->changed = true;
@@ -4087,7 +4163,7 @@ static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_da
         while (le != &Vcb->chunks) {
             c = CONTAINING_RECORD(le, chunk, list_entry);
 
-            if (!c->readonly && !c->reloc) {
+            if (chunk_may_have_room(c, flags, newlen)) {
                 acquire_chunk_lock(c, Vcb);
 
                 if (c->chunk_item->type == flags && (c->chunk_item->length - c->used) >= newlen) {

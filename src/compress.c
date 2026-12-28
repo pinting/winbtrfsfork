@@ -902,7 +902,7 @@ static NTSTATUS alloc_compressed_space(device_extension* Vcb, unsigned int len, 
     while (le != &Vcb->chunks) {
         c = CONTAINING_RECORD(le, chunk, list_entry);
 
-        if (!c->readonly && !c->reloc) {
+        if (chunk_may_have_room(c, Vcb->data_flags, len)) {
             acquire_chunk_lock(c, Vcb);
 
             if (c->chunk_item->type == Vcb->data_flags && (c->chunk_item->length - c->used) >= len &&

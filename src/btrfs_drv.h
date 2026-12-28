@@ -566,6 +566,12 @@ typedef struct { // see space.c
     ULONG num;
 } space_list;
 
+typedef struct _chunk_place {
+    uint64_t start;
+    uint64_t end;
+    struct _chunk* c;
+} chunk_place;
+
 typedef struct {
     PDEVICE_OBJECT devobj;
     PFILE_OBJECT fileobj;
@@ -606,7 +612,7 @@ typedef struct {
     uint8_t data[1];
 } partial_stripe;
 
-typedef struct {
+typedef struct _chunk {
     struct btrfs_chunk* chunk_item;
     uint16_t size;
     uint64_t offset;
@@ -878,6 +884,10 @@ typedef struct _device_extension {
     bool chunk_usage_found;
     LIST_ENTRY sys_chunks;
     LIST_ENTRY chunks;
+    struct _chunk_place* chunk_index; // of chunks, by address; not used if it can't be kept up to date (chunk_index_ok)
+    ULONG chunk_index_num;
+    ULONG chunk_index_size;
+    bool chunk_index_ok;
     LIST_ENTRY dropped_chunks; // by the commit in progress
     bool rolled_back; // a commit failed: the trees are the last one's, see roll_back
     LIST_ENTRY trees;
@@ -1560,6 +1570,8 @@ bool may_be_inline(fcb* fcb, uint64_t size) __attribute__((nonnull(1)));
 NTSTATUS give_proper_extents(fcb* fcb, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,3)));
 NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,6)));
 NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data, uint64_t end_data, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2)));
+void index_chunks(device_extension* Vcb);
+bool chunk_may_have_room(const chunk* c, uint64_t type, uint64_t length);
 chunk* get_chunk_from_address(device_extension* Vcb, uint64_t address) __attribute__((nonnull(1)));
 NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool full_size) __attribute__((nonnull(1,3)));
 NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads_bytes_(length) void* data, _In_ uint32_t length, _In_ write_data_context* wtc,

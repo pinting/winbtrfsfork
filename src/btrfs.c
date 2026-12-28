@@ -2563,6 +2563,14 @@ static void free_volume(_In_ device_extension* Vcb) {
         free_chunk(CONTAINING_RECORD(RemoveHeadList(&Vcb->chunks), chunk, list_entry));
     }
 
+    Vcb->chunk_index_ok = false;
+
+    if (Vcb->chunk_index) {
+        ExFreePool(Vcb->chunk_index);
+        Vcb->chunk_index = NULL;
+        Vcb->chunk_index_size = 0;
+    }
+
     while (!IsListEmpty(&Vcb->devices)) {
         device* dev = CONTAINING_RECORD(RemoveHeadList(&Vcb->devices), device, list_entry);
 
@@ -4632,6 +4640,8 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
         if (!NT_SUCCESS(Status))
             return Status;
     } while (!end);
+
+    index_chunks(Vcb);
 
     Vcb->log_to_phys_loaded = true;
 
