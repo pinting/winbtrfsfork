@@ -2416,6 +2416,12 @@ void free_chunk(_In_ _Post_ptr_invalid_ chunk* c) {
         ExFreePool(s);
     }
 
+    while (!IsListEmpty(&c->untrimmed)) {
+        space* s = CONTAINING_RECORD(RemoveHeadList(&c->untrimmed), space, list_entry);
+
+        ExFreePool(s);
+    }
+
     if (c->devices)
         ExFreePool(c->devices);
 
@@ -4616,6 +4622,7 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
                 InitializeListHead(&c->space);
                 InitializeListHead(&c->space_size);
                 InitializeListHead(&c->deleting);
+                InitializeListHead(&c->untrimmed);
                 InitializeListHead(&c->changed_extents);
                 c->num_changed_extents = 0;
                 c->changed_index = NULL;

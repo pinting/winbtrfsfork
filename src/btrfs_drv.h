@@ -600,6 +600,7 @@ typedef struct {
     LIST_ENTRY space;
     LIST_ENTRY space_size;
     LIST_ENTRY deleting;
+    LIST_ENTRY untrimmed; // what commits have freed since trim_freed_space was called; some may be in use again
     LIST_ENTRY changed_extents;
     uint32_t num_changed_extents;
     LIST_ENTRY* changed_index; // the same by address once there are many, see add_changed_extent
@@ -863,6 +864,7 @@ typedef struct _device_extension {
     LIST_ENTRY dropped_chunks; // by the commit in progress
     bool rolled_back; // a commit failed: the trees are the last one's, see roll_back
     LIST_ENTRY trees;
+    ULONG num_untrimmed; // 0 if all chunks' lists are empty
     LIST_ENTRY dirty_trees; // those the next commit writes
     LIST_ENTRY trees_hash;
     LIST_ENTRY* trees_ptrs[256];
@@ -1708,7 +1710,7 @@ void replay_log(device_extension* Vcb, PIRP Irp);
 _Function_class_(KSTART_ROUTINE)
 #define COMMIT_IN_A_SECOND 1
 #define COMMIT_IN_A_MOMENT 2
-void finish_mapped_orphans(device_extension* Vcb);
+void finish_volume(device_extension* Vcb);
 void commit_soon(device_extension* Vcb, bool closed);
 bool keep_while_mapped(fcb* fcb);
 bool is_unused_orphan(_In_ fcb* fcb);

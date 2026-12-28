@@ -117,7 +117,7 @@ static NTSTATUS query_remove_direct_mount(device_extension* Vcb, PIRP Irp) {
     }
 
     if (NT_SUCCESS(Status)) {
-        finish_mapped_orphans(Vcb);
+        finish_volume(Vcb);
         Status = pass_down_and_wait(Vcb, Irp);
     }
 

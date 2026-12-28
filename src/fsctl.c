@@ -2638,7 +2638,7 @@ end:
         FsRtlNotifyVolumeEvent(IrpSp->FileObject, FSRTL_VOLUME_LOCK_FAILED);
     else {
         purge_fcb_caches(Vcb); // whoever locks a volume may write to it: nothing cached may be older than that
-        finish_mapped_orphans(Vcb);
+        finish_volume(Vcb);
     }
 
     return Status;
@@ -2737,7 +2737,7 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
 
         RtlZeroMemory(newvpb, sizeof(VPB));
 
-        finish_mapped_orphans(Vcb);
+        finish_volume(Vcb);
         lock_tree_for_dismount(Vcb);
 
         Vcb->removing = true;
@@ -2998,7 +2998,7 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
     else {
         if (!Vcb->locked)
-            finish_mapped_orphans(Vcb);
+            finish_volume(Vcb);
 
         lock_tree_for_dismount(Vcb);
     }

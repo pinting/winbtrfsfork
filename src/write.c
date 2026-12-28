@@ -1140,6 +1140,7 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
     InitializeListHead(&c->space);
     InitializeListHead(&c->space_size);
     InitializeListHead(&c->deleting);
+    InitializeListHead(&c->untrimmed);
     InitializeListHead(&c->changed_extents);
     c->num_changed_extents = 0;
     c->changed_index = NULL;

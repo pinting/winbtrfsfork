@@ -1759,20 +1759,64 @@ NTSTATUS space_list_add2(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t addre
     return STATUS_SUCCESS;
 }
 
+/* Adds deleting to spacelist. Both are sorted by address, so it's once through each: a commit can free
+ * thousands of pieces in a chunk that has as many already. */
 NTSTATUS space_list_merge(LIST_ENTRY* spacelist, LIST_ENTRY* spacelist_size,
                           LIST_ENTRY* deleting) {
-    NTSTATUS Status;
-    LIST_ENTRY* le = deleting->Flink;
+    LIST_ENTRY* pos = spacelist->Flink;
 
-    while (le != deleting) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
+    for (LIST_ENTRY* le = deleting->Flink; le != deleting; le = le->Flink) {
+        space* add = CONTAINING_RECORD(le, space, list_entry);
+        space* s = NULL;
 
-        Status = space_list_add2(spacelist, spacelist_size, s->address,
-                                 s->size, NULL, NULL);
-        if (!NT_SUCCESS(Status))
-            return Status;
+        while (pos != spacelist) {
+            s = CONTAINING_RECORD(pos, space, list_entry);
 
-        le = le->Flink;
+            if (s->address + s->size >= add->address)
+                break;
+
+            pos = pos->Flink;
+        }
+
+        if (pos == spacelist || s->address > add->address + add->size) { // it touches none
+            s = alloc_patiently(PagedPool, sizeof(space));
+            if (!s) {
+                ERR("out of memory\n");
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+
+            s->address = add->address;
+            s->size = add->size;
+            InsertTailList(pos, &s->list_entry);
+            pos = &s->list_entry;
+        } else {
+            uint64_t end = max(s->address + s->size, add->address + add->size);
+
+            s->address = min(s->address, add->address);
+
+            while (s->list_entry.Flink != spacelist) {
+                space* next = CONTAINING_RECORD(s->list_entry.Flink, space, list_entry);
+
+                if (next->address > end)
+                    break;
+
+                end = max(end, next->address + next->size);
+                RemoveEntryList(&next->list_entry);
+
+                if (spacelist_size)
+                    RemoveEntryList(&next->list_entry_size);
+
+                ExFreePool(next);
+            }
+
+            s->size = end - s->address;
+
+            if (spacelist_size)
+                RemoveEntryList(&s->list_entry_size);
+        }
+
+        if (spacelist_size)
+            order_space_entry(s, spacelist_size);
     }
 
     return STATUS_SUCCESS;

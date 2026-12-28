@@ -169,8 +169,7 @@ static void add_trim_entry(device* dev, uint64_t address, uint64_t size) {
     InsertTailList(&dev->trim_list, &s->list_entry);
 }
 
-static void clean_space_cache_chunk(device_extension* Vcb, chunk* c) {
-    LIST_ENTRY* le;
+static void trim_chunk_range(chunk* c, uint64_t address, uint64_t size) {
     ULONG type;
 
     if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DUP)
@@ -192,90 +191,81 @@ static void clean_space_cache_chunk(device_extension* Vcb, chunk* c) {
     else // SINGLE
         type = BTRFS_BLOCK_GROUP_DUP;
 
-    le = c->deleting.Flink;
-    while (le != &c->deleting) {
-        space* s = CONTAINING_RECORD(le, space, list_entry);
+    if (type == BTRFS_BLOCK_GROUP_DUP) {
+        uint16_t i;
 
-        if (!Vcb->options.no_barrier || !(c->chunk_item->type & BTRFS_BLOCK_GROUP_METADATA)) {
-            if (type == BTRFS_BLOCK_GROUP_DUP) {
-                uint16_t i;
+        for (i = 0; i < c->chunk_item->num_stripes; i++) {
+            if (c->devices[i] && c->devices[i]->devobj && !c->devices[i]->readonly && c->devices[i]->trim)
+                add_trim_entry(c->devices[i], address - c->offset + c->chunk_item->stripe[i].offset, size);
+        }
+    } else if (type == BTRFS_BLOCK_GROUP_RAID0) {
+        uint64_t startoff, endoff;
+        uint16_t startoffstripe, endoffstripe, i;
 
-                for (i = 0; i < c->chunk_item->num_stripes; i++) {
-                    if (c->devices[i] && c->devices[i]->devobj && !c->devices[i]->readonly && c->devices[i]->trim)
-                        add_trim_entry(c->devices[i], s->address - c->offset + c->chunk_item->stripe[i].offset, s->size);
-                }
-            } else if (type == BTRFS_BLOCK_GROUP_RAID0) {
-                uint64_t startoff, endoff;
-                uint16_t startoffstripe, endoffstripe, i;
+        get_raid0_offset(address - c->offset, c->chunk_item->stripe_len, c->chunk_item->num_stripes, &startoff, &startoffstripe);
+        get_raid0_offset(address - c->offset + size - 1, c->chunk_item->stripe_len, c->chunk_item->num_stripes, &endoff, &endoffstripe);
 
-                get_raid0_offset(s->address - c->offset, c->chunk_item->stripe_len, c->chunk_item->num_stripes, &startoff, &startoffstripe);
-                get_raid0_offset(s->address - c->offset + s->size - 1, c->chunk_item->stripe_len, c->chunk_item->num_stripes, &endoff, &endoffstripe);
+        for (i = 0; i < c->chunk_item->num_stripes; i++) {
+            if (c->devices[i] && c->devices[i]->devobj && !c->devices[i]->readonly && c->devices[i]->trim) {
+                uint64_t stripestart, stripeend;
 
-                for (i = 0; i < c->chunk_item->num_stripes; i++) {
-                    if (c->devices[i] && c->devices[i]->devobj && !c->devices[i]->readonly && c->devices[i]->trim) {
-                        uint64_t stripestart, stripeend;
+                if (startoffstripe > i)
+                    stripestart = startoff - (startoff % c->chunk_item->stripe_len) + c->chunk_item->stripe_len;
+                else if (startoffstripe == i)
+                    stripestart = startoff;
+                else
+                    stripestart = startoff - (startoff % c->chunk_item->stripe_len);
 
-                        if (startoffstripe > i)
-                            stripestart = startoff - (startoff % c->chunk_item->stripe_len) + c->chunk_item->stripe_len;
-                        else if (startoffstripe == i)
-                            stripestart = startoff;
-                        else
-                            stripestart = startoff - (startoff % c->chunk_item->stripe_len);
+                if (endoffstripe > i)
+                    stripeend = endoff - (endoff % c->chunk_item->stripe_len) + c->chunk_item->stripe_len;
+                else if (endoffstripe == i)
+                    stripeend = endoff + 1;
+                else
+                    stripeend = endoff - (endoff % c->chunk_item->stripe_len);
 
-                        if (endoffstripe > i)
-                            stripeend = endoff - (endoff % c->chunk_item->stripe_len) + c->chunk_item->stripe_len;
-                        else if (endoffstripe == i)
-                            stripeend = endoff + 1;
-                        else
-                            stripeend = endoff - (endoff % c->chunk_item->stripe_len);
+                if (stripestart != stripeend)
+                    add_trim_entry(c->devices[i], stripestart + c->chunk_item->stripe[i].offset, stripeend - stripestart);
+            }
+        }
+    } else if (type == BTRFS_BLOCK_GROUP_RAID10) {
+        uint64_t startoff, endoff;
+        uint16_t sub_stripes, startoffstripe, endoffstripe, i;
 
-                        if (stripestart != stripeend)
-                            add_trim_entry(c->devices[i], stripestart + c->chunk_item->stripe[i].offset, stripeend - stripestart);
-                    }
-                }
-            } else if (type == BTRFS_BLOCK_GROUP_RAID10) {
-                uint64_t startoff, endoff;
-                uint16_t sub_stripes, startoffstripe, endoffstripe, i;
+        sub_stripes = max(1, c->chunk_item->sub_stripes);
 
-                sub_stripes = max(1, c->chunk_item->sub_stripes);
+        get_raid0_offset(address - c->offset, c->chunk_item->stripe_len, c->chunk_item->num_stripes / sub_stripes, &startoff, &startoffstripe);
+        get_raid0_offset(address - c->offset + size - 1, c->chunk_item->stripe_len, c->chunk_item->num_stripes / sub_stripes, &endoff, &endoffstripe);
 
-                get_raid0_offset(s->address - c->offset, c->chunk_item->stripe_len, c->chunk_item->num_stripes / sub_stripes, &startoff, &startoffstripe);
-                get_raid0_offset(s->address - c->offset + s->size - 1, c->chunk_item->stripe_len, c->chunk_item->num_stripes / sub_stripes, &endoff, &endoffstripe);
+        startoffstripe *= sub_stripes;
+        endoffstripe *= sub_stripes;
 
-                startoffstripe *= sub_stripes;
-                endoffstripe *= sub_stripes;
+        for (i = 0; i < c->chunk_item->num_stripes; i += sub_stripes) {
+            ULONG j;
+            uint64_t stripestart, stripeend;
 
-                for (i = 0; i < c->chunk_item->num_stripes; i += sub_stripes) {
-                    ULONG j;
-                    uint64_t stripestart, stripeend;
+            if (startoffstripe > i)
+                stripestart = startoff - (startoff % c->chunk_item->stripe_len) + c->chunk_item->stripe_len;
+            else if (startoffstripe == i)
+                stripestart = startoff;
+            else
+                stripestart = startoff - (startoff % c->chunk_item->stripe_len);
 
-                    if (startoffstripe > i)
-                        stripestart = startoff - (startoff % c->chunk_item->stripe_len) + c->chunk_item->stripe_len;
-                    else if (startoffstripe == i)
-                        stripestart = startoff;
-                    else
-                        stripestart = startoff - (startoff % c->chunk_item->stripe_len);
+            if (endoffstripe > i)
+                stripeend = endoff - (endoff % c->chunk_item->stripe_len) + c->chunk_item->stripe_len;
+            else if (endoffstripe == i)
+                stripeend = endoff + 1;
+            else
+                stripeend = endoff - (endoff % c->chunk_item->stripe_len);
 
-                    if (endoffstripe > i)
-                        stripeend = endoff - (endoff % c->chunk_item->stripe_len) + c->chunk_item->stripe_len;
-                    else if (endoffstripe == i)
-                        stripeend = endoff + 1;
-                    else
-                        stripeend = endoff - (endoff % c->chunk_item->stripe_len);
-
-                    if (stripestart != stripeend) {
-                        for (j = 0; j < sub_stripes; j++) {
-                            if (c->devices[i+j] && c->devices[i+j]->devobj && !c->devices[i+j]->readonly && c->devices[i+j]->trim)
-                                add_trim_entry(c->devices[i+j], stripestart + c->chunk_item->stripe[i+j].offset, stripeend - stripestart);
-                        }
-                    }
+            if (stripestart != stripeend) {
+                for (j = 0; j < sub_stripes; j++) {
+                    if (c->devices[i+j] && c->devices[i+j]->devobj && !c->devices[i+j]->readonly && c->devices[i+j]->trim)
+                        add_trim_entry(c->devices[i+j], stripestart + c->chunk_item->stripe[i+j].offset, stripeend - stripestart);
                 }
             }
-            // FIXME - RAID5(?), RAID6(?)
         }
-
-        le = le->Flink;
     }
+    // FIXME - RAID5(?), RAID6(?)
 }
 
 typedef struct {
@@ -433,53 +423,12 @@ static void trim_not_sent(trim_context* context) {
 }
 #endif
 
-static NTSTATUS clean_space_cache(device_extension* Vcb) {
-    NTSTATUS Status;
+// Sends what the devices' trim_lists have, and waits: until it's done, nothing may be written there.
+static void send_trims(device_extension* Vcb) {
     LIST_ENTRY* le;
-    chunk* c;
 #ifndef DEBUG_TRIM_EMULATION
     ULONG num;
 #endif
-
-    TRACE("(%p)\n", Vcb);
-
-    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
-
-    le = Vcb->chunks.Flink;
-    while (le != &Vcb->chunks) {
-        c = CONTAINING_RECORD(le, chunk, list_entry);
-
-        if (c->space_changed) {
-            acquire_chunk_lock(c, Vcb);
-
-            if (c->space_changed) {
-                if (Vcb->trim && !Vcb->options.no_trim)
-                    clean_space_cache_chunk(Vcb, c);
-
-                Status = space_list_merge(&c->space, &c->space_size,
-                                          &c->deleting);
-                if (!NT_SUCCESS(Status)) {
-                    release_chunk_lock(c, Vcb);
-                    ExReleaseResourceLite(&Vcb->chunk_lock);
-                    return Status;
-                }
-
-                while (!IsListEmpty(&c->deleting)) {
-                    space* s = CONTAINING_RECORD(RemoveHeadList(&c->deleting), space, list_entry);
-
-                    ExFreePool(s);
-                }
-            }
-
-            c->space_changed = false;
-
-            release_chunk_lock(c, Vcb);
-        }
-
-        le = le->Flink;
-    }
-
-    ExReleaseResourceLite(&Vcb->chunk_lock);
 
     if (Vcb->trim && !Vcb->options.no_trim) {
 #ifndef DEBUG_TRIM_EMULATION
@@ -499,7 +448,7 @@ static NTSTATUS clean_space_cache(device_extension* Vcb) {
         }
 
         if (context.left == 0)
-            return STATUS_SUCCESS;
+            return;
 
         total_num = context.left;
         num = 0;
@@ -509,7 +458,7 @@ static NTSTATUS clean_space_cache(device_extension* Vcb) {
         context.stripes = alloc_patiently(NonPagedPool, sizeof(trim_context_stripe) * context.left);
         if (!context.stripes) {
             ERR("out of memory\n");
-            return STATUS_SUCCESS; // no need to go readonly, just skip TRIM
+            return; // no need to go readonly, just skip TRIM
         }
 
         RtlZeroMemory(context.stripes, sizeof(trim_context_stripe) * context.left);
@@ -615,6 +564,108 @@ nextdev:
         ExFreePool(context.stripes);
 #endif
     }
+}
+
+/* Tells the disks of space that has been freed since the last time, and is still free. Not every commit does it: a
+ * program that keeps saving a file would wait for it each time, although most of what a commit frees is written to again
+ * soon. The flush thread does it when it comes round. Called with tree_lock held exclusively, after a commit, so that
+ * nobody can allocate any of the space meanwhile. */
+static void trim_freed_space(device_extension* Vcb) {
+    if (Vcb->num_untrimmed == 0)
+        return;
+
+    Vcb->num_untrimmed = 0;
+
+    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+
+    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+        LIST_ENTRY* le2;
+
+        if (IsListEmpty(&c->untrimmed))
+            continue;
+
+        acquire_chunk_lock(c, Vcb);
+
+        le2 = c->space.Flink;
+
+        // both lists are sorted by address
+        while (!IsListEmpty(&c->untrimmed)) {
+            space* s = CONTAINING_RECORD(RemoveHeadList(&c->untrimmed), space, list_entry);
+
+            while (le2 != &c->space) {
+                space* s2 = CONTAINING_RECORD(le2, space, list_entry);
+                uint64_t start = max(s->address, s2->address), end = min(s->address + s->size, s2->address + s2->size);
+
+                if (start < end)
+                    trim_chunk_range(c, start, end - start);
+
+                if (s2->address + s2->size > s->address + s->size)
+                    break;
+
+                le2 = le2->Flink;
+            }
+
+            ExFreePool(s);
+        }
+
+        release_chunk_lock(c, Vcb);
+    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+
+    send_trims(Vcb);
+}
+
+static NTSTATUS clean_space_cache(device_extension* Vcb) {
+    NTSTATUS Status;
+    LIST_ENTRY* le;
+    chunk* c;
+
+    TRACE("(%p)\n", Vcb);
+
+    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
+        c = CONTAINING_RECORD(le, chunk, list_entry);
+
+        if (c->space_changed) {
+            acquire_chunk_lock(c, Vcb);
+
+            if (c->space_changed) {
+                Status = space_list_merge(&c->space, &c->space_size,
+                                          &c->deleting);
+                if (!NT_SUCCESS(Status)) {
+                    release_chunk_lock(c, Vcb);
+                    ExReleaseResourceLite(&Vcb->chunk_lock);
+                    return Status;
+                }
+
+                if (Vcb->trim && !Vcb->options.no_trim && !IsListEmpty(&c->deleting) &&
+                    (!Vcb->options.no_barrier || !(c->chunk_item->type & BTRFS_BLOCK_GROUP_METADATA))) {
+                    if (NT_SUCCESS(space_list_merge(&c->untrimmed, NULL, &c->deleting)))
+                        Vcb->num_untrimmed++;
+                }
+
+                while (!IsListEmpty(&c->deleting)) {
+                    space* s = CONTAINING_RECORD(RemoveHeadList(&c->deleting), space, list_entry);
+
+                    ExFreePool(s);
+                }
+            }
+
+            c->space_changed = false;
+
+            release_chunk_lock(c, Vcb);
+        }
+
+        le = le->Flink;
+    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+
+    send_trims(Vcb); // of chunks that have been dropped: their space may go to new ones at once
 
     return STATUS_SUCCESS;
 }
@@ -8563,8 +8614,10 @@ static void do_flush(device_extension* Vcb) {
     if (!NT_SUCCESS(Status))
         ERR("do_write returned %08lx\n", Status);
 
-    if (!Vcb->readonly)
+    if (!Vcb->readonly) {
+        trim_freed_space(Vcb);
         num_cached = free_mapped_orphans(Vcb, cached);
+    }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
@@ -8573,12 +8626,12 @@ static void do_flush(device_extension* Vcb) {
 
 /* Files that were deleted while programs had them mapped, and that nobody has mapped any more, are freed by the flush
  * thread when it comes round. Before the volume goes away, they are freed at once: otherwise their space would be missing
- * until the next mount. Called without tree_lock, while the volume can still be written to. */
-void finish_mapped_orphans(device_extension* Vcb) {
+ * until the next mount. The same goes for telling the disk of freed space. Called without tree_lock, while the volume can still be written to. */
+void finish_volume(device_extension* Vcb) {
     fcb* cached[MAX_CACHED_ORPHANS];
     unsigned int num_cached;
 
-    if (!Vcb->mapped_orphans)
+    if (!Vcb->mapped_orphans && Vcb->num_untrimmed == 0)
         return;
 
     // (the first time round, what's cached of them may still hold them)
@@ -8608,6 +8661,9 @@ void finish_mapped_orphans(device_extension* Vcb) {
 
         free_trees(Vcb);
     }
+
+    if (!Vcb->readonly && !Vcb->removing)
+        trim_freed_space(Vcb);
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 }
