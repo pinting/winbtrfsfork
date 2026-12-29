@@ -979,16 +979,30 @@ static handle open_entry(const wstring& path, DWORD access) {
     return h;
 }
 
+// Returns all directories in this one, each of them after the one that it's in. Directories can be nested
+// thousands of levels deep, so nothing here can call itself for each level.
+static vector<pair<wstring, DWORD>> find_directories(const wstring& dir) {
+    vector<pair<wstring, DWORD>> found;
+
+    auto add = [&](const wstring& path, DWORD atts) {
+        if (is_real_directory(atts))
+            found.push_back({ path, atts });
+    };
+
+    each_entry(dir, add);
+
+    for (size_t i = 0; i < found.size(); i++) {
+        each_entry(wstring(found[i].first), add); // a copy, as this changes found
+    }
+
+    return found;
+}
+
 static void find_subvols(const wstring& dir, vector<wstring>& subvols) {
-    each_entry(dir, [&](const wstring& path, DWORD atts) {
-        if (!is_real_directory(atts))
-            return;
-
-        if (is_subvol(open_entry(path, FILE_READ_ATTRIBUTES), path))
-            subvols.push_back(path);
-
-        find_subvols(path, subvols);
-    });
+    for (const auto& d : find_directories(dir)) {
+        if (is_subvol(open_entry(d.first, FILE_READ_ATTRIBUTES), d.first))
+            subvols.push_back(d.first);
+    }
 }
 
 static void set_readonly(const wstring& path, bool readonly) {
@@ -1009,22 +1023,35 @@ static void set_readonly(const wstring& path, bool readonly) {
     }
 }
 
-static void remove_entry(const wstring& path, DWORD atts) {
+static void remove_one(const wstring& path) {
     FILE_DISPOSITION_INFO_EX fdi;
-
-    if (is_real_directory(atts)) {
-        if (atts & FILE_ATTRIBUTE_READONLY && is_subvol(open_entry(path, FILE_READ_ATTRIBUTES), path))
-            set_readonly(path, false); // otherwise nothing in it can be deleted
-
-        each_entry(path, remove_entry);
-    }
-
     auto h = open_entry(path, DELETE);
 
     fdi.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
 
     if (!SetFileInformationByHandle(h, FileDispositionInfoEx, &fdi, sizeof(fdi)))
         fail(L"cannot delete '%ls': %ls", path.c_str(), describe(GetLastError()).c_str());
+}
+
+// Deletes a directory with everything in it.
+static void remove_directory(const wstring& dir, DWORD atts) {
+    auto dirs = find_directories(dir);
+
+    dirs.insert(dirs.begin(), { dir, atts });
+
+    for (const auto& d : dirs) {
+        if (d.second & FILE_ATTRIBUTE_READONLY && is_subvol(open_entry(d.first, FILE_READ_ATTRIBUTES), d.first))
+            set_readonly(d.first, false); // otherwise nothing in it can be deleted
+    }
+
+    for (auto d = dirs.rbegin(); d != dirs.rend(); d++) {
+        each_entry(d->first, [](const wstring& path, DWORD atts) {
+            if (!is_real_directory(atts))
+                remove_one(path);
+        });
+
+        remove_one(d->first);
+    }
 }
 
 static void sync_volume(const wstring& path) {
@@ -1079,7 +1106,7 @@ static int subvolume_delete(const vector<wstring>& argv) {
             if (dry_run)
                 continue;
 
-            remove_entry(raw, GetFileAttributesW(raw.c_str()));
+            remove_directory(raw, GetFileAttributesW(raw.c_str()));
 
             if (commit)
                 sync_volume(split(path).dir);
