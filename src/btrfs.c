@@ -648,28 +648,101 @@ end:
     return Status;
 }
 
-// Commits the current transaction, so that flushed data survives a power cut. Writing the data isn't enough
-// on its own, as the metadata has to refer to it.
+// Called with tree_lock held exclusively.
+static NTSTATUS commit_now(device_extension* Vcb, PIRP Irp) {
+    NTSTATUS Status;
+
+    if (Vcb->removing || !Vcb->need_write)
+        return STATUS_SUCCESS;
+
+    if (Vcb->readonly) // a commit has failed, so its changes are lost
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
+    Status = do_write(Vcb, Irp);
+
+    if (!NT_SUCCESS(Status))
+        ERR("do_write returned %08lx\n", Status);
+
+    trim_memory(Vcb);
+
+    return Status;
+}
+
+// Makes one file and all names safe. While one thread is writing the log, others that want the same queue up,
+// and the next one does it for all of them at once. If that isn't possible, a commit does.
+static NTSTATUS log_or_commit(device_extension* Vcb, fcb* fcb, PIRP Irp) {
+    LIST_ENTRY requests;
+    log_request request;
+
+    request.fcb = fcb;
+    request.done = false;
+    request.Status = STATUS_SUCCESS;
+
+    ExAcquireFastMutex(&Vcb->log_requests_lock);
+    InsertTailList(&Vcb->log_requests, &request.list_entry);
+    ExReleaseFastMutex(&Vcb->log_requests_lock);
+
+    ExAcquireResourceExclusiveLite(&Vcb->log_lock, true);
+
+    if (!request.done) {
+        NTSTATUS Status = STATUS_NOT_SUPPORTED;
+
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+        InitializeListHead(&requests);
+
+        ExAcquireFastMutex(&Vcb->log_requests_lock);
+
+        while (!IsListEmpty(&Vcb->log_requests)) {
+            InsertTailList(&requests, RemoveHeadList(&Vcb->log_requests));
+        }
+
+        ExReleaseFastMutex(&Vcb->log_requests_lock);
+
+        if (!Vcb->removing && !Vcb->readonly && Vcb->need_write) {
+            Status = log_writes(Vcb, &requests);
+
+            // log_writes may have made tree_lock shared, which can't be undone without releasing it
+            if (!NT_SUCCESS(Status)) {
+                ExReleaseResourceLite(&Vcb->tree_lock);
+                ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+            }
+        }
+
+        if (!NT_SUCCESS(Status))
+            Status = commit_now(Vcb, Irp);
+
+        ExReleaseResourceLite(&Vcb->tree_lock);
+
+        // these belong to threads that are waiting for log_lock
+        while (!IsListEmpty(&requests)) {
+            log_request* lr = CONTAINING_RECORD(RemoveHeadList(&requests), log_request, list_entry);
+
+            lr->Status = Status;
+            lr->done = true;
+        }
+    }
+
+    ExReleaseResourceLite(&Vcb->log_lock);
+
+    return request.Status;
+}
+
+// Makes sure that flushed data survives a power cut. Writing the data isn't enough on its own, as the metadata
+// has to refer to it. Must not be called with any locks held.
 NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, flush_scope scope, PIRP Irp) {
-    NTSTATUS Status = STATUS_SUCCESS, flush_status = STATUS_SUCCESS;
+    NTSTATUS Status, flush_status = STATUS_SUCCESS;
+
+    // if only this file or the names have to be safe, it's enough to write their changes to the log
+    if (scope == Flush_File || scope == Flush_Names)
+        return log_or_commit(Vcb, scope == Flush_File ? fcb : NULL, Irp);
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-    if (!Vcb->removing && !Vcb->readonly) {
-        if (scope == Flush_Volume)
-            flush_status = flush_fcb_caches(Vcb);
+    if (scope == Flush_Volume && !Vcb->removing && !Vcb->readonly)
+        flush_status = flush_fcb_caches(Vcb);
 
-        // If only this file or the names have to be safe, it's enough to write their changes to the log.
-        if (Vcb->need_write && ((scope != Flush_File && scope != Flush_Names) || !NT_SUCCESS(log_writes(Vcb, scope == Flush_File ? fcb : NULL)))) {
-            Status = do_write(Vcb, Irp);
-
-            if (!NT_SUCCESS(Status))
-                ERR("do_write returned %08lx\n", Status);
-
-            trim_memory(Vcb);
-        }
-    } else if (Vcb->readonly && Vcb->need_write) // a commit has failed, so its changes are lost
-        Status = STATUS_MEDIA_WRITE_PROTECTED;
+    Status = commit_now(Vcb, Irp);
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
@@ -2487,6 +2560,9 @@ static void init_volume(_Out_ device_extension* Vcb) {
     Vcb->type = VCB_TYPE_FS;
 
     ExInitializeResourceLite(&Vcb->tree_lock);
+    ExInitializeResourceLite(&Vcb->log_lock);
+    ExInitializeFastMutex(&Vcb->log_requests_lock);
+    InitializeListHead(&Vcb->log_requests);
     ExInitializeResourceLite(&Vcb->load_lock);
     ExInitializeResourceLite(&Vcb->fcb_lock);
     ExInitializeResourceLite(&Vcb->fileref_lock);
@@ -2634,6 +2710,7 @@ static void free_volume(_In_ device_extension* Vcb) {
         FsRtlNotifyUninitializeSync(&Vcb->NotifySync);
 
     ExDeleteResourceLite(&Vcb->tree_lock);
+    ExDeleteResourceLite(&Vcb->log_lock);
     ExDeleteResourceLite(&Vcb->load_lock);
     ExDeleteResourceLite(&Vcb->fcb_lock);
     ExDeleteResourceLite(&Vcb->fileref_lock);

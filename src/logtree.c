@@ -43,7 +43,9 @@
 // (without a log) has been written. For the same reason nothing that the log refers to can get overwritten
 // before then.
 //
-// The leaves are kept in memory in their on-disk format. Everything here needs tree_lock held exclusively.
+// The leaves are kept in memory in their on-disk format. Changing anything here needs tree_lock held
+// exclusively. While the log is being written it's only held shared, so that other programs can carry on, and
+// log_lock makes sure that nobody else changes the log.
 
 #include "btrfs_drv.h"
 #include "crc32c.h"
@@ -1156,6 +1158,7 @@ static void log_is_written(device_extension* Vcb) {
     }
 }
 
+// Called with tree_lock held exclusively, and makes it shared before writing anything.
 static NTSTATUS write_log(device_extension* Vcb) {
     LIST_ENTRY writes;
     NTSTATUS Status;
@@ -1163,6 +1166,9 @@ static NTSTATUS write_log(device_extension* Vcb) {
     InitializeListHead(&writes);
 
     Status = queue_log(Vcb, &writes);
+
+    if (NT_SUCCESS(Status))
+        ExConvertExclusiveToSharedLite(&Vcb->tree_lock);
 
     if (NT_SUCCESS(Status) && !IsListEmpty(&writes))
         Status = do_tree_writes(Vcb, &writes, true);
@@ -1236,19 +1242,15 @@ static bool can_log_names(device_extension* Vcb) {
     return true;
 }
 
-// Whether what we'd log contains everything that a program could rely on after a commit. fcb is NULL if only
-// the names matter.
-static bool can_log(device_extension* Vcb, fcb* fcb) {
+// Whether what we'd log contains everything that a program could rely on after a commit, leaving out what is
+// specific to a file.
+static bool can_log(device_extension* Vcb) {
     LIST_ENTRY* le;
 
     if (!Vcb->log.possible || Vcb->log.broken || Vcb->options.no_log || Vcb->balance.thread)
         return false;
 
     if (Vcb->metadata_flags & (BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6) || Vcb->metadata_flags & BTRFS_BLOCK_GROUP_DATA)
-        return false;
-
-    if (fcb && (fcb->ads || fcb->type != BTRFS_FT_REG_FILE || fcb->deleted || fcb->replaced || (fcb->log_full && !fcb->created) ||
-        fcb->inode_item.nlink == 0 || fcb->subvol->dropped || fcb->subvol->committed_address == 0 || fcb->subvol == Vcb->root_root))
         return false;
 
     if (!IsListEmpty(&Vcb->drop_roots) || !can_log_names(Vcb))
@@ -1265,6 +1267,12 @@ static bool can_log(device_extension* Vcb, fcb* fcb) {
     }
 
     return true;
+}
+
+// The same for one file. A new one has to be in the log already, see log_names.
+static bool can_log_file(device_extension* Vcb, const fcb* fcb) {
+    return !fcb->ads && fcb->type == BTRFS_FT_REG_FILE && !fcb->deleted && !fcb->replaced && !fcb->log_full && (!fcb->created || fcb->logged) &&
+           fcb->inode_item.nlink != 0 && !fcb->subvol->dropped && fcb->subvol->committed_address != 0 && fcb->subvol != Vcb->root_root;
 }
 
 static NTSTATUS log_xattr(log_tree* lt, const fcb* fcb, const char* name, uint16_t name_len, const void* value, uint32_t value_len) {
@@ -1652,32 +1660,53 @@ static bool has_empty_tree(device_extension* Vcb) {
     return false;
 }
 
-// Makes sure that everything written to the file is on disk, and all names, without doing a commit. If fcb is
-// NULL this is only about the names. Returns STATUS_NOT_SUPPORTED if this needs a commit. This is also the case
-// for any other error, as the log in memory could then be in any state. Vcb->log.broken is set until the commit
-// in that case.
-NTSTATUS log_writes(device_extension* Vcb, fcb* fcb) {
+// Adds one file's changes to the log in memory.
+static NTSTATUS log_changed_file(device_extension* Vcb, fcb* fcb, bool* changed) {
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    if (!can_log_file(Vcb, fcb))
+        Status = STATUS_NOT_SUPPORTED;
+    else if (fcb->log_changed) {
+        Status = log_file(Vcb, fcb);
+
+        if (NT_SUCCESS(Status)) {
+            fcb->log_ranges.num = 0;
+            fcb->log_changed = false;
+        }
+
+        *changed = true;
+    }
+
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    return Status;
+}
+
+// Makes sure that everything written to the requests' files is on disk, and all names, without doing a commit.
+// Called with log_lock and tree_lock held exclusively. When this returns tree_lock might only be held shared.
+//
+// Any error means that this needs a commit, as the log in memory could then be in any state. Vcb->log.broken
+// is set until there's been one.
+NTSTATUS log_writes(device_extension* Vcb, LIST_ENTRY* requests) {
     NTSTATUS Status;
     bool changed = false;
+    LIST_ENTRY* le;
 
-    if (fcb)
-        ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
-
-    if (!can_log(Vcb, fcb) || !room_for_log(Vcb)) {
-        if (fcb)
-            ExReleaseResourceLite(fcb->Header.Resource);
-
+    if (!can_log(Vcb) || !room_for_log(Vcb))
         return STATUS_NOT_SUPPORTED;
-    }
 
     Status = log_names(Vcb, &changed);
 
-    if (NT_SUCCESS(Status) && fcb && fcb->created && !fcb->logged) // its name wasn't in the list
-        Status = STATUS_NOT_SUPPORTED;
+    le = requests->Flink;
+    while (le != requests && NT_SUCCESS(Status)) {
+        log_request* lr = CONTAINING_RECORD(le, log_request, list_entry);
 
-    if (NT_SUCCESS(Status) && fcb && fcb->log_changed) {
-        Status = log_file(Vcb, fcb);
-        changed = true;
+        if (lr->fcb)
+            Status = log_changed_file(Vcb, lr->fcb, &changed);
+
+        le = le->Flink;
     }
 
     if (NT_SUCCESS(Status) && changed)
@@ -1686,13 +1715,7 @@ NTSTATUS log_writes(device_extension* Vcb, fcb* fcb) {
     if (!NT_SUCCESS(Status)) {
         TRACE("not logged (%08lx)\n", Status);
         Vcb->log.broken = true;
-    } else if (fcb) {
-        fcb->log_ranges.num = 0;
-        fcb->log_changed = false;
     }
-
-    if (fcb)
-        ExReleaseResourceLite(fcb->Header.Resource);
 
     return Status;
 }

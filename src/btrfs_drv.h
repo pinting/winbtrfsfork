@@ -975,6 +975,10 @@ typedef struct _device_extension {
         LIST_ENTRY space; // space used by the log's blocks
         uint32_t num_blocks;
     } log;
+
+    ERESOURCE log_lock; // held while something is written to the log. Acquired before tree_lock.
+    LIST_ENTRY log_requests;
+    FAST_MUTEX log_requests_lock;
 } device_extension;
 
 // Marks a node to be written by the next commit. Called with tree_lock held exclusively.
@@ -1791,7 +1795,14 @@ static __inline bool has_new_checksums(const extent* ext) {
 void init_log(device_extension* Vcb);
 void free_log(device_extension* Vcb);
 NTSTATUS end_log(device_extension* Vcb);
-NTSTATUS log_writes(device_extension* Vcb, fcb* fcb);
+typedef struct {
+    LIST_ENTRY list_entry;
+    fcb* fcb; // NULL if this is only about the names
+    bool done;
+    NTSTATUS Status;
+} log_request;
+
+NTSTATUS log_writes(device_extension* Vcb, LIST_ENTRY* requests);
 void add_log_range(fcb* fcb, uint64_t start, uint64_t end);
 void forget_log_ranges(fcb* fcb);
 void replay_log(device_extension* Vcb, PIRP Irp);
