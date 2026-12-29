@@ -174,6 +174,8 @@ static NTSTATUS set_basic_information(device_extension* Vcb, PIRP Irp, PFILE_OBJ
 
     TRACE("file = %p, attributes = %lx\n", FileObject, fbi->FileAttributes);
 
+    // so that no commit happens in between, which would read what we're replacing
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
     if (fbi->FileAttributes & FILE_ATTRIBUTE_DIRECTORY && fcb->type != BTRFS_FT_DIR) {
@@ -316,6 +318,7 @@ static NTSTATUS set_basic_information(device_extension* Vcb, PIRP Irp, PFILE_OBJ
 
 end:
     ExReleaseResourceLite(fcb->Header.Resource);
+    ExReleaseResourceLite(&Vcb->tree_lock);
 
     return Status;
 }
@@ -6395,6 +6398,8 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
     InitializeListHead(&ealist);
 
+    // so that no commit happens in between, which would read what we're replacing
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
     if (fcb->ea_xattr.Length > 0) {
@@ -6646,6 +6651,7 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
 end2:
     ExReleaseResourceLite(fcb->Header.Resource);
+    ExReleaseResourceLite(&Vcb->tree_lock);
 
     while (!IsListEmpty(&ealist)) {
         le = RemoveHeadList(&ealist);

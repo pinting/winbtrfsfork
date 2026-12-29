@@ -811,6 +811,8 @@ static NTSTATUS set_file_security(device_extension* Vcb, PFILE_OBJECT FileObject
     if (!fcb || !ccb)
         return STATUS_INVALID_PARAMETER;
 
+    // so that no commit happens in between, which would read what we're replacing
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
     if (is_subvol_readonly(fcb->subvol, Irp)) {
@@ -859,6 +861,7 @@ static NTSTATUS set_file_security(device_extension* Vcb, PFILE_OBJECT FileObject
 
 end:
     ExReleaseResourceLite(fcb->Header.Resource);
+    ExReleaseResourceLite(&Vcb->tree_lock);
 
     return Status;
 }
