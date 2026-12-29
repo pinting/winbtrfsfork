@@ -2339,6 +2339,23 @@ static NTSTATUS replay_file(device_extension* Vcb, replay* rp, replay_item* inod
         le = le->Flink;
     }
 
+    // Extents known to the last commit aren't marked as unique when we add them from the log. Clear this for
+    // the file's other parts of these extents as well. Otherwise rationalize_extents would only look at those,
+    // and trim the space used by the part from the log.
+    le = fcb->extents.Flink;
+    while (le != &fcb->extents) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+
+        if (ext->unique) {
+            replay_extent* re = find_replay_extent(rp, ext->extent_data.disk_bytenr, ext->extent_data.disk_num_bytes);
+
+            if (re && (re->known || re->several))
+                ext->unique = false;
+        }
+
+        le = le->Flink;
+    }
+
     if (NT_SUCCESS(Status)) {
         uint64_t nbytes = 0;
 
