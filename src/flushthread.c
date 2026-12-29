@@ -1762,7 +1762,7 @@ static NTSTATUS update_root_root(device_extension* Vcb, bool no_cache, PIRP Irp)
 // there's no other copy or parity to make up for it. wtc->stripes has an entry for each of the chunk's
 // stripes, in order (see write_data).
 NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
-    NTSTATUS Status = STATUS_SUCCESS, group_status = STATUS_SUCCESS;
+    NTSTATUS Status = STATUS_SUCCESS, group_status = STATUS_SUCCESS, error = STATUS_SUCCESS;
     uint16_t copies, i = 0, failed = 0, allowed = 0;
     bool group_ok = false;
     LIST_ENTRY* le;
@@ -1796,7 +1796,7 @@ NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
             group_ok = true;
         else {
             log_device_error(Vcb, stripe->device, BTRFS_DEV_STAT_WRITE_ERRS);
-            group_status = stripe->iosb.Status;
+            group_status = error = stripe->iosb.Status;
             failed++;
         }
 
@@ -1804,11 +1804,13 @@ NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
 
         if (allowed == 0 && i % copies == 0 && !group_ok && !NT_SUCCESS(group_status))
             Status = group_status;
-        else if (failed > allowed && allowed > 0 && !NT_SUCCESS(group_status))
-            Status = group_status;
 
         le = le->Flink;
     }
+
+    // the missing devices can come after the ones that failed, so we only know this now
+    if (allowed > 0 && failed > allowed)
+        Status = error;
 
     return Status;
 }
