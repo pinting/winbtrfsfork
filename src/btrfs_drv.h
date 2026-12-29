@@ -884,6 +884,8 @@ typedef struct _device_extension {
     PNOTIFY_SYNC NotifySync;
     LIST_ENTRY DirNotifyList;
     SLIST_HEADER copy_buffers; // see copy_changing_data
+    EX_RUNDOWN_REF devices_used; // see hold_devices
+    KEVENT devices_settled;
     LIST_ENTRY side_writes; // see start_side_write
     KSPIN_LOCK side_writes_lock;
     KEVENT side_write_done;
@@ -1364,6 +1366,10 @@ NTSTATUS chunk_lock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64
                           _In_ uint64_t length);
 void chunk_unlock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64_t start, _In_ uint64_t length);
 void call_device(_In_ device* dev, _In_ PIRP Irp);
+void hold_devices(_In_ device_extension* Vcb);
+void release_devices(_In_ device_extension* Vcb);
+void change_device(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _Inout_ device* dev,
+                   _In_opt_ PDEVICE_OBJECT devobj, _In_opt_ PFILE_OBJECT fileobj);
 device* new_device(void) __attribute__((warn_unused_result));
 void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_nums);
 void init_file_cache(_In_ PFILE_OBJECT FileObject, _In_ CC_FILE_SIZES* ccfs);

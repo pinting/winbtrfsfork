@@ -3055,6 +3055,8 @@ static void read_parts_at_once(fcb* fcb, LIST_ENTRY* read_parts) {
         if (!buf)
             break;
 
+        hold_devices(Vcb);
+
         le2 = first;
         while (le2 != le) {
             read_part* rp = CONTAINING_RECORD(le2, read_part, list_entry);
@@ -3079,6 +3081,8 @@ static void read_parts_at_once(fcb* fcb, LIST_ENTRY* read_parts) {
 
             KeWaitForSingleObject(&all.event, Executive, KernelMode, false, NULL);
         }
+
+        release_devices(Vcb);
 
         length = 0;
 
@@ -3486,8 +3490,13 @@ nextitem:
         read_part* rp = CONTAINING_RECORD(le, read_part, list_entry);
 
         if (!rp->done) {
+            hold_devices(fcb->Vcb);
+
             Status = read_data(fcb->Vcb, rp->addr, rp->to_read, rp->csum, false, rp->buf, rp->c, NULL, Irp, 0, rp->mdl,
                                fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ? HighPagePriority : NormalPagePriority);
+
+            release_devices(fcb->Vcb);
+
             if (!NT_SUCCESS(Status)) {
                 ERR("read_data returned %08lx\n", Status);
                 goto exit;

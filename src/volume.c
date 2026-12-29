@@ -1029,7 +1029,7 @@ static void set_child_fileobj(device_extension* Vcb, volume_child* vc, PFILE_OBJ
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
         if (dev->devobj == vc->devobj)
-            dev->fileobj = fileobj;
+            change_device(Vcb, dev, dev->devobj, fileobj);
 
         le = le->Flink;
     }
@@ -1623,10 +1623,9 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
                     break;
                 }
 
-                dev->devobj = DeviceObject;
-                dev->fileobj = FileObject;
                 dev->disk_num = disk_num;
                 dev->part_num = part_num;
+                change_device(Vcb, dev, DeviceObject, FileObject);
                 init_device(Vcb, dev, false);
                 break;
             }

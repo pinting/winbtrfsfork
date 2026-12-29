@@ -2606,6 +2606,8 @@ static void init_volume(_Out_ device_extension* Vcb) {
     InitializeListHead(&Vcb->send_ops);
     InitializeListHead(&Vcb->DirNotifyList);
     InitializeSListHead(&Vcb->copy_buffers);
+    ExInitializeRundownProtection(&Vcb->devices_used);
+    KeInitializeEvent(&Vcb->devices_settled, NotificationEvent, true);
     init_side_writes(Vcb);
     InitializeListHead(&Vcb->scrub.errors);
 
@@ -3794,6 +3796,32 @@ static bool same_medium(_In_ device* dev) {
     dev->devobj->Flags &= ~DO_VERIFY_VOLUME;
 
     return true;
+}
+
+// Files are read without holding tree_lock, so that a commit doesn't stop them. This makes sure that none of
+// the devices goes away or comes back in the meantime. Not needed if tree_lock is held.
+void hold_devices(_In_ device_extension* Vcb) {
+    while (!ExAcquireRundownProtection(&Vcb->devices_used)) {
+        KeWaitForSingleObject(&Vcb->devices_settled, Executive, KernelMode, false, NULL);
+    }
+}
+
+void release_devices(_In_ device_extension* Vcb) {
+    ExReleaseRundownProtection(&Vcb->devices_used);
+}
+
+// Waits for everybody who's reading from the volume's devices, so that the caller can then drop its references
+// to the old ones. If devobj is NULL the device is missing from now on.
+void change_device(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _Inout_ device* dev,
+                   _In_opt_ PDEVICE_OBJECT devobj, _In_opt_ PFILE_OBJECT fileobj) {
+    KeClearEvent(&Vcb->devices_settled);
+    ExWaitForRundownProtectionRelease(&Vcb->devices_used);
+
+    dev->devobj = devobj;
+    dev->fileobj = fileobj;
+
+    ExReInitializeRundownProtection(&Vcb->devices_used);
+    KeSetEvent(&Vcb->devices_settled, 0, false);
 }
 
 // Sends one of the volume's own requests to a device. The IRP's completion routine has to return
@@ -6482,7 +6510,7 @@ static NTSTATUS verify_volume(_In_ PDEVICE_OBJECT devobj) {
             failed_devices++;
 
             if (dev->devobj && Vcb->options.allow_degraded)
-                dev->devobj = NULL;
+                change_device(Vcb, dev, NULL, NULL);
         }
 
         le = le->Flink;

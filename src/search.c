@@ -674,8 +674,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
             device* dev = CONTAINING_RECORD(le, device, list_entry);
 
             if (dev->devobj == vc->devobj) {
-                dev->devobj = NULL; // mark as missing
-                dev->fileobj = NULL;
+                change_device(Vcb, dev, NULL, NULL);
                 break;
             }
 
@@ -719,8 +718,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
                 device* dev = CONTAINING_RECORD(le, device, list_entry);
 
                 if (dev->devobj == vc->devobj) {
-                    dev->devobj = NULL; // mark as missing
-                    dev->fileobj = NULL;
+                    change_device(Vcb, dev, NULL, NULL);
                     break;
                 }
 
