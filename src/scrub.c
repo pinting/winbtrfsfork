@@ -2965,7 +2965,8 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             goto end;
     } while (!end_of_tree);
 
-    context.stripes = ExAllocatePoolWithTag(PagedPool, sizeof(scrub_context_raid56_stripe) * c->chunk_item->num_stripes, ALLOC_TAG);
+    // the completion routine writes to this, and can be called at dispatch level
+    context.stripes = ExAllocatePoolWithTag(NonPagedPool, sizeof(scrub_context_raid56_stripe) * c->chunk_item->num_stripes, ALLOC_TAG);
     if (!context.stripes) {
         ERR("out of memory\n");
         Status = STATUS_INSUFFICIENT_RESOURCES;
