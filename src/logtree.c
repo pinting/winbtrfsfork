@@ -49,8 +49,10 @@
 #include "crc32c.h"
 #include <ntstrsafe.h>
 
-#define MAX_LOG_BLOCKS 48 // if there are more than this, do a commit
-#define MAX_LOG_RANGES 512 // for one file, between two forced writes
+#define MAX_LOG_BLOCKS 128 // if there are more than this, do a commit
+#define MIN_LOG_BLOCKS 48 // the maximum if nodes are large
+#define MAX_LOG_MEMORY 0x200000 // 2 MB
+#define MAX_LOG_RANGES 4096 // for one file, between two forced writes
 #define LOG_METADATA_LEFT 0x800000 // 8 MB of free metadata space reserved for the commit
 #define MAX_LOG_CSUM_ITEM 2048
 #define MAX_NAME_LEN 255
@@ -67,6 +69,8 @@ typedef struct {
     LIST_ENTRY list_entry;
     uint64_t root;
     LIST_ENTRY leaves;
+    log_block* leaf[MAX_LOG_BLOCKS]; // the same leaves, for searching
+    uint32_t num_leaves;
     log_block* node; // node above the leaves, if there's more than one
 } log_tree;
 
@@ -80,6 +84,7 @@ typedef struct {
     log_tree* lt;
     log_block* leaf;
     uint32_t item;
+    uint32_t leaf_num; // only set by find_log_item
 } log_pos;
 
 static __inline struct btrfs_header* leaf_header(log_block* b) {
@@ -109,10 +114,14 @@ static uint32_t leaf_space(device_extension* Vcb, log_block* b) {
     return data_end(Vcb, b, n) - (n * (uint32_t)sizeof(struct btrfs_item));
 }
 
+static uint32_t max_log_blocks(device_extension* Vcb) {
+    return min(MAX_LOG_BLOCKS, max(MIN_LOG_BLOCKS, MAX_LOG_MEMORY / Vcb->superblock.nodesize));
+}
+
 static log_block* new_log_block(device_extension* Vcb) {
     log_block* b;
 
-    if (Vcb->log.num_blocks >= MAX_LOG_BLOCKS)
+    if (Vcb->log.num_blocks >= max_log_blocks(Vcb))
         return NULL;
 
     b = ExAllocatePoolWithTag(PagedPool, sizeof(log_block), ALLOC_TAG);
@@ -208,6 +217,28 @@ static void insert_log_item(device_extension* Vcb, log_block* b, uint32_t i, con
     b->dirty = true;
 }
 
+// There can't be more leaves than MAX_LOG_BLOCKS, as new_log_block fails before that.
+static void insert_log_leaf(log_tree* lt, uint32_t i, log_block* leaf) {
+    InsertHeadList(i == 0 ? &lt->leaves : &lt->leaf[i - 1]->list_entry, &leaf->list_entry);
+
+    RtlMoveMemory(&lt->leaf[i + 1], &lt->leaf[i], (lt->num_leaves - i) * sizeof(log_block*));
+    lt->leaf[i] = leaf;
+    lt->num_leaves++;
+}
+
+static void remove_log_leaf(log_tree* lt, log_block* leaf) {
+    uint32_t i = 0;
+
+    while (lt->leaf[i] != leaf) {
+        i++;
+    }
+
+    RemoveEntryList(&leaf->list_entry);
+
+    lt->num_leaves--;
+    RtlMoveMemory(&lt->leaf[i], &lt->leaf[i + 1], (lt->num_leaves - i) * sizeof(log_block*));
+}
+
 static log_tree* get_log_tree(device_extension* Vcb, uint64_t root) {
     log_tree* lt;
     log_block* leaf;
@@ -235,8 +266,9 @@ static log_tree* get_log_tree(device_extension* Vcb, uint64_t root) {
 
     lt->root = root;
     lt->node = NULL;
+    lt->num_leaves = 0;
     InitializeListHead(&lt->leaves);
-    InsertTailList(&lt->leaves, &leaf->list_entry);
+    insert_log_leaf(lt, 0, leaf);
     InsertTailList(le, &lt->list_entry); // inserts before le, as the trees are in order
 
     return lt;
@@ -244,22 +276,23 @@ static log_tree* get_log_tree(device_extension* Vcb, uint64_t root) {
 
 // Finds the first item not before key, or the end of the leaf that key belongs in.
 static void find_log_item(log_tree* lt, const struct btrfs_key* key, log_pos* pos) {
-    log_block* leaf = CONTAINING_RECORD(lt->leaves.Flink, log_block, list_entry);
-    uint32_t from = 0, to;
-    LIST_ENTRY* le;
+    log_block* leaf;
+    uint32_t from = 1, to = lt->num_leaves;
 
-    le = leaf->list_entry.Flink;
-    while (le != &lt->leaves) {
-        log_block* b = CONTAINING_RECORD(le, log_block, list_entry);
+    // find the first leaf after the one we want
+    while (from < to) {
+        uint32_t mid = (from + to) / 2;
 
-        if (keycmp(leaf_items(b)[0].key, (*key)) == 1)
-            break;
-
-        leaf = b;
-
-        le = le->Flink;
+        if (keycmp(leaf_items(lt->leaf[mid])[0].key, (*key)) == 1)
+            to = mid;
+        else
+            from = mid + 1;
     }
 
+    leaf = lt->leaf[from - 1];
+    pos->leaf_num = from - 1;
+
+    from = 0;
     to = leaf_header(leaf)->nritems;
 
     while (from < to) {
@@ -355,7 +388,7 @@ static NTSTATUS add_log_item(device_extension* Vcb, log_tree* lt, const struct b
     if (!right)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    InsertHeadList(&pos.leaf->list_entry, &right->list_entry);
+    insert_log_leaf(lt, pos.leaf_num + 1, right);
 
     for (i = half; i < n; i++) {
         struct btrfs_item* item = &leaf_items(pos.leaf)[i];
@@ -399,7 +432,7 @@ static bool drop_log_item(device_extension* Vcb, log_pos* pos) {
         pos->item = 0;
     }
 
-    RemoveEntryList(&leaf->list_entry);
+    remove_log_leaf(pos->lt, leaf);
     replace_log_space(Vcb, leaf->address);
     free_log_block(Vcb, leaf);
 
@@ -433,13 +466,20 @@ static void remove_logged_extents(device_extension* Vcb, log_tree* lt, uint64_t 
 
     key.objectid = inode;
     key.type = BTRFS_EXTENT_DATA_KEY;
-    key.offset = 0;
 
     do {
-        log_pos pos;
+        log_pos pos, before;
 
         again = false;
+        key.offset = *start;
         find_log_item(lt, &key, &pos);
+
+        // Extents in the log don't overlap, so only the one before start can reach into the range.
+        before = pos;
+
+        if (previous_log_item(&before) && leaf_items(before.leaf)[before.item].key.objectid == inode &&
+            leaf_items(before.leaf)[before.item].key.type == BTRFS_EXTENT_DATA_KEY)
+            pos = before;
 
         while (at_log_item(&pos)) {
             struct btrfs_item* item = &leaf_items(pos.leaf)[pos.item];
@@ -668,8 +708,18 @@ void add_log_range(fcb* fcb, uint64_t start, uint64_t end) {
     if (fcb->log_full || start >= end)
         return;
 
-    // Find the first range ending at start or after it. Search backwards, as most files grow at the end.
-    for (i = lr->num; i > 0 && lr->range[i - 1].end >= start; i--) { }
+    // find the first range ending at start or after it
+    i = 0;
+    j = lr->num;
+
+    while (i < j) {
+        uint32_t mid = (i + j) / 2;
+
+        if (lr->range[mid].end < start)
+            i = mid + 1;
+        else
+            j = mid;
+    }
 
     for (j = i; j < lr->num && lr->range[j].start <= end; j++) {
         start = min(start, lr->range[j].start);
@@ -816,7 +866,7 @@ static bool room_for_log(device_extension* Vcb) {
         le = le->Flink;
     }
 
-    return left >= LOG_METADATA_LEFT + ((uint64_t)MAX_LOG_BLOCKS * 2 * Vcb->superblock.nodesize);
+    return left >= LOG_METADATA_LEFT + ((uint64_t)max_log_blocks(Vcb) * 2 * Vcb->superblock.nodesize);
 }
 
 static NTSTATUS place_log_block(device_extension* Vcb, log_block* b) {
