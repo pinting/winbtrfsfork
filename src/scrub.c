@@ -352,9 +352,19 @@ static void log_file_checksum_error_shared(device_extension* Vcb, uint64_t treea
         goto end;
     }
 
+    if (tree->nritems > (Vcb->superblock.nodesize - sizeof(struct btrfs_header)) / sizeof(struct btrfs_item)) {
+        ERR("tree %I64x has too many items (%x)\n", treeaddr, tree->nritems);
+        goto end;
+    }
+
     ln = (struct btrfs_item*)&tree[1];
 
     for (i = 0; i < tree->nritems; i++) {
+        if ((uint64_t)ln[i].offset + ln[i].size > Vcb->superblock.nodesize - sizeof(struct btrfs_header)) {
+            ERR("item %lx of tree %I64x is outside of it\n", i, treeaddr);
+            break;
+        }
+
         if (ln[i].key.type == BTRFS_EXTENT_DATA_KEY && ln[i].size >= sizeof(struct btrfs_file_extent_item)) {
             struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)((uint8_t*)tree + sizeof(struct btrfs_header) + ln[i].offset);
 
@@ -424,6 +434,11 @@ static void log_tree_checksum_error_shared(device_extension* Vcb, uint64_t offse
 
     if (tree->level == 0) {
         ERR("tree level was 0\n");
+        goto end;
+    }
+
+    if (tree->nritems > (Vcb->superblock.nodesize - sizeof(struct btrfs_header)) / sizeof(struct btrfs_key_ptr)) {
+        ERR("tree %I64x has too many items (%x)\n", offset, tree->nritems);
         goto end;
     }
 
