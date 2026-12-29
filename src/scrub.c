@@ -18,6 +18,7 @@
 #include "btrfs_drv.h"
 
 #define SCRUB_UNIT 0x100000 // 1 MB
+#define MAX_ERROR_PATH 0x7fff // bytes of UTF-8, as the length in UTF-16 has to fit into 16 bits
 
 struct _scrub_context;
 
@@ -53,6 +54,28 @@ typedef struct {
     LIST_ENTRY list_entry;
 } path_part;
 
+// Adds a name to the path. Returns false if that gets too long, which can also be because of a damaged directory
+// that contains itself. The path then starts with "..." instead.
+static bool add_path_part(LIST_ENTRY* parts, uint32_t* path_len, char* name, uint16_t name_len, bool orig_subvol) {
+    static char dots[] = "...";
+    path_part* pp = ExAllocatePoolWithTag(PagedPool, sizeof(path_part), ALLOC_TAG);
+    bool fits = *path_len + 1 + name_len + sizeof(dots) <= MAX_ERROR_PATH;
+
+    if (!pp) {
+        ERR("out of memory\n");
+        return false;
+    }
+
+    pp->name.Buffer = fits ? name : dots;
+    pp->name.Length = pp->name.MaximumLength = fits ? name_len : (uint16_t)(sizeof(dots) - 1);
+    pp->orig_subvol = orig_subvol;
+
+    InsertTailList(parts, &pp->list_entry);
+    *path_len += 1 + pp->name.Length;
+
+    return fits;
+}
+
 static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64_t devid, uint64_t subvol, uint64_t inode, uint64_t offset) {
     LIST_ENTRY *le, parts;
     root* r = NULL;
@@ -60,7 +83,8 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
     traverse_ptr tp;
     uint64_t dir;
     bool orig_subvol = true, not_in_tree = false;
-    ANSI_STRING fn;
+    char* path;
+    uint32_t path_len = 0, pos = 0;
     scrub_error* err;
     NTSTATUS Status;
     ULONG utf16len;
@@ -103,7 +127,6 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
 
             if (tp.item->key.objectid == searchkey.objectid && tp.item->key.type == searchkey.type) {
                 struct btrfs_root_ref* rr = (struct btrfs_root_ref*)tp.item->data;
-                path_part* pp;
 
                 if (tp.item->size < sizeof(struct btrfs_root_ref)) {
                     ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_root_ref));
@@ -116,17 +139,8 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
                     goto end;
                 }
 
-                pp = ExAllocatePoolWithTag(PagedPool, sizeof(path_part), ALLOC_TAG);
-                if (!pp) {
-                    ERR("out of memory\n");
-                    goto end;
-                }
-
-                pp->name.Buffer = (char*)&rr[1];
-                pp->name.Length = pp->name.MaximumLength = rr->name_len;
-                pp->orig_subvol = false;
-
-                InsertTailList(&parts, &pp->list_entry);
+                if (!add_path_part(&parts, &path_len, (char*)&rr[1], rr->name_len, false))
+                    break;
 
                 r = NULL;
 
@@ -166,7 +180,6 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
 
             if (tp.item->key.objectid == searchkey.objectid && tp.item->key.type == BTRFS_INODE_REF_KEY) {
                 struct btrfs_inode_ref* ir = (struct btrfs_inode_ref*)tp.item->data;
-                path_part* pp;
 
                 if (tp.item->size < sizeof(struct btrfs_inode_ref)) {
                     ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_inode_ref));
@@ -179,17 +192,8 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
                     goto end;
                 }
 
-                pp = ExAllocatePoolWithTag(PagedPool, sizeof(path_part), ALLOC_TAG);
-                if (!pp) {
-                    ERR("out of memory\n");
-                    goto end;
-                }
-
-                pp->name.Buffer = (char*)&ir[1];
-                pp->name.Length = pp->name.MaximumLength = ir->name_len;
-                pp->orig_subvol = orig_subvol;
-
-                InsertTailList(&parts, &pp->list_entry);
+                if (!add_path_part(&parts, &path_len, (char*)&ir[1], ir->name_len, orig_subvol))
+                    break;
 
                 if (dir == tp.item->key.offset)
                     break;
@@ -197,7 +201,6 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
                 dir = tp.item->key.offset;
             } else if (tp.item->key.objectid == searchkey.objectid && tp.item->key.type == BTRFS_INODE_EXTREF_KEY) {
                 struct btrfs_inode_extref* ier = (struct btrfs_inode_extref*)tp.item->data;
-                path_part* pp;
 
                 if (tp.item->size < offsetof(struct btrfs_inode_extref, name)) {
                     ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset,
@@ -211,17 +214,8 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
                     goto end;
                 }
 
-                pp = ExAllocatePoolWithTag(PagedPool, sizeof(path_part), ALLOC_TAG);
-                if (!pp) {
-                    ERR("out of memory\n");
-                    goto end;
-                }
-
-                pp->name.Buffer = (char*)ier->name;
-                pp->name.Length = pp->name.MaximumLength = ier->name_len;
-                pp->orig_subvol = orig_subvol;
-
-                InsertTailList(&parts, &pp->list_entry);
+                if (!add_path_part(&parts, &path_len, (char*)ier->name, ier->name_len, orig_subvol))
+                    break;
 
                 if (dir == ier->parent_objectid)
                     break;
@@ -233,8 +227,6 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
             }
         }
     }
-
-    fn.MaximumLength = 0;
 
     if (not_in_tree) {
         le = parts.Blink;
@@ -252,52 +244,53 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
         }
     }
 
+    path_len = 0;
+
     le = parts.Flink;
     while (le != &parts) {
-        path_part* pp = CONTAINING_RECORD(le, path_part, list_entry);
-
-        fn.MaximumLength += pp->name.Length + 1;
+        path_len += CONTAINING_RECORD(le, path_part, list_entry)->name.Length + 1;
 
         le = le->Flink;
     }
 
-    fn.Buffer = ExAllocatePoolWithTag(PagedPool, fn.MaximumLength, ALLOC_TAG);
-    if (!fn.Buffer) {
+    if (path_len == 0)
+        goto end;
+
+    path = ExAllocatePoolWithTag(PagedPool, path_len, ALLOC_TAG);
+    if (!path) {
         ERR("out of memory\n");
         goto end;
     }
-
-    fn.Length = 0;
 
     le = parts.Blink;
     while (le != &parts) {
         path_part* pp = CONTAINING_RECORD(le, path_part, list_entry);
 
-        fn.Buffer[fn.Length] = '\\';
-        fn.Length++;
+        path[pos] = '\\';
+        pos++;
 
-        RtlCopyMemory(&fn.Buffer[fn.Length], pp->name.Buffer, pp->name.Length);
-        fn.Length += pp->name.Length;
+        RtlCopyMemory(&path[pos], pp->name.Buffer, pp->name.Length);
+        pos += pp->name.Length;
 
         le = le->Blink;
     }
 
     if (not_in_tree)
-        ERR("subvol %I64x, %.*s, offset %I64x\n", subvol, fn.Length, fn.Buffer, offset);
+        ERR("subvol %I64x, %.*s, offset %I64x\n", subvol, (int)path_len, path, offset);
     else
-        ERR("%.*s, offset %I64x\n", fn.Length, fn.Buffer, offset);
+        ERR("%.*s, offset %I64x\n", (int)path_len, path, offset);
 
-    Status = utf8_to_utf16(NULL, 0, &utf16len, fn.Buffer, fn.Length);
+    Status = utf8_to_utf16(NULL, 0, &utf16len, path, path_len);
     if (!NT_SUCCESS(Status)) {
         ERR("utf8_to_utf16 1 returned %08lx\n", Status);
-        ExFreePool(fn.Buffer);
+        ExFreePool(path);
         goto end;
     }
 
     err = ExAllocatePoolWithTag(PagedPool, offsetof(scrub_error, data.filename[0]) + utf16len, ALLOC_TAG);
     if (!err) {
         ERR("out of memory\n");
-        ExFreePool(fn.Buffer);
+        ExFreePool(path);
         goto end;
     }
 
@@ -311,10 +304,10 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
     err->data.offset = offset;
     err->data.filename_length = (uint16_t)utf16len;
 
-    Status = utf8_to_utf16(err->data.filename, utf16len, &utf16len, fn.Buffer, fn.Length);
+    Status = utf8_to_utf16(err->data.filename, utf16len, &utf16len, path, path_len);
     if (!NT_SUCCESS(Status)) {
         ERR("utf8_to_utf16 2 returned %08lx\n", Status);
-        ExFreePool(fn.Buffer);
+        ExFreePool(path);
         ExFreePool(err);
         goto end;
     }
@@ -326,7 +319,7 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
 
     ExReleaseResourceLite(&Vcb->scrub.stats_lock);
 
-    ExFreePool(fn.Buffer);
+    ExFreePool(path);
 
 end:
     while (!IsListEmpty(&parts)) {
