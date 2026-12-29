@@ -3902,7 +3902,8 @@ NTSTATUS __stdcall drv_read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     if (Irp->Flags & IRP_PAGING_IO)
         wait = true;
 
-    if (!(Irp->Flags & IRP_PAGING_IO) && FileObject->SectionObjectPointer && FileObject->SectionObjectPointer->DataSectionObject) {
+    // what's read past the cache has to be on the disk
+    if (!(Irp->Flags & IRP_PAGING_IO) && Irp->Flags & IRP_NOCACHE && FileObject->SectionObjectPointer && FileObject->SectionObjectPointer->DataSectionObject) {
         if (IrpSp->Parameters.Read.Length > 0)
             Status = flush_cached_data(fcb, IrpSp->Parameters.Read.ByteOffset.QuadPart, IrpSp->Parameters.Read.Length);
         else
