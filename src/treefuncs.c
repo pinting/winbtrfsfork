@@ -34,15 +34,18 @@ static NTSTATUS check_node(device_extension* Vcb, uint64_t addr, uint8_t* buf) {
     return STATUS_SUCCESS;
 }
 
+/* The trees with a block's address, and others. Only balance looks for trees by address, right after it has had all of them
+ * loaded anew: the ones that a commit has written elsewhere since stay in the list of the old address. */
+LIST_ENTRY* tree_hash_list(device_extension* Vcb, uint64_t address) {
+    return &Vcb->trees_hash[(address / Vcb->superblock.nodesize) % TREES_HASH_SIZE];
+}
+
 __attribute__((nonnull(1,3,4,5)))
 NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, tree** pt) {
     NTSTATUS Status;
     struct btrfs_header* th;
     tree* t;
     tree_data* td;
-    uint8_t h;
-    bool inserted;
-    LIST_ENTRY* le;
 
     th = (struct btrfs_header*)buf;
 
@@ -69,7 +72,6 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
         t->nonpaged = NULL;
 
     RtlCopyMemory(&t->header, th, sizeof(struct btrfs_header));
-    t->hash = calc_crc32c(0xffffffff, (uint8_t*)&addr, sizeof(uint64_t));
     t->has_address = true;
     t->Vcb = Vcb;
     t->parent = NULL;
@@ -149,45 +151,7 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
 
     InsertTailList(&Vcb->trees, &t->list_entry);
 
-    h = t->hash >> 24;
-
-    if (!Vcb->trees_ptrs[h]) {
-        uint8_t h2 = h;
-
-        le = Vcb->trees_hash.Flink;
-
-        if (h2 > 0) {
-            h2--;
-            do {
-                if (Vcb->trees_ptrs[h2]) {
-                    le = Vcb->trees_ptrs[h2];
-                    break;
-                }
-
-                h2--;
-            } while (h2 > 0);
-        }
-    } else
-        le = Vcb->trees_ptrs[h];
-
-    inserted = false;
-    while (le != &Vcb->trees_hash) {
-        tree* t2 = CONTAINING_RECORD(le, tree, list_entry_hash);
-
-        if (t2->hash >= t->hash) {
-            InsertHeadList(le->Blink, &t->list_entry_hash);
-            inserted = true;
-            break;
-        }
-
-        le = le->Flink;
-    }
-
-    if (!inserted)
-        InsertTailList(&Vcb->trees_hash, &t->list_entry_hash);
-
-    if (!Vcb->trees_ptrs[h] || t->list_entry_hash.Flink == Vcb->trees_ptrs[h])
-        Vcb->trees_ptrs[h] = &t->list_entry_hash;
+    InsertTailList(tree_hash_list(Vcb, addr), &t->list_entry_hash);
 
     ExReleaseFastMutex(&Vcb->trees_list_mutex);
 
@@ -336,22 +300,8 @@ void free_tree(tree* t) {
     if (r)
         r->treeholder.tree = NULL;
 
-    if (t->list_entry_hash.Flink) {
-        uint8_t h = t->hash >> 24;
-        if (t->Vcb->trees_ptrs[h] == &t->list_entry_hash) {
-            if (t->list_entry_hash.Flink != &t->Vcb->trees_hash) {
-                tree* t2 = CONTAINING_RECORD(t->list_entry_hash.Flink, tree, list_entry_hash);
-
-                if ((t2->hash >> 24) == h)
-                    t->Vcb->trees_ptrs[h] = &t2->list_entry_hash;
-                else
-                    t->Vcb->trees_ptrs[h] = NULL;
-            } else
-                t->Vcb->trees_ptrs[h] = NULL;
-        }
-
+    if (t->list_entry_hash.Flink)
         RemoveEntryList(&t->list_entry_hash);
-    }
 
     if (t->buf)
         ExFreePool(t->buf);

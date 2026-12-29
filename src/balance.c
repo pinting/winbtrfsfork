@@ -735,25 +735,16 @@ static NTSTATUS write_metadata_items(_Requires_exclusive_lock_held_(_Curr_->tree
     while (le != items) {
         metadata_reloc* mr = CONTAINING_RECORD(le, metadata_reloc, list_entry);
         LIST_ENTRY* le2;
-        uint32_t hash;
+        LIST_ENTRY* list = tree_hash_list(Vcb, mr->address);
 
         mr->t = NULL;
 
-        hash = calc_crc32c(0xffffffff, (uint8_t*)&mr->address, sizeof(uint64_t));
+        for (le2 = list->Flink; le2 != list; le2 = le2->Flink) {
+            tree* t = CONTAINING_RECORD(le2, tree, list_entry_hash);
 
-        le2 = Vcb->trees_ptrs[hash >> 24];
-
-        if (le2) {
-            while (le2 != &Vcb->trees_hash) {
-                tree* t = CONTAINING_RECORD(le2, tree, list_entry_hash);
-
-                if (t->header.bytenr == mr->address) {
-                    mr->t = t;
-                    break;
-                } else if (t->hash > hash)
-                    break;
-
-                le2 = le2->Flink;
+            if (t->header.bytenr == mr->address) {
+                mr->t = t;
+                break;
             }
         }
 
@@ -982,77 +973,23 @@ static NTSTATUS write_metadata_items(_Requires_exclusive_lock_held_(_Curr_->tree
                 t3 = mr->t;
 
                 while (t3) {
-                    uint8_t h;
-                    bool inserted;
+                    LIST_ENTRY* list = tree_hash_list(Vcb, mr->address);
                     tree* t4 = NULL;
 
                     // check if tree loaded more than once
-                    if (t3->list_entry_hash.Flink != &Vcb->trees_hash) {
-                        tree* nt = CONTAINING_RECORD(t3->list_entry_hash.Flink, tree, list_entry_hash);
+                    for (le2 = t3->list_entry_hash.Flink; le2 != list; le2 = le2->Flink) {
+                        tree* t2 = CONTAINING_RECORD(le2, tree, list_entry_hash);
 
-                        if (nt->header.bytenr == t3->header.bytenr)
-                            t4 = nt;
+                        if (t2->header.bytenr == mr->address) {
+                            t4 = t2;
+                            break;
+                        }
                     }
 
                     t3->header.bytenr = mr->new_address;
 
-                    h = t3->hash >> 24;
-
-                    if (Vcb->trees_ptrs[h] == &t3->list_entry_hash) {
-                        if (t3->list_entry_hash.Flink == &Vcb->trees_hash)
-                            Vcb->trees_ptrs[h] = NULL;
-                        else {
-                            tree* t2 = CONTAINING_RECORD(t3->list_entry_hash.Flink, tree, list_entry_hash);
-
-                            if (t2->hash >> 24 == h)
-                                Vcb->trees_ptrs[h] = &t2->list_entry_hash;
-                            else
-                                Vcb->trees_ptrs[h] = NULL;
-                        }
-                    }
-
                     RemoveEntryList(&t3->list_entry_hash);
-
-                    t3->hash = calc_crc32c(0xffffffff, (uint8_t*)&t3->header.bytenr, sizeof(uint64_t));
-                    h = t3->hash >> 24;
-
-                    if (!Vcb->trees_ptrs[h]) {
-                        uint8_t h2 = h;
-
-                        le2 = Vcb->trees_hash.Flink;
-
-                        if (h2 > 0) {
-                            h2--;
-                            do {
-                                if (Vcb->trees_ptrs[h2]) {
-                                    le2 = Vcb->trees_ptrs[h2];
-                                    break;
-                                }
-
-                                h2--;
-                            } while (h2 > 0);
-                        }
-                    } else
-                        le2 = Vcb->trees_ptrs[h];
-
-                    inserted = false;
-                    while (le2 != &Vcb->trees_hash) {
-                        tree* t2 = CONTAINING_RECORD(le2, tree, list_entry_hash);
-
-                        if (t2->hash >= t3->hash) {
-                            InsertHeadList(le2->Blink, &t3->list_entry_hash);
-                            inserted = true;
-                            break;
-                        }
-
-                        le2 = le2->Flink;
-                    }
-
-                    if (!inserted)
-                        InsertTailList(&Vcb->trees_hash, &t3->list_entry_hash);
-
-                    if (!Vcb->trees_ptrs[h] || t3->list_entry_hash.Flink == Vcb->trees_ptrs[h])
-                        Vcb->trees_ptrs[h] = &t3->list_entry_hash;
+                    InsertTailList(tree_hash_list(Vcb, mr->new_address), &t3->list_entry_hash);
 
                     if (data_items && level == 0) {
                         le2 = data_items->Flink;

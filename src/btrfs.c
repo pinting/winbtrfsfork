@@ -2467,7 +2467,11 @@ static void init_volume(_Out_ device_extension* Vcb) {
     init_log(Vcb);
     InitializeListHead(&Vcb->trees);
     InitializeListHead(&Vcb->dirty_trees);
-    InitializeListHead(&Vcb->trees_hash);
+
+    for (unsigned int j = 0; j < TREES_HASH_SIZE; j++) {
+        InitializeListHead(&Vcb->trees_hash[j]);
+    }
+
     InitializeListHead(&Vcb->all_fcbs);
     InitializeListHead(&Vcb->unused_fcbs);
     InitializeListHead(&Vcb->unused_filerefs);

@@ -474,7 +474,6 @@ typedef struct {
 typedef struct _tree {
     tree_nonpaged* nonpaged;
     struct btrfs_header header;
-    uint32_t hash;
     bool has_address;
     uint32_t size;
     struct _device_extension* Vcb;
@@ -830,6 +829,8 @@ typedef struct {
 
 struct _volume_device_extension;
 
+#define TREES_HASH_SIZE 1024
+
 typedef struct _device_extension {
     uint32_t type;
     mount_options options;
@@ -899,8 +900,7 @@ typedef struct _device_extension {
     LIST_ENTRY trees;
     ULONG num_untrimmed; // 0 if all chunks' lists are empty
     LIST_ENTRY dirty_trees; // those the next commit writes
-    LIST_ENTRY trees_hash;
-    LIST_ENTRY* trees_ptrs[256];
+    LIST_ENTRY trees_hash[TREES_HASH_SIZE]; // by the address that they were loaded from; see tree_hash_list
     FAST_MUTEX trees_list_mutex;
     LIST_ENTRY all_fcbs;
     LIST_ENTRY unused_fcbs; // the last reference has gone, though there may be a new one: see reap_fcbs
@@ -1520,6 +1520,7 @@ NTSTATUS insert_tree_item(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock)
 NTSTATUS delete_tree_item(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb,
                           _Inout_ traverse_ptr* tp) __attribute__((nonnull(1,2)));
 void free_tree(tree* t) __attribute__((nonnull(1)));
+LIST_ENTRY* tree_hash_list(device_extension* Vcb, uint64_t address);
 NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, tree** pt) __attribute__((nonnull(1,3,4,5)));
 NTSTATUS do_load_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, tree_data* td, PIRP Irp) __attribute__((nonnull(1,2,3)));
 void clear_rollback(LIST_ENTRY* rollback) __attribute__((nonnull(1)));
