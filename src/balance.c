@@ -2854,6 +2854,48 @@ static NTSTATUS commit_emptied_chunks(_Requires_exclusive_lock_held_(_Curr_->tre
     return Status;
 }
 
+// Commits leave out the chunks that we're working on, and then forget that they've changed. So the next commit
+// has to look at them again, or a chunk that we've emptied before stopping would never be dropped.
+static void stop_balancing_chunk(chunk* c) {
+    c->reloc = false;
+    c->changed = true;
+    c->space_changed = true;
+    c->list_entry_balance.Flink = NULL; // after this a commit can free it
+}
+
+// We might need the space of chunks that have been left behind empty.
+static NTSTATUS drop_empty_chunks(device_extension* Vcb) {
+    NTSTATUS Status = STATUS_SUCCESS;
+    bool found = false;
+    LIST_ENTRY* le;
+
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+
+        if (c->used == 0 && !c->readonly) {
+            c->changed = true;
+            c->space_changed = true;
+            found = true;
+        }
+
+        le = le->Flink;
+    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+
+    if (found)
+        Status = commit_emptied_chunks(Vcb);
+
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    return Status;
+}
+
 // Whether any chunk has a stripe on dev going beyond this address.
 static bool chunks_on_device(device_extension* Vcb, device* dev, uint64_t beyond) {
     bool found = false;
@@ -3256,8 +3298,7 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
             if (!NT_SUCCESS(Status)) {
                 ERR("balance_data_chunk returned %08lx\n", Status);
                 Vcb->balance.status = Status;
-                rc->reloc = false;
-                rc->list_entry_balance.Flink = NULL;
+                stop_balancing_chunk(rc);
                 return Status;
             }
 
@@ -3267,8 +3308,7 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
                 Vcb->balance.stopping = true;
 
             if (Vcb->balance.stopping) {
-                rc->reloc = false;
-                rc->list_entry_balance.Flink = NULL;
+                stop_balancing_chunk(rc);
                 *newchunk = NULL;
                 return STATUS_SUCCESS;
             }
@@ -3437,6 +3477,15 @@ void __stdcall balance_thread(void* context) {
 
     if (Vcb->balance.stopping)
         goto end;
+
+    if (!Vcb->readonly) {
+        Status = drop_empty_chunks(Vcb);
+        if (!NT_SUCCESS(Status)) {
+            ERR("drop_empty_chunks returned %08lx\n", Status);
+            Vcb->balance.status = Status;
+            goto end;
+        }
+    }
 
     ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
 
@@ -3703,8 +3752,7 @@ end:
     while (!IsListEmpty(&chunks)) {
         chunk* c = CONTAINING_RECORD(RemoveHeadList(&chunks), chunk, list_entry_balance);
 
-        c->reloc = false;
-        c->list_entry_balance.Flink = NULL;
+        stop_balancing_chunk(c);
     }
 
     if (!Vcb->readonly) {
