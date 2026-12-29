@@ -432,25 +432,26 @@ end:
     return Status;
 }
 
+// Goes through everything below fileref without calling itself, as directories can be nested very deeply.
 bool has_open_children(file_ref* fileref) {
-    LIST_ENTRY* le = fileref->children.Flink;
+    file_ref* fr = fileref;
 
-    if (IsListEmpty(&fileref->children))
-        return false;
+    while (true) {
+        LIST_ENTRY* le = fr->children.Flink;
 
-    while (le != &fileref->children) {
-        file_ref* c = CONTAINING_RECORD(le, file_ref, list_entry);
+        while (le == &fr->children) { // nothing left here, so carry on with the next one in the parent
+            if (fr == fileref)
+                return false;
 
-        if (c->open_count > 0)
+            le = fr->list_entry.Flink;
+            fr = fr->parent;
+        }
+
+        fr = CONTAINING_RECORD(le, file_ref, list_entry);
+
+        if (fr->open_count > 0)
             return true;
-
-        if (has_open_children(c))
-            return true;
-
-        le = le->Flink;
     }
-
-    return false;
 }
 
 // doesn't count the volume's own handles
