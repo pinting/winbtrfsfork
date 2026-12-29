@@ -574,6 +574,7 @@ static void log_unrecoverable_error(device_extension* Vcb, uint64_t address, uin
     }
 
     if (rc < ei->refs) {
+        uint64_t extent = tp.item->key.objectid; // address can be of any sector within it
         uint8_t level = ei2 ? ei2->level : (uint8_t)tp.item->key.offset;
 
         do {
@@ -584,7 +585,7 @@ static void log_unrecoverable_error(device_extension* Vcb, uint64_t address, uin
             else
                 break;
 
-            if (tp.item->key.objectid == address) {
+            if (tp.item->key.objectid == extent) {
                 if (tp.item->key.type == BTRFS_TREE_BLOCK_REF_KEY)
                     log_tree_checksum_error(Vcb, address, devid, tp.item->key.offset, level, ei2 ? &ei2->key : NULL);
                 else if (tp.item->key.type == BTRFS_EXTENT_DATA_REF_KEY) {
