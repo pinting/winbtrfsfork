@@ -677,7 +677,7 @@ static bool find_new_dup_stripes(device_extension* Vcb, stripe* stripes, uint64_
         while (le != &Vcb->devices) {
             device* dev = CONTAINING_RECORD(le, device, list_entry);
 
-            if (!dev->readonly && !dev->reloc) {
+            if (!dev->readonly && !dev->reloc && dev->devobj) {
                 if (!IsListEmpty(&dev->space.list)) {
                     LIST_ENTRY* le2;
                     space *dh1 = NULL, *dh2 = NULL;
@@ -686,10 +686,11 @@ static bool find_new_dup_stripes(device_extension* Vcb, stripe* stripes, uint64_
                     while (le2 != &dev->space.list) {
                         space* dh = CONTAINING_RECORD(le2, space, list_entry);
 
-                        if (!dh1 || !dh2 || dh->size < dh1->size) {
+                        if (!dh1 || dh->size > dh1->size) {
                             dh2 = dh1;
                             dh1 = dh;
-                        }
+                        } else if (!dh2 || dh->size > dh2->size)
+                            dh2 = dh;
 
                         le2 = le2->Flink;
                     }
