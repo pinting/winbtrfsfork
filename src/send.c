@@ -1908,6 +1908,7 @@ static NTSTATUS flush_refs(send_context* context) {
             Status = found_path(context, r->sd, r->name, r->namelen);
             if (!NT_SUCCESS(Status)) {
                 ERR("found_path returned %08lx\n", Status);
+                ExFreePool(r);
                 goto end;
             }
 
@@ -1945,6 +1946,7 @@ static NTSTATUS flush_refs(send_context* context) {
                 Status = send_unlink_command(context, or->sd, or->namelen, or->name);
                 if (!NT_SUCCESS(Status)) {
                     ERR("send_unlink_command returned %08lx\n", Status);
+                    ExFreePool(or);
                     goto end;
                 }
 
