@@ -5872,6 +5872,32 @@ fail:
     return Status;
 }
 
+/* A program can change its buffer while it's written, and so can whoever writes to the file through the cache or a mapped
+ * view. What reached the disk wouldn't fit its checksum then, and couldn't be read any more; or the copies on several
+ * disks would differ. So a copy is written. If there's no memory for one, NULL: the data is written as it is, which is
+ * how memory gets free again. */
+static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool pagefile) {
+    uint64_t copies = BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_DUP | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 |
+                      BTRFS_BLOCK_GROUP_RAID6 | BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4;
+    uint8_t* data;
+
+    if (pagefile || (fcb->inode_item.flags & BTRFS_INODE_NODATASUM && !(fcb->Vcb->data_flags & copies)))
+        return NULL;
+
+    data = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+    if (!data)
+        return NULL;
+
+    try {
+        RtlCopyMemory(data, buf, length);
+    } except (EXCEPTION_EXECUTE_HANDLER) { // do_write_file will find that, too
+        ExFreePool(data);
+        data = NULL;
+    }
+
+    return data;
+}
+
 __attribute__((nonnull(1,2,4,5,11)))
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) {
@@ -6289,8 +6315,11 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         TRACE("fcb %p FileSize = %I64x\n", fcb, fcb->Header.FileSize.QuadPart);
 
         if (!make_inline && !compress && off64 == start_data && off64 + *length == end_data) {
-            data = buf;
-            no_buf = true;
+            data = copy_changing_data(fcb, buf, *length, pagefile);
+            no_buf = !data;
+
+            if (no_buf)
+                data = buf;
         } else {
             data = alloc_patiently(PagedPool, (ULONG)(end_data - start_data + bufhead));
             if (!data) {
@@ -6299,7 +6328,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                 goto end;
             }
 
-            RtlZeroMemory(data + bufhead, (ULONG)(end_data - start_data));
+            if (off64 > start_data || off64 + *length < end_data)
+                RtlZeroMemory(data + bufhead, (ULONG)(end_data - start_data));
 
             TRACE("start_data = %I64x\n", start_data);
             TRACE("end_data = %I64x\n", end_data);
