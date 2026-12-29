@@ -2878,6 +2878,8 @@ static NTSTATUS delete_fileref_fcb(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT
         ExReleaseResourceLite(fileref->fcb->Header.PagingIoResource);
     }
 
+    release_data_space(fileref->fcb, 0, UINT64_MAX); // for what was only written to the cache
+
     set_inode_deleted(fileref->fcb);
 
     return STATUS_SUCCESS;
