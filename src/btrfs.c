@@ -3914,7 +3914,7 @@ bool check_superblock_checksum(struct btrfs_super_block* sb) {
 }
 
 // Whether we can use the first superblock. If the power failed while it was being written, half of it might
-// be old (see needs_copies_first), in which case we replace it with the first copy. A disk since formatted
+// be old (see send_superblocks), in which case we replace it with the first copy. A disk since formatted
 // with another filesystem isn't recognized as Btrfs because of an old copy, as the magic number in the first
 // superblock is gone.
 bool check_or_replace_superblock(_In_ PDEVICE_OBJECT device, _In_opt_ PFILE_OBJECT fileobj, _Inout_ struct btrfs_super_block* sb, _In_ ULONG size) {
@@ -4518,24 +4518,6 @@ static ULONG get_device_change_count(_In_ PDEVICE_OBJECT devobj) {
     return cc;
 }
 
-// Returns how much the disk writes atomically, even if the power fails. For most disks claiming 512-byte
-// sectors this is 4 KB.
-static ULONG get_physical_sector_size(_In_ PDEVICE_OBJECT devobj) {
-    STORAGE_PROPERTY_QUERY spq = { .PropertyId = StorageAccessAlignmentProperty, .QueryType = PropertyStandardQuery };
-    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR alignment;
-    IO_STATUS_BLOCK iosb;
-    NTSTATUS Status;
-
-    Status = dev_ioctl(devobj, IOCTL_STORAGE_QUERY_PROPERTY, &spq, sizeof(spq), &alignment, sizeof(alignment), true, &iosb);
-
-    // if the partition isn't aligned to this, we can't rely on it
-    if (NT_SUCCESS(Status) && iosb.Information >= sizeof(alignment) && alignment.BytesPerPhysicalSector > 0 &&
-        alignment.BytesOffsetForSectorAlignment == 0)
-        return alignment.BytesPerPhysicalSector;
-
-    return devobj->SectorSize > 0 ? devobj->SectorSize : 512;
-}
-
 void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_nums) {
     NTSTATUS Status;
     STORAGE_PROPERTY_QUERY spq;
@@ -4611,8 +4593,6 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
             TRACE("TRIM not supported\n");
     }
 #endif
-
-    dev->small_sectors = get_physical_sector_size(dev->devobj) < sizeof(struct btrfs_super_block);
 
     RtlZeroMemory(dev->stats, sizeof(uint64_t) * 5);
 }

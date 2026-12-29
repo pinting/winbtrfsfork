@@ -2444,12 +2444,11 @@ static void calc_superblock_checksum(struct btrfs_super_block* sb) {
     }
 }
 
-typedef enum { FIRST_SUPERBLOCK, OTHER_SUPERBLOCKS, ALL_SUPERBLOCKS } which_superblocks;
-
-// values is the superblock's contents, except for the fields specific to the device.
+// If copies is true, write all superblocks but the first, otherwise only that one. values is the superblock's
+// contents, except for the fields specific to the device.
 static NTSTATUS write_superblock(device_extension* Vcb, device* device, const struct btrfs_super_block* values,
-                                 const struct btrfs_dev_item* devitem, which_superblocks which, write_superblocks_context* context) {
-    unsigned int i = which == OTHER_SUPERBLOCKS ? 1 : 0;
+                                 const struct btrfs_dev_item* devitem, bool copies, write_superblocks_context* context) {
+    unsigned int i = copies ? 1 : 0;
 
     // All the documentation says that the Linux driver only writes one superblock
     // if it thinks a disk is an SSD, but this doesn't seem to be the case!
@@ -2542,7 +2541,7 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, const st
 
         i++;
 
-        if (which == FIRST_SUPERBLOCK)
+        if (!copies)
             break;
     }
 
@@ -2554,15 +2553,11 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, const st
 
 static NTSTATUS flush_disk_caches(device_extension* Vcb);
 
-// If a disk's sectors are smaller than a superblock, a power cut can leave one partially written. In this
-// case we write the copies before the main superblock, so that one of them is always intact.
-static bool needs_copies_first(const device* dev) {
-    return dev->devobj && !dev->readonly && dev->small_sectors &&
+static bool has_superblock_copy(const device* dev) {
+    return dev->devobj && !dev->readonly &&
            dev->devitem.total_bytes >= superblock_addrs[1] + sizeof(struct btrfs_super_block);
 }
 
-// If copies is true, write the ones that have to go first, otherwise all the others. A log commit only needs
-// the first superblock of each device.
 static NTSTATUS send_superblocks2(device_extension* Vcb, const struct btrfs_super_block* values, bool log, bool copies) {
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -2576,10 +2571,8 @@ static NTSTATUS send_superblocks2(device_extension* Vcb, const struct btrfs_supe
     while (le != &Vcb->devices) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
-        if (dev->devobj && !dev->readonly && (!copies || needs_copies_first(dev))) {
-            which_superblocks which = copies ? OTHER_SUPERBLOCKS : log || needs_copies_first(dev) ? FIRST_SUPERBLOCK : ALL_SUPERBLOCKS;
-
-            Status = write_superblock(Vcb, dev, values, log ? &dev->committed_devitem : &dev->devitem, which, &context);
+        if (dev->devobj && !dev->readonly && (!copies || has_superblock_copy(dev))) {
+            Status = write_superblock(Vcb, dev, values, log ? &dev->committed_devitem : &dev->devitem, copies, &context);
             if (!NT_SUCCESS(Status)) {
                 ERR("write_superblock returned %08lx\n", Status);
                 goto end;
@@ -2645,19 +2638,23 @@ end:
     return Status;
 }
 
+// A power cut can leave a superblock partially written, as only sectors are written atomically. We can't rely
+// on what disks say about their physical sectors: Windows reports 4 KB for some that only guarantee 512
+// bytes. So a commit writes the copies before the main superblock, and one of them is always intact. For the
+// log see update_superblock_copies.
 static NTSTATUS send_superblocks(device_extension* Vcb, const struct btrfs_super_block* values, bool log) {
     bool copies = false;
     LIST_ENTRY* le;
 
     le = Vcb->devices.Flink;
-    while (le != &Vcb->devices && !copies) {
-        copies = needs_copies_first(CONTAINING_RECORD(le, device, list_entry));
+    while (le != &Vcb->devices && !log && !copies) {
+        copies = has_superblock_copy(CONTAINING_RECORD(le, device, list_entry));
 
         le = le->Flink;
     }
 
     if (copies) {
-        NTSTATUS Status = send_superblocks2(Vcb, values, log, true);
+        NTSTATUS Status = send_superblocks2(Vcb, values, false, true);
 
         if (NT_SUCCESS(Status) && !Vcb->options.no_barrier)
             Status = flush_disk_caches(Vcb);

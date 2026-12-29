@@ -606,7 +606,6 @@ typedef struct {
     ULONG num_trim_entries;
     LIST_ENTRY trim_list;
     bool committed; // this was included in the last commit's superblock
-    bool small_sectors; // sectors are smaller than a superblock
     struct btrfs_dev_item committed_devitem;
 } device;
 
