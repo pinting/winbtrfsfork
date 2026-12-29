@@ -1829,6 +1829,9 @@ void delete_unused_orphan(_In_ file_ref* fileref, _In_opt_ PIRP Irp);
 // near 2^63 its arithmetic overflows (bugcheck 0x34). It uses the file's nominal size, so sparse files are
 // affected too.
 #define MAX_FILE_SIZE (1ull << 46)
+
+// in bytes of UTF-16, as a REPARSE_DATA_BUFFER contains the target of a symlink twice and has 16-bit lengths
+#define MAX_LINK_LENGTH ((UINT16_MAX - offsetof(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer)) / 2)
 unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached);
 void purge_mapped_orphans(fcb** cached, unsigned int num_cached);
 void __stdcall flush_thread(void* context);

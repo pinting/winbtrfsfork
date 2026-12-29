@@ -3410,6 +3410,12 @@ static NTSTATUS get_reparse_block(fcb* fcb, uint8_t** data) {
                 return Status;
             }
 
+            if (stringlen > MAX_LINK_LENGTH) {
+                ERR("inode %I64x: target of symlink is too long\n", fcb->inode);
+                ExFreePool(*data);
+                return STATUS_INVALID_PARAMETER;
+            }
+
             subnamelen = printnamelen = (USHORT)stringlen;
 
             reqlen = offsetof(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) + subnamelen + printnamelen;

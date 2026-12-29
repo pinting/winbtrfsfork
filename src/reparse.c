@@ -93,6 +93,13 @@ NTSTATUS get_reparse_point(PFILE_OBJECT FileObject, void* buffer, DWORD buflen, 
                 goto end;
             }
 
+            if (stringlen > MAX_LINK_LENGTH) {
+                ERR("inode %I64x: target of symlink is too long\n", fcb->inode);
+                ExFreePool(data);
+                Status = STATUS_INVALID_PARAMETER;
+                goto end;
+            }
+
             subnamelen = (uint16_t)stringlen;
             printnamelen = (uint16_t)stringlen;
 
