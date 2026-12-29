@@ -350,7 +350,7 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
     uint8_t* data = NULL;
     uint32_t sector_size;
     bool ret = true;
-                         unsigned int tries;
+    unsigned int tries;
 
     TRACE("%.*S\n", (int)(devpath->Length / sizeof(WCHAR)), devpath->Buffer);
 
@@ -425,7 +425,8 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
                 while (superblock_addrs[i] > 0 && length >= superblock_addrs[i] + toread) {
                     Status = sync_read_phys(DeviceObject, FileObject, superblock_addrs[i], toread, (PUCHAR)sb2, true);
 
-                    if (NT_SUCCESS(Status) && sb2->magic == BTRFS_MAGIC) {
+                    // the copy might have been left behind by another filesystem
+                    if (NT_SUCCESS(Status) && sb2->magic == BTRFS_MAGIC && RtlCompareMemory(&sb2->fsid, &sb->fsid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
                         if (check_superblock_checksum(sb2) && sb2->generation > sb->generation)
                             RtlCopyMemory(sb, sb2, toread);
                     }

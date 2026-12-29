@@ -4060,6 +4060,7 @@ static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT 
     struct btrfs_super_block* sb;
     ULONG i, to_read;
     uint8_t valid_superblocks;
+    uint8_t fsid[BTRFS_UUID_SIZE];
 
     to_read = device->SectorSize == 0 ? sizeof(struct btrfs_super_block) : (ULONG)sector_align(sizeof(struct btrfs_super_block), device->SectorSize);
 
@@ -4107,8 +4108,13 @@ static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT 
 
             const char* wrong = check_superblock_values(sb);
 
+            if (i == 0)
+                RtlCopyMemory(fsid, &sb->fsid, BTRFS_UUID_SIZE); // near the beginning, so right even if the end wasn't written
+
             if (wrong)
                 WARN("superblock %lu: invalid %s\n", i, wrong);
+            else if (RtlCompareMemory(&sb->fsid, fsid, BTRFS_UUID_SIZE) != BTRFS_UUID_SIZE)
+                WARN("superblock %lu was left behind by another filesystem\n", i);
             else if (check_superblock_checksum(sb) && (valid_superblocks == 0 || sb->generation > Vcb->superblock.generation)) {
                 RtlCopyMemory(&Vcb->superblock, sb, sizeof(struct btrfs_super_block));
                 valid_superblocks++;
