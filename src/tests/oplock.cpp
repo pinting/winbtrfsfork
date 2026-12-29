@@ -1698,34 +1698,39 @@ void test_oplocks_r(HANDLE token, const u16string& dir) {
     disable_token_privileges(token);
 }
 
-static DWORD __stdcall wait_and_acknowledge(void* param) {
+struct ack_context {
+    HANDLE event;
+    HANDLE h;
     IO_STATUS_BLOCK iosb;
-    auto ctx = reinterpret_cast<HANDLE*>(param);
-    auto ev = ctx[0];
-    auto h = ctx[1];
+    REQUEST_OPLOCK_OUTPUT_BUFFER roob;
+};
 
-    NtWaitForSingleObject(ev, false, nullptr);
+static DWORD __stdcall wait_and_acknowledge(void* param) {
+    auto& ctx = *reinterpret_cast<ack_context*>(param);
 
-    NtFsControlFile(h, nullptr, nullptr, nullptr, &iosb,
+    NtWaitForSingleObject(ctx.event, false, nullptr);
+
+    NtFsControlFile(ctx.h, nullptr, nullptr, nullptr, &ctx.iosb,
                     FSCTL_OPLOCK_BREAK_ACKNOWLEDGE,
                     nullptr, 0, nullptr, 0);
 
-    delete[] ctx;
+    // The acknowledgement can be left pending, in which case iosb gets written to while the
+    // thread is exiting. So it can't be on the stack, and we can't free ctx.
 
     return 0;
 }
 
 static void ack_oplock(HANDLE event, HANDLE h) {
     HANDLE thread;
-    auto ctx = new HANDLE[2];
+    auto ctx = new ack_context;
 
-    ctx[0] = event;
-    ctx[1] = h;
+    ctx->event = event;
+    ctx->h = h;
 
     thread = CreateThread(nullptr, 0, wait_and_acknowledge, ctx, 0, nullptr);
 
     if (!thread) {
-        delete[] ctx;
+        delete ctx;
         throw runtime_error("Could not create thread.");
     }
 
@@ -1733,43 +1738,39 @@ static void ack_oplock(HANDLE event, HANDLE h) {
 }
 
 static DWORD __stdcall wait_and_acknowledge_win7(void* param) {
-    IO_STATUS_BLOCK iosb;
     REQUEST_OPLOCK_INPUT_BUFFER roib;
-    REQUEST_OPLOCK_OUTPUT_BUFFER roob;
-    auto ctx = reinterpret_cast<HANDLE*>(param);
-    auto ev = ctx[0];
-    auto h = ctx[1];
+    auto& ctx = *reinterpret_cast<ack_context*>(param);
 
-    NtWaitForSingleObject(ev, false, nullptr);
+    NtWaitForSingleObject(ctx.event, false, nullptr);
 
     roib.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
     roib.StructureLength = sizeof(roib);
     roib.RequestedOplockLevel = 0;
     roib.Flags = REQUEST_OPLOCK_INPUT_FLAG_ACK;
 
-    roob.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
-    roob.StructureLength = sizeof(roob);
+    ctx.roob.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+    ctx.roob.StructureLength = sizeof(ctx.roob);
 
-    NtFsControlFile(h, nullptr, nullptr, nullptr, &iosb,
+    NtFsControlFile(ctx.h, nullptr, nullptr, nullptr, &ctx.iosb,
                     FSCTL_REQUEST_OPLOCK, &roib, sizeof(roib),
-                    &roob, sizeof(roob));
+                    &ctx.roob, sizeof(ctx.roob));
 
-    delete[] ctx;
+    // ctx can't be freed, see wait_and_acknowledge
 
     return 0;
 }
 
 static void ack_oplock_win7(HANDLE event, HANDLE h) {
     HANDLE thread;
-    auto ctx = new HANDLE[2];
+    auto ctx = new ack_context;
 
-    ctx[0] = event;
-    ctx[1] = h;
+    ctx->event = event;
+    ctx->h = h;
 
     thread = CreateThread(nullptr, 0, wait_and_acknowledge_win7, ctx, 0, nullptr);
 
     if (!thread) {
-        delete[] ctx;
+        delete ctx;
         throw runtime_error("Could not create thread.");
     }
 
