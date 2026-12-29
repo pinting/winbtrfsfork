@@ -4274,7 +4274,14 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
 
     context->datalen = 0;
 
-    send_subvol_header(context, fcb->subvol, ccb->fileref); // FIXME - fileref needs some sort of lock here
+    // Stops the subvolume from being renamed. Nobody waits for send_load_lock while holding either of these.
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+    ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
+
+    send_subvol_header(context, fcb->subvol, ccb->fileref);
+
+    ExReleaseResourceLite(&Vcb->fileref_lock);
+    ExReleaseResourceLite(&Vcb->tree_lock);
 
     KeInitializeEvent(&context->buffer_event, NotificationEvent, false);
 
