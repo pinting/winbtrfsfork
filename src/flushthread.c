@@ -7803,6 +7803,64 @@ NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t
     return update_superblock_copies(Vcb);
 }
 
+// Reads a superblock of the volume that we're mounting. Returns false if it isn't intact.
+static bool read_own_superblock(device_extension* Vcb, device* dev, unsigned int num, struct btrfs_super_block* sb, ULONG size) {
+    return NT_SUCCESS(sync_read_phys(dev->devobj, dev->fileobj, superblock_addrs[num], size, (PUCHAR)sb, true)) &&
+           sb->magic == BTRFS_MAGIC && check_superblock_checksum(sb) &&
+           RtlCompareMemory(&sb->fsid, &Vcb->superblock.fsid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE;
+}
+
+// If the power failed while a commit wrote the superblocks, the copies can be new while the first one is torn
+// or old, and we have mounted the volume with a copy. Linux only looks at the first superblock. It couldn't
+// mount the volume, or would use trees whose space we're about to reuse. So restore it before anything else
+// gets written. We leave out devices whose copy isn't current either, as those have been missing for a while.
+void repair_superblocks(device_extension* Vcb) {
+    const ULONG size = (ULONG)sector_align(sizeof(struct btrfs_super_block), Vcb->superblock.sectorsize);
+    const uint64_t generation = Vcb->superblock.generation - 1; // we've already increased it for the next commit
+    struct btrfs_super_block* sb;
+    bool repaired = false;
+    LIST_ENTRY* le;
+
+    sb = alloc_patiently(NonPagedPool, size);
+    if (!sb)
+        return;
+
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices) {
+        device* dev = CONTAINING_RECORD(le, device, list_entry);
+
+        if (has_superblock_copy(dev) &&
+            (!read_own_superblock(Vcb, dev, 0, sb, size) || sb->generation < generation) &&
+            read_own_superblock(Vcb, dev, 1, sb, size) && sb->generation == generation) {
+            NTSTATUS Status;
+
+            WARN("device %I64x: replacing first superblock by its copy\n", dev->devitem.devid);
+
+            sb->bytenr = superblock_addrs[0];
+            calc_superblock_checksum(sb);
+
+            if (dev->removable) { // see write_superblock
+                RtlCopyMemory(dev->sb_csum[0], sb->csum, sizeof(sb->csum));
+                dev->sb_known = true;
+            }
+
+            Status = write_data_phys(dev->devobj, dev->fileobj, superblock_addrs[0], sb, size);
+
+            if (!NT_SUCCESS(Status))
+                ERR("write_data_phys returned %08lx\n", Status);
+
+            repaired = true;
+        }
+
+        le = le->Flink;
+    }
+
+    ExFreePool(sb);
+
+    if (repaired)
+        flush_disk_caches(Vcb);
+}
+
 // Keep a copy of the last commit's superblock for the log, as from now on Vcb->superblock belongs to the next
 // one.
 static void keep_superblock(device_extension* Vcb) {

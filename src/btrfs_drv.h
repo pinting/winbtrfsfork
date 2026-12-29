@@ -1820,6 +1820,7 @@ NTSTATUS write_data_phys(_In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT fileobj, 
 bool is_tree_unique(device_extension* Vcb, tree* t, PIRP Irp);
 NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc);
 NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_free);
+void repair_superblocks(device_extension* Vcb);
 NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t level);
 NTSTATUS add_checksum_entry(device_extension* Vcb, uint64_t address, ULONG length,
                             void* csum, PIRP Irp);

@@ -6169,6 +6169,9 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     Vcb->devobj = NewDeviceObject;
     Vcb->mounted_on = DeviceToMount;
 
+    if (!Vcb->readonly)
+        repair_superblocks(Vcb);
+
     // The log contains everything that programs have flushed since the last commit. If we committed without
     // replaying it, that would be lost.
     if (Vcb->superblock.log_root != 0 && !Vcb->readonly)
