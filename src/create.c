@@ -3024,6 +3024,13 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
         }
     }
 
+    // do this before creating anything, as there's no way to undo a new stream
+    ccb = ExAllocatePoolWithTag(NonPagedPool, sizeof(*ccb), ALLOC_TAG);
+    if (!ccb) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     dsus.Buffer = (WCHAR*)datasuf;
     dsus.Length = dsus.MaximumLength = sizeof(datasuf) - sizeof(WCHAR);
     fpus.Buffer = NULL;
@@ -3154,18 +3161,6 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
 
     FileObject->FsContext = fileref->fcb;
 
-    ccb = ExAllocatePoolWithTag(NonPagedPool, sizeof(*ccb), ALLOC_TAG);
-    if (!ccb) {
-        ERR("out of memory\n");
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        fileref->deleted = true;
-        fileref->fcb->deleted = true;
-
-        FileObject->FsContext = NULL;
-        unshare_file(FileObject, fileref, ctx);
-        goto end;
-    }
-
     RtlZeroMemory(ccb, sizeof(*ccb));
 
     ccb->fileref = fileref;
@@ -3210,7 +3205,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
                 fileref->fcb->deleted = true;
 
                 undo_open(Vcb, FileObject, ctx); // frees fileref, which now belongs to the ccb
-                return Status;
+                goto opened;
             }
         }
 
@@ -3233,7 +3228,13 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
 
     fileref->dc->type = fileref->fcb->type;
 
+opened:
+    ccb = NULL; // belongs to the file object, or has been freed with it
+
 end:
+    if (ccb)
+        ExFreePool(ccb);
+
     if (fpus.Buffer)
         ExFreePool(fpus.Buffer);
 
