@@ -370,4 +370,4 @@ image after the test.
 | `58a1368a` | A program couldn't clone a range that it had locked itself. | The lock was compared with the handle of the target, not with the one of the source. | Code review, F37 |
 | `4e5bcae7` | A clone that failed leaked memory. | An error path. | Code review |
 | `11606681` | btrfs receive and other programs could create files whose names are too long for Linux, or with inode numbers that Btrfs reserves. | FSCTL_BTRFS_MKNOD had its own checks, which left these out. | Code review, B26 |
-| `a33eded9` | btrfs check complained about the size of a disk that was added or grown, if it isn't a multiple of 4 KiB. If a disk had shrunk while it was mounted, growing the filesystem to its size would have added space that isn't there. | The disk's size was taken as it is. | Code review, B18 |
+| `a33eded9` | A disk that was added or grown could get a size in the filesystem that isn't a multiple of 4 KiB, which Linux never writes. If a disk had shrunk while it was mounted, growing the filesystem to its size would have added space that isn't there. | The disk's size was taken as it is. | Code review, B18 |
