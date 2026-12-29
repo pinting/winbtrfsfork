@@ -2030,7 +2030,7 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     ccb* ccb;
     file_ref* fileref;
     LIST_ENTRY rollback, *le;
-    LARGE_INTEGER time;
+    LARGE_INTEGER time, range;
     struct btrfs_timespec now;
     uint64_t start, end, beyond;
     extent* ext;
@@ -2097,6 +2097,13 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
 
     // there's nothing to zero past the end of the file
     beyond = min(fzdi->BeyondFinalZero.QuadPart, fcb->Header.FileSize.QuadPart);
+
+    range.QuadPart = beyond - fzdi->FileOffset.QuadPart;
+
+    if (!FsRtlFastCheckLockForWrite(&fcb->lock, &fzdi->FileOffset, &range, 0, FileObject, PsGetCurrentProcess())) {
+        Status = STATUS_FILE_LOCK_CONFLICT;
+        goto end;
+    }
 
     Status = flush_file_data(fcb);
     if (!NT_SUCCESS(Status))
