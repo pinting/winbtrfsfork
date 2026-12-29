@@ -3750,7 +3750,7 @@ end:
 
 NTSTATUS query_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode, void* data, ULONG length) {
     btrfs_query_scrub* bqs = (btrfs_query_scrub*)data;
-    ULONG len;
+    ULONG len, lastlen = 0; // the buffer is mapped from user mode, so never read a length back from it
     NTSTATUS Status;
     LIST_ENTRY* le;
     btrfs_scrub_error* bse = NULL;
@@ -3807,13 +3807,6 @@ NTSTATUS query_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode, void
         if (!bse)
             bse = &bqs->errors;
         else {
-            ULONG lastlen;
-
-            if (bse->is_metadata)
-                lastlen = offsetof(btrfs_scrub_error, metadata.firstitem) + sizeof(struct btrfs_key);
-            else
-                lastlen = offsetof(btrfs_scrub_error, data.filename) + bse->data.filename_length;
-
             bse->next_entry = lastlen;
             bse = (btrfs_scrub_error*)(((uint8_t*)bse) + lastlen);
         }
@@ -3836,6 +3829,7 @@ NTSTATUS query_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode, void
             RtlCopyMemory(bse->data.filename, err->data.filename, err->data.filename_length);
         }
 
+        lastlen = errlen;
         len -= errlen;
         le = le->Flink;
     }

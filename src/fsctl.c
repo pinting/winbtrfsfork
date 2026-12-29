@@ -1537,6 +1537,7 @@ end:
 static NTSTATUS get_usage(device_extension* Vcb, void* data, ULONG length, PIRP Irp) {
     btrfs_usage* usage = (btrfs_usage*)data;
     btrfs_usage* lastbue = NULL;
+    uint64_t num_devices = 0; // of lastbue. The buffer is mapped from user mode, so never read this back from it.
     NTSTATUS Status;
     LIST_ENTRY* le;
 
@@ -1565,34 +1566,27 @@ static NTSTATUS get_usage(device_extension* Vcb, void* data, ULONG length, PIRP 
 
     le = Vcb->chunks.Flink;
     while (le != &Vcb->chunks) {
-        bool addnew = false;
-
+        bool addnew = true;
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+        LIST_ENTRY* le3 = Vcb->chunks.Flink;
 
-        if (!lastbue) // first entry
-            addnew = true;
-        else {
-            btrfs_usage* bue = usage;
+        // every type gets one entry, when we come to its first chunk
+        while (le3 != le) {
+            chunk* c3 = CONTAINING_RECORD(le3, chunk, list_entry);
 
-            addnew = true;
-
-            while (true) {
-                if (bue->type == c->chunk_item->type) {
-                    addnew = false;
-                    break;
-                }
-
-                if (bue->next_entry == 0)
-                    break;
-                else
-                    bue = (btrfs_usage*)((uint8_t*)bue + bue->next_entry);
+            if (c3->chunk_item->type == c->chunk_item->type) {
+                addnew = false;
+                break;
             }
+
+            le3 = le3->Flink;
         }
 
         if (addnew) {
             btrfs_usage* bue;
             LIST_ENTRY* le2;
             uint64_t factor;
+            ULONG entry_len;
 
             if (!lastbue) {
                 bue = usage;
@@ -1604,16 +1598,18 @@ static NTSTATUS get_usage(device_extension* Vcb, void* data, ULONG length, PIRP 
 
                 length -= offsetof(btrfs_usage, devices);
 
-                lastbue->next_entry = offsetof(btrfs_usage, devices) + (ULONG)(lastbue->num_devices * sizeof(btrfs_usage_device));
+                entry_len = offsetof(btrfs_usage, devices) + (ULONG)(num_devices * sizeof(btrfs_usage_device));
 
-                bue = (btrfs_usage*)((uint8_t*)lastbue + lastbue->next_entry);
+                lastbue->next_entry = entry_len;
+
+                bue = (btrfs_usage*)((uint8_t*)lastbue + entry_len);
             }
 
             bue->next_entry = 0;
             bue->type = c->chunk_item->type;
             bue->size = 0;
             bue->used = 0;
-            bue->num_devices = 0;
+            num_devices = 0;
 
             le2 = le;
             while (le2 != &Vcb->chunks) {
@@ -1645,7 +1641,7 @@ static NTSTATUS get_usage(device_extension* Vcb, void* data, ULONG length, PIRP 
                         uint64_t j;
                         bool found = false;
 
-                        for (j = 0; j < bue->num_devices; j++) {
+                        for (j = 0; j < num_devices; j++) {
                             if (bue->devices[j].dev_id == c2->chunk_item->stripe[i].devid) {
                                 bue->devices[j].alloc += stripesize;
                                 found = true;
@@ -1661,9 +1657,9 @@ static NTSTATUS get_usage(device_extension* Vcb, void* data, ULONG length, PIRP 
 
                             length -= sizeof(btrfs_usage_device);
 
-                            bue->devices[bue->num_devices].dev_id = c2->chunk_item->stripe[i].devid;
-                            bue->devices[bue->num_devices].alloc = stripesize;
-                            bue->num_devices++;
+                            bue->devices[num_devices].dev_id = c2->chunk_item->stripe[i].devid;
+                            bue->devices[num_devices].alloc = stripesize;
+                            num_devices++;
                         }
                     }
                 }
@@ -1671,6 +1667,7 @@ static NTSTATUS get_usage(device_extension* Vcb, void* data, ULONG length, PIRP 
                 le2 = le2->Flink;
             }
 
+            bue->num_devices = num_devices;
             lastbue = bue;
         }
 
