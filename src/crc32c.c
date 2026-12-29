@@ -19,6 +19,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <sal.h>
+#ifdef _AMD64_
+#include <nmmintrin.h>
+#endif
 
 crc_func calc_crc32c = calc_crc32c_sw;
 
@@ -68,4 +71,56 @@ uint32_t __stdcall calc_crc32c_sw(_In_ uint32_t seed, _In_reads_bytes_(msglen) u
 
     return rem;
 }
+#endif
+
+#ifdef _AMD64_
+
+/* The CPU's instruction takes three cycles, but a new one can begin in each: so three parts of the data go through it at the
+ * same time. The state after a part is put behind another one by the effect that so many zeros have on it: they change the
+ * state linearly, which makes four small tables enough for that. A sector's 4096 bytes are three parts and 16 bytes. */
+
+#define PART_SIZE 1360
+
+static uint32_t behind_part[4][256];
+
+void init_crc32c_parallel(void) {
+    static uint8_t zeros[PART_SIZE];
+
+    for (unsigned int i = 0; i < 4; i++) {
+        for (uint32_t j = 0; j < 256; j++) {
+            behind_part[i][j] = calc_crc32c_hw(j << (i * 8), zeros, PART_SIZE);
+        }
+    }
+}
+
+static __inline uint32_t move_behind_part(uint32_t crc) {
+    return behind_part[0][crc & 0xff] ^ behind_part[1][(crc >> 8) & 0xff] ^ behind_part[2][(crc >> 16) & 0xff] ^
+           behind_part[3][crc >> 24];
+}
+
+#ifndef _MSC_VER
+__attribute__((target("sse4.2")))
+#endif
+uint32_t __stdcall calc_crc32c_parallel(_In_ uint32_t seed, _In_reads_bytes_(msglen) uint8_t* msg, _In_ uint32_t msglen) {
+    while (msglen >= 3 * PART_SIZE) {
+        const uint64_t* first = (const uint64_t*)msg;
+        const uint64_t* second = (const uint64_t*)(msg + PART_SIZE);
+        const uint64_t* third = (const uint64_t*)(msg + (2 * PART_SIZE));
+        uint64_t crc1 = seed, crc2 = 0, crc3 = 0;
+
+        for (unsigned int i = 0; i < PART_SIZE / sizeof(uint64_t); i++) {
+            crc1 = _mm_crc32_u64(crc1, first[i]);
+            crc2 = _mm_crc32_u64(crc2, second[i]);
+            crc3 = _mm_crc32_u64(crc3, third[i]);
+        }
+
+        seed = move_behind_part(move_behind_part((uint32_t)crc1) ^ (uint32_t)crc2) ^ (uint32_t)crc3;
+
+        msg += 3 * PART_SIZE;
+        msglen -= 3 * PART_SIZE;
+    }
+
+    return calc_crc32c_hw(seed, msg, msglen);
+}
+
 #endif
