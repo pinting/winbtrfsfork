@@ -4215,8 +4215,6 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
     Status = STATUS_SUCCESS;
 
 end:
-    ObDereferenceObject(sourcefo);
-
     if (NT_SUCCESS(Status))
         clear_rollback(&rollback);
     else {
@@ -4238,6 +4236,8 @@ end:
     ExReleaseResourceLite(fcb->Header.Resource);
 
     ExReleaseResourceLite(&Vcb->tree_lock);
+
+    ObDereferenceObject(sourcefo); // might close the file, so not with its lock held
 
     return Status;
 }
