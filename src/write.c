@@ -2450,6 +2450,18 @@ exit:
     return Status;
 }
 
+// How many of a chunk's devices can be missing without anything getting lost that we write to it.
+uint16_t max_missing_devices(const chunk* c) {
+    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID0)
+        return 0;
+    else if (c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5))
+        return 1;
+    else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
+        return 2;
+    else
+        return c->chunk_item->num_stripes - 1;
+}
+
 __attribute__((nonnull(1,3,5)))
 NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads_bytes_(length) void* data, _In_ uint32_t length, _In_ write_data_context* wtc,
                     _In_opt_ PIRP Irp, _In_opt_ chunk* c, _In_ bool file_write, _In_ uint64_t irp_offset, _In_ ULONG priority) {
@@ -2469,6 +2481,8 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
         }
     }
 
+    allowed_missing = max_missing_devices(c);
+
     stripes = alloc_patiently(PagedPool, sizeof(write_stripe) * c->chunk_item->num_stripes);
     if (!stripes) {
         ERR("out of memory\n");
@@ -2483,32 +2497,24 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
             ERR("prepare_raid0_write returned %08lx\n", Status);
             goto prepare_failed;
         }
-
-        allowed_missing = 0;
     } else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID10) {
         Status = prepare_raid10_write(c, address, data, length, stripes, file_write ? Irp : NULL, irp_offset, wtc);
         if (!NT_SUCCESS(Status)) {
             ERR("prepare_raid10_write returned %08lx\n", Status);
             goto prepare_failed;
         }
-
-        allowed_missing = 1;
     } else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5) {
         Status = prepare_raid5_write(Vcb, c, address, data, length, stripes, file_write ? Irp : NULL, irp_offset, priority, wtc);
         if (!NT_SUCCESS(Status)) {
             ERR("prepare_raid5_write returned %08lx\n", Status);
             goto prepare_failed;
         }
-
-        allowed_missing = 1;
     } else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6) {
         Status = prepare_raid6_write(Vcb, c, address, data, length, stripes, file_write ? Irp : NULL, irp_offset, priority, wtc);
         if (!NT_SUCCESS(Status)) {
             ERR("prepare_raid6_write returned %08lx\n", Status);
             goto prepare_failed;
         }
-
-        allowed_missing = 2;
     } else {  // write same data to every location - SINGLE, DUP, RAID1, RAID1C3, RAID1C4
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
             stripes[i].start = address - c->offset;
@@ -2556,8 +2562,6 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
                 }
             }
         }
-
-        allowed_missing = c->chunk_item->num_stripes - 1;
     }
 
     if (c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6)) {

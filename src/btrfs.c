@@ -4677,6 +4677,29 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
     RtlZeroMemory(dev->stats, sizeof(uint64_t) * 5);
 }
 
+// Whether each chunk has enough of its devices for writing to it, see start_write.
+static bool can_write_all_chunks(device_extension* Vcb) {
+    LIST_ENTRY* le;
+
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+        uint16_t missing = 0;
+
+        for (uint16_t i = 0; i < c->chunk_item->num_stripes; i++) {
+            if (!c->devices[i]->devobj)
+                missing++;
+        }
+
+        if (missing > max_missing_devices(c))
+            return false;
+
+        le = le->Flink;
+    }
+
+    return true;
+}
+
 static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _In_opt_ PIRP Irp) {
     traverse_ptr tp;
     struct btrfs_key searchkey;
@@ -5978,6 +6001,11 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
             if (Vcb->readonly)
                 WARN("setting volume to readonly\n");
+        }
+
+        if (!Vcb->readonly && !can_write_all_chunks(Vcb)) {
+            WARN("setting volume to readonly as too many devices are missing\n");
+            Vcb->readonly = true;
         }
     } else {
         if (dev->readonly) {
