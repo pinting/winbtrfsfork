@@ -954,6 +954,11 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
     if (max_stripe_size > total_size / (10 * min_stripes))
         max_stripe_size = total_size / (10 * min_stripes);
 
+    // Stripes get rounded down to this below. If we didn't do the same here, the hole left by a chunk would
+    // always be slightly too small for another one of its size.
+    if (max_stripe_size > 0x10000)
+        max_stripe_size &= ~(uint64_t)0xffff;
+
     TRACE("would allocate a new chunk of %I64x bytes and stripe %I64x\n", max_chunk_size, max_stripe_size);
 
     stripes = alloc_patiently(PagedPool, sizeof(stripe) * max_stripes);
