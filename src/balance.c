@@ -3336,7 +3336,7 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
 
     ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
 
-    Status = alloc_chunk(Vcb, flags, &rc, true);
+    Status = alloc_chunk(Vcb, flags, &rc, false); // a smaller one is better than giving up
 
     ExReleaseResourceLite(&Vcb->chunk_lock);
 
