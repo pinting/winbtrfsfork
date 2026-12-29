@@ -3477,7 +3477,8 @@ static NTSTATUS fcb_load_csums(_Requires_lock_held_(_Curr_->tree_lock) device_ex
     for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
-        if (!ext->ignore && ext->extent_data.type == BTRFS_FILE_EXTENT_REG) {
+        // (those with checksums were loaded by an attempt that ran out of memory later on)
+        if (!ext->ignore && !ext->csum && ext->extent_data.type == BTRFS_FILE_EXTENT_REG) {
             uint64_t len;
 
             len = (ext->extent_data.compression == BTRFS_COMPRESS_NONE ? ext->extent_data.num_bytes : ext->extent_data.disk_num_bytes) >> Vcb->sector_shift;
@@ -3486,15 +3487,15 @@ static NTSTATUS fcb_load_csums(_Requires_lock_held_(_Curr_->tree_lock) device_ex
             ext->csum = ExAllocatePoolWithTag(NonPagedPool, (ULONG)(len * Vcb->csum_size), ALLOC_TAG);
             if (!ext->csum) {
                 ERR("out of memory\n");
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                goto fail;
+                return STATUS_INSUFFICIENT_RESOURCES;
             }
 
             Status = load_csum(Vcb, ext->csum, ext->extent_data.disk_bytenr + (ext->extent_data.compression == BTRFS_COMPRESS_NONE ? ext->extent_data.offset : 0), len, Irp);
 
             if (!NT_SUCCESS(Status)) {
                 ERR("load_csum returned %08lx\n", Status);
-                goto fail;
+                free_csum(ext);
+                return Status;
             }
         }
     }
@@ -3502,15 +3503,6 @@ static NTSTATUS fcb_load_csums(_Requires_lock_held_(_Curr_->tree_lock) device_ex
     fcb->csum_loaded = true;
 
     return STATUS_SUCCESS;
-
-fail:
-    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
-        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
-
-        free_csum(ext);
-    }
-
-    return Status;
 }
 
 // Empties a file that others may have open, so with its lock: they may be writing. The cache has to hear of it as well,
@@ -4897,9 +4889,15 @@ exit:
             fcb2 = ccb2->fileref->parent->fcb;
         }
 
-        ExAcquireResourceExclusiveLite(fcb2->Header.Resource, true);
-        Status2 = fcb_load_csums(Vcb, fcb2, Irp);
-        ExReleaseResourceLite(fcb2->Header.Resource);
+        // Only who gets at the data needs its checksums: most opens are for a file's attributes, or to rename or delete it.
+        Status2 = STATUS_SUCCESS;
+
+        if (!fcb2->csum_loaded && (granted_access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE) ||
+                                   Irp->RequestorMode == KernelMode || IsListEmpty(&fcb2->extents))) {
+            ExAcquireResourceExclusiveLite(fcb2->Header.Resource, true);
+            Status2 = fcb_load_csums(Vcb, fcb2, Irp);
+            ExReleaseResourceLite(fcb2->Header.Resource);
+        }
 
         if (!NT_SUCCESS(Status2)) {
             undo_open(Vcb, FileObject, ctx);
@@ -5081,6 +5079,148 @@ static NTSTATUS share_volume(device_extension* Vcb, PFILE_OBJECT FileObject, ACC
     ExReleaseResourceLite(&Vcb->tree_lock);
 
     return Status;
+}
+
+// (whose medium has to be looked at with every open: see verify_vcb)
+static bool has_removable_device(device_extension* Vcb) {
+    bool found = false;
+
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+
+    for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices && !found; le = le->Flink)
+        found = CONTAINING_RECORD(le, device, list_entry)->removable;
+
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    return found;
+}
+
+// Whether the file, or a folder it's in, is about to be deleted.
+static bool is_going_away(file_ref* fileref) {
+    for (file_ref* fr = fileref; fr; fr = fr->parent) {
+        if (fr->delete_on_close || fr->deleted)
+            return true;
+    }
+
+    return is_delete_pending(fileref);
+}
+
+// Looks a file up for fast_io_query_open. STATUS_NOT_SUPPORTED: it has to be opened for that.
+static NTSTATUS query_by_name(device_extension* Vcb, PIRP Irp, FILE_NETWORK_OPEN_INFORMATION* info) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PIO_SECURITY_CONTEXT security = IrpSp->Parameters.Create.SecurityContext;
+    PFILE_OBJECT related_object = IrpSp->FileObject->RelatedFileObject;
+    ccb* related_ccb = related_object ? related_object->FsContext2 : NULL;
+    LONG length = sizeof(*info);
+    ACCESS_MASK granted;
+    file_ref* fileref;
+    NTSTATUS Status;
+    bool allowed;
+
+    Status = open_fileref(Vcb, &fileref, &IrpSp->FileObject->FileName, related_ccb ? related_ccb->fileref : NULL, false, NULL, NULL,
+                          PagedPool, IrpSp->Flags & SL_CASE_SENSITIVE, Irp);
+
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND)
+        return Status;
+    else if (Status != STATUS_SUCCESS) {
+        if (Status == STATUS_REPARSE)
+            free_fileref(fileref);
+
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (fileref->fcb->ads || fileref->fcb == Vcb->dummy_fcb || fileref->fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT ||
+        is_link(fileref->fcb) || is_going_away(fileref)) {
+        free_fileref(fileref);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    SeLockSubjectContext(&security->AccessState->SubjectSecurityContext);
+    allowed = check_file_access(fileref->fcb, fileref->parent ? fileref->parent->fcb : NULL, &security->AccessState->SubjectSecurityContext,
+                                security->DesiredAccess, 0, IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode,
+                                &granted, &Status);
+    SeUnlockSubjectContext(&security->AccessState->SubjectSecurityContext);
+
+    if (allowed) {
+        ExAcquireResourceSharedLite(fileref->fcb->Header.Resource, true);
+        Status = fill_in_file_network_open_information(info, fileref->fcb, fileref, &length);
+        ExReleaseResourceLite(fileref->fcb->Header.Resource);
+    } else
+        Status = STATUS_NOT_SUPPORTED; // (a privilege may help)
+
+    free_fileref(fileref);
+
+    return NT_SUCCESS(Status) ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
+static bool can_query_by_name(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    device_extension* Vcb = DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT related;
+    UNICODE_STRING* name;
+
+    if (DeviceObject == master_devobj || !Vcb || Vcb->type != VCB_TYPE_FS || !IrpSp->FileObject)
+        return false;
+
+    related = IrpSp->FileObject->RelatedFileObject;
+    name = &IrpSp->FileObject->FileName;
+
+    if (related && (!related->FsContext || !related->FsContext2 || ((fcb*)related->FsContext)->Vcb != Vcb ||
+                    !((ccb*)related->FsContext2)->fileref || name->Length < sizeof(WCHAR) || name->Buffer[0] == '\\'))
+        return false;
+
+    // (the volume itself has no name)
+    if (name->Length < sizeof(WCHAR) || name->Length % sizeof(WCHAR) || name->Buffer[(name->Length / sizeof(WCHAR)) - 1] == '\\')
+        return false;
+
+    return IrpSp->Parameters.Create.Options >> 24 == FILE_OPEN &&
+           !(IrpSp->Parameters.Create.Options & FILE_VALID_OPTION_FLAGS &
+             ~(FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) &&
+           !(IrpSp->Flags & ~(SL_CASE_SENSITIVE | SL_FORCE_ACCESS_CHECK)) &&
+           !(IrpSp->Parameters.Create.SecurityContext->DesiredAccess & ~(FILE_READ_ATTRIBUTES | SYNCHRONIZE)) &&
+           Vcb->Vpb->Flags & VPB_MOUNTED && !Vcb->removing && !Vcb->locked && !has_removable_device(Vcb) &&
+           !ExIsResourceAcquiredExclusiveLite(&Vcb->tree_lock);
+}
+
+// Programs ask for a file's size and dates by its name more often than they open one: this spares opening and closing it.
+_Function_class_(FAST_IO_QUERY_OPEN)
+BOOLEAN __stdcall fast_io_query_open(PIRP Irp, FILE_NETWORK_OPEN_INFORMATION* info, PDEVICE_OBJECT DeviceObject) {
+    device_extension* Vcb;
+    NTSTATUS Status;
+    bool top_level;
+
+    FsRtlEnterFileSystem();
+
+    if (!can_query_by_name(DeviceObject, Irp)) {
+        FsRtlExitFileSystem();
+        return false;
+    }
+
+    Vcb = DeviceObject->DeviceExtension;
+    top_level = is_top_level(Irp);
+
+    ExAcquireResourceSharedLite(&Vcb->load_lock, true);
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+    ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
+
+    Status = query_by_name(Vcb, Irp, info);
+
+    ExReleaseResourceLite(&Vcb->fileref_lock);
+    ExReleaseResourceLite(&Vcb->tree_lock);
+    ExReleaseResourceLite(&Vcb->load_lock);
+
+    if (top_level)
+        IoSetTopLevelIrp(NULL);
+
+    FsRtlExitFileSystem();
+
+    if (Status == STATUS_NOT_SUPPORTED)
+        return false;
+
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = NT_SUCCESS(Status) ? sizeof(*info) : 0;
+
+    return true;
 }
 
 _Dispatch_type_(IRP_MJ_CREATE)

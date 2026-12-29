@@ -203,7 +203,6 @@ static BOOLEAN __stdcall fast_io_query_network_open_info(PFILE_OBJECT FileObject
     file_ref* fileref;
 
     UNUSED(Wait);
-    UNUSED(IoStatus); // FIXME - really? What about IoStatus->Information?
     UNUSED(DeviceObject);
 
     FsRtlEnterFileSystem();
@@ -261,6 +260,9 @@ static BOOLEAN __stdcall fast_io_query_network_open_info(PFILE_OBJECT FileObject
         fnoi->EndOfFile.QuadPart = S_ISDIR(fcb->inode_item.mode) ? 0 : fcb->inode_item.size;
         fnoi->FileAttributes = fcb->atts == 0 ? FILE_ATTRIBUTE_NORMAL : fcb->atts;
     }
+
+    IoStatus->Status = STATUS_SUCCESS;
+    IoStatus->Information = sizeof(FILE_NETWORK_OPEN_INFORMATION);
 
     FsRtlExitFileSystem();
 
@@ -720,6 +722,7 @@ void init_fast_io_dispatch(FAST_IO_DISPATCH** fiod) {
     FastIoDispatch.FastIoUnlockAllByKey = fast_io_unlock_all_by_key;
     FastIoDispatch.AcquireFileForNtCreateSection = fast_io_acquire_for_create_section;
     FastIoDispatch.ReleaseFileForNtCreateSection = fast_io_release_for_create_section;
+    FastIoDispatch.FastIoQueryOpen = fast_io_query_open;
     FastIoDispatch.FastIoQueryNetworkOpenInfo = fast_io_query_network_open_info;
     FastIoDispatch.AcquireForModWrite = fast_io_acquire_for_mod_write;
     FastIoDispatch.MdlRead = FsRtlMdlReadDev;

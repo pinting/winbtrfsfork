@@ -531,6 +531,7 @@ static NTSTATUS duplicate_fcb(fcb* oldfcb, fcb** pfcb) {
     }
 
     fcb->atts = oldfcb->atts;
+    fcb->csum_loaded = oldfcb->csum_loaded; // (or they'd be loaded over the copies)
 
     le = oldfcb->extents.Flink;
     while (le != &oldfcb->extents) {
@@ -4639,7 +4640,7 @@ static NTSTATUS fill_in_file_basic_information(FILE_BASIC_INFORMATION* fbi, stru
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS fill_in_file_network_open_information(FILE_NETWORK_OPEN_INFORMATION* fnoi, fcb* fcb, file_ref* fileref, LONG* length) {
+NTSTATUS fill_in_file_network_open_information(FILE_NETWORK_OPEN_INFORMATION* fnoi, fcb* fcb, file_ref* fileref, LONG* length) {
     struct btrfs_inode_item* ii;
 
     if (*length < (LONG)sizeof(FILE_NETWORK_OPEN_INFORMATION)) {
