@@ -1711,6 +1711,10 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
     context.stripes = alloc_patiently(NonPagedPool, sizeof(read_data_stripe) * ci->num_stripes);
     if (!context.stripes) {
         ERR("out of memory\n");
+
+        if (!Vcb->log_to_phys_loaded)
+            ExFreePool(devices);
+
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
