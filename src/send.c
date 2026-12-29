@@ -122,6 +122,7 @@ typedef struct {
 } send_context;
 
 #define MAX_SEND_WRITE 0xc000 // 48 KB
+#define MAX_CLONE_TRIES 100
 #define SEND_BUFFER_LENGTH 0x100000 // 1 MB
 
 // We wait for the reader whenever there's more in the buffer than SEND_BUFFER_LENGTH. This is how much can
@@ -2398,31 +2399,23 @@ static bool send_add_tlv_clone_path(send_context* context, root* r, uint64_t ino
     return true;
 }
 
-static bool try_clone_edr(send_context* context, send_ext* se, struct btrfs_extent_data_ref* edr) {
+// Clones the data from a file of another subvolume, if that has it. start is where the beginning of the extent
+// would be in the file, which can be before the beginning of the file.
+static bool try_clone_from(send_context* context, send_ext* se, root* r, uint64_t inode, uint64_t start) {
     NTSTATUS Status;
-    root* r = NULL;
     struct btrfs_key searchkey;
     traverse_ptr tp;
+    struct btrfs_file_extent_item* ed;
     uint64_t source_size; // Linux refuses to clone past the end of the source
+    uint64_t clone_offset = start + se->data.offset;
+    uint64_t clone_len = min(context->lastinode.size - se->offset, se->data.num_bytes);
+    uint32_t mask = context->Vcb->superblock.sectorsize - 1;
+    ULONG pos;
 
-    if (context->parent && edr->root == context->parent->id)
-        r = context->parent;
-
-    if (!r && context->num_clones > 0) {
-        ULONG i;
-
-        for (i = 0; i < context->num_clones; i++) {
-            if (context->clones[i]->id == edr->root && context->clones[i] != context->root) {
-                r = context->clones[i];
-                break;
-            }
-        }
-    }
-
-    if (!r)
+    if (clone_offset & mask || clone_len & mask)
         return false;
 
-    searchkey.objectid = edr->objectid;
+    searchkey.objectid = inode;
     searchkey.type = BTRFS_INODE_ITEM_KEY;
     searchkey.offset = 0;
 
@@ -2437,7 +2430,11 @@ static bool try_clone_edr(send_context* context, send_ext* se, struct btrfs_exte
 
     source_size = ((struct btrfs_inode_item*)tp.item->data)->size;
 
+    if (clone_offset + clone_len < clone_offset || clone_offset + clone_len > source_size)
+        return false;
+
     searchkey.type = BTRFS_EXTENT_DATA_KEY;
+    searchkey.offset = clone_offset;
 
     Status = find_item(context->Vcb, r, &tp, &searchkey, false, NULL);
     if (!NT_SUCCESS(Status)) {
@@ -2445,56 +2442,50 @@ static bool try_clone_edr(send_context* context, send_ext* se, struct btrfs_exte
         return false;
     }
 
-    while (true) {
-        traverse_ptr next_tp;
+    if (tp.item->key.objectid != searchkey.objectid || tp.item->key.type != searchkey.type || tp.item->size < sizeof(struct btrfs_file_extent_item))
+        return false;
 
-        if (tp.item->key.objectid == searchkey.objectid && tp.item->key.type == searchkey.type) {
-            if (tp.item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr))
-                ERR("(%I64x,%x,%I64x) has size %u, not at least %Iu as expected\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr));
-            else {
-                struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)tp.item->data;
+    ed = (struct btrfs_file_extent_item*)tp.item->data;
 
-                if (ed->type == BTRFS_FILE_EXTENT_REG) {
-                    if (tp.item->size < sizeof(struct btrfs_file_extent_item))
-                        ERR("(%I64x,%x,%I64x) has size %u, not %Iu as expected\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset,
-                            tp.item->size, sizeof(struct btrfs_file_extent_item));
-                    else {
-                        if (ed->disk_bytenr == se->data.disk_bytenr && ed->disk_num_bytes == se->data.disk_num_bytes && ed->offset <= se->data.offset && ed->offset + ed->num_bytes >= se->data.offset + se->data.num_bytes) {
-                            uint64_t clone_offset = tp.item->key.offset + se->data.offset - ed->offset;
-                            uint64_t clone_len = min(context->lastinode.size - se->offset, se->data.num_bytes);
+    if (ed->type != BTRFS_FILE_EXTENT_REG || ed->disk_bytenr != se->data.disk_bytenr || ed->disk_num_bytes != se->data.disk_num_bytes ||
+        tp.item->key.offset - ed->offset != start || ed->offset > se->data.offset ||
+        ed->offset + ed->num_bytes < se->data.offset + se->data.num_bytes)
+        return false;
 
-                            if (clone_offset + clone_len <= source_size && (clone_offset & (context->Vcb->superblock.sectorsize - 1)) == 0 && (clone_len & (context->Vcb->superblock.sectorsize - 1)) == 0) {
-                                ULONG pos = context->datalen;
+    pos = context->datalen;
 
-                                send_command(context, BTRFS_SEND_C_CLONE);
+    send_command(context, BTRFS_SEND_C_CLONE);
 
-                                send_add_tlv(context, BTRFS_SEND_A_FILE_OFFSET, &se->offset, sizeof(uint64_t));
-                                send_add_tlv(context, BTRFS_SEND_A_CLONE_LEN, &clone_len, sizeof(uint64_t));
-                                send_add_tlv(context, BTRFS_SEND_A_PATH, context->lastinode.path, context->lastinode.path ? (uint16_t)strlen(context->lastinode.path) : 0);
-                                send_add_tlv(context, BTRFS_SEND_A_CLONE_UUID, r->root_item.rtransid == 0 ? &r->root_item.uuid : &r->root_item.received_uuid, BTRFS_UUID_SIZE);
-                                send_add_tlv(context, BTRFS_SEND_A_CLONE_CTRANSID, &r->root_item.ctransid, sizeof(uint64_t));
+    send_add_tlv(context, BTRFS_SEND_A_FILE_OFFSET, &se->offset, sizeof(uint64_t));
+    send_add_tlv(context, BTRFS_SEND_A_CLONE_LEN, &clone_len, sizeof(uint64_t));
+    send_add_tlv(context, BTRFS_SEND_A_PATH, context->lastinode.path, context->lastinode.path ? (uint16_t)strlen(context->lastinode.path) : 0);
+    send_add_tlv(context, BTRFS_SEND_A_CLONE_UUID, r->root_item.rtransid == 0 ? &r->root_item.uuid : &r->root_item.received_uuid, BTRFS_UUID_SIZE);
+    send_add_tlv(context, BTRFS_SEND_A_CLONE_CTRANSID, &r->root_item.ctransid, sizeof(uint64_t));
 
-                                if (!send_add_tlv_clone_path(context, r, tp.item->key.objectid))
-                                    context->datalen = pos;
-                                else {
-                                    send_add_tlv(context, BTRFS_SEND_A_CLONE_OFFSET, &clone_offset, sizeof(uint64_t));
+    if (!send_add_tlv_clone_path(context, r, inode)) {
+        context->datalen = pos;
+        return false;
+    }
 
-                                    send_command_finish(context, pos);
+    send_add_tlv(context, BTRFS_SEND_A_CLONE_OFFSET, &clone_offset, sizeof(uint64_t));
 
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else if (tp.item->key.objectid > searchkey.objectid || (tp.item->key.objectid == searchkey.objectid && tp.item->key.type > searchkey.type))
-            break;
+    send_command_finish(context, pos);
 
-        if (find_next_item(context->Vcb, &tp, &next_tp, false, NULL))
-            tp = next_tp;
-        else
-            break;
+    return true;
+}
+
+// Tries the subvolumes that the receiver has. The extents of a snapshot often only have references from the
+// subvolume that it was made of, or the other way round. So if we don't have the one that the reference names,
+// look at the same place in the others.
+static bool try_clone_edr(send_context* context, send_ext* se, struct btrfs_extent_data_ref* edr) {
+    ULONG i;
+
+    if (context->parent && try_clone_from(context, se, context->parent, edr->objectid, edr->offset))
+        return true;
+
+    for (i = 0; i < context->num_clones; i++) {
+        if (context->clones[i] != context->root && try_clone_from(context, se, context->clones[i], edr->objectid, edr->offset))
+            return true;
     }
 
     return false;
@@ -2506,6 +2497,7 @@ static bool try_clone(send_context* context, send_ext* se) {
     traverse_ptr tp;
     struct btrfs_extent_item* ei;
     uint64_t rc = 0;
+    unsigned int tries = 0;
 
     searchkey.objectid = se->data.disk_bytenr;
     searchkey.type = BTRFS_EXTENT_ITEM_KEY;
@@ -2617,6 +2609,11 @@ static bool try_clone(send_context* context, send_ext* se) {
             else {
                 if (try_clone_edr(context, se, (struct btrfs_extent_data_ref*)tp.item->data))
                     return true;
+
+                // deduplicated data can have any number of these
+                tries++;
+                if (tries == MAX_CLONE_TRIES)
+                    return false;
             }
         } else if (tp.item->key.objectid > searchkey.objectid || (tp.item->key.objectid == searchkey.objectid && tp.item->key.type > searchkey.type))
             break;
