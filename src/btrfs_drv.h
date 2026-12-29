@@ -365,6 +365,7 @@ typedef struct _fcb {
     PKTHREAD plain_writer; // the thread that is changing the file by a plain write, which can be logged (see logtree.c)
     bool log_full; // something else has changed since the last commit: it takes a commit
     bool log_changed; // since the last commit or the last time it was logged
+    bool logged; // (a new file) it's in the log
     log_ranges log_ranges;
 
     bool ads;
