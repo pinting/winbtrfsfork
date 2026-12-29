@@ -361,3 +361,4 @@ image after the test.
 | `bb531943` | A failed write into preallocated space leaked memory. | An error path. | Code review |
 | `2cb1c466` | Turning a stream into its file's data leaked the file's old name. | The reference to it was never released. | Code review |
 | `903a55d8` | After a USB disk was pulled out while a program was writing to it, the volume could sometimes only be mounted readonly. | The log had one part of an extent that was already on disk. Replaying it marked that part as shared but not the file's other parts, and the commit then tried to shorten the extent. | F6 |
+| `87ed7a0d` | The test program crashed now and then. | Acknowledging an oplock break can leave the request pending, and its status block was on the stack of a thread that was exiting. | B3 |
