@@ -1589,6 +1589,10 @@ chunk* get_chunk_from_address(device_extension* Vcb, uint64_t address) __attribu
 NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool full_size) __attribute__((nonnull(1,3)));
 NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads_bytes_(length) void* data, _In_ uint32_t length, _In_ write_data_context* wtc,
                     _In_opt_ PIRP Irp, _In_opt_ chunk* c, _In_ bool file_write, _In_ uint64_t irp_offset, _In_ ULONG priority) __attribute__((nonnull(1,3,5)));
+void init_write_batch(write_batch* batch);
+NTSTATUS write_part(device_extension* Vcb, uint64_t address, void* data, uint32_t length, PIRP Irp, bool file_write, uint64_t irp_offset,
+                    ULONG priority, write_batch* batch) __attribute__((nonnull(1,3,9)));
+NTSTATUS finish_write_batch(device_extension* Vcb, write_batch* batch);
 NTSTATUS write_data_complete(device_extension* Vcb, uint64_t address, void* data, uint32_t length, PIRP Irp, chunk* c, bool file_write,
                              uint64_t irp_offset, ULONG priority) __attribute__((nonnull(1,3)));
 void free_write_data_stripes(write_data_context* wtc) __attribute__((nonnull(1)));

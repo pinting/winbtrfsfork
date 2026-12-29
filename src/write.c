@@ -2854,7 +2854,7 @@ typedef struct {
     LIST_ENTRY list_entry;
 } batched_write;
 
-static void init_write_batch(write_batch* batch) {
+void init_write_batch(write_batch* batch) {
     InitializeListHead(&batch->writes);
     batch->num = 0;
     batch->Status = STATUS_SUCCESS;
@@ -2874,7 +2874,7 @@ static void finish_first_write(device_extension* Vcb, write_batch* batch) {
 }
 
 /* Waits for all of a batch's writes, and returns whether one failed. */
-static NTSTATUS finish_write_batch(device_extension* Vcb, write_batch* batch) {
+NTSTATUS finish_write_batch(device_extension* Vcb, write_batch* batch) {
     while (!IsListEmpty(&batch->writes)) {
         finish_first_write(Vcb, batch);
     }
@@ -2884,8 +2884,8 @@ static NTSTATUS finish_write_batch(device_extension* Vcb, write_batch* batch) {
 
 /* write_data_complete for a part of a write. The data has to stay where it is until finish_write_batch. */
 __attribute__((nonnull(1,3,9)))
-static NTSTATUS write_part(device_extension* Vcb, uint64_t address, void* data, uint32_t length, PIRP Irp, bool file_write,
-                           uint64_t irp_offset, ULONG priority, write_batch* batch) {
+NTSTATUS write_part(device_extension* Vcb, uint64_t address, void* data, uint32_t length, PIRP Irp, bool file_write, uint64_t irp_offset,
+                    ULONG priority, write_batch* batch) {
     NTSTATUS Status;
     chunk* c = get_chunk_from_address(Vcb, address);
     batched_write* bw = NULL;

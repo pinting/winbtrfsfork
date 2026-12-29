@@ -1106,6 +1106,10 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
         if (csum)
             do_calc_job(fcb->Vcb, buf, buflen >> fcb->Vcb->sector_shift, csum);
     } else if (num_parts > 1) {
+        write_batch batch;
+        NTSTATUS Status2;
+
+        init_write_batch(&batch);
         off = 0;
 
         for (i = 0; i < num_parts; i++) {
@@ -1114,13 +1118,13 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
             Status = alloc_compressed_space(fcb->Vcb, parts[i].outlen, &parts[i].c, &parts[i].address, rollback);
             if (!NT_SUCCESS(Status)) {
                 WARN("couldn't find %x bytes of free space\n", parts[i].outlen);
-                goto end;
+                break;
             }
 
-            Status = write_data_complete(fcb->Vcb, parts[i].address, src, parts[i].outlen, Irp, NULL, false, 0, priority);
+            Status = write_part(fcb->Vcb, parts[i].address, src, parts[i].outlen, Irp, false, 0, priority, &batch);
             if (!NT_SUCCESS(Status)) {
-                ERR("write_data_complete returned %08lx\n", Status);
-                goto end;
+                ERR("write_part returned %08lx\n", Status);
+                break;
             }
 
             if (csum)
@@ -1129,6 +1133,15 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
 
             off += parts[i].outlen;
         }
+
+        // (also if there was an error: the parts are freed below)
+        Status2 = finish_write_batch(fcb->Vcb, &batch);
+
+        if (NT_SUCCESS(Status))
+            Status = Status2;
+
+        if (!NT_SUCCESS(Status))
+            goto end;
     } else {
         WARN("couldn't find %x bytes of free space\n", buflen);
         goto end;
