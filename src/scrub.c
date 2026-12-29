@@ -1202,7 +1202,7 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                 for (k = 0; k < sub_stripes; k++) {
                     if (c->devices[j + k]->devobj && context->stripes[j + k].csum_error) {
                         uint32_t so = 0;
-                        bool recovered = false;
+                        bool recovered = context->stripes[j + k].read_error; // zeroes could be the same as the good copy
 
                         pos = 0;
 
