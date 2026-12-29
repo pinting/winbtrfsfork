@@ -3628,61 +3628,140 @@ static bool same_medium(_In_ device* dev) {
     return true;
 }
 
-_Function_class_(IO_COMPLETION_ROUTINE)
-static NTSTATUS __stdcall call_device_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
-    UNUSED(DeviceObject);
-    UNUSED(Irp);
-
-    KeSetEvent((PKEVENT)conptr, 0, false);
-
-    return STATUS_MORE_PROCESSING_REQUIRED;
-}
-
 /* Sends a request of the volume's own to one of its devices: an IRP with a completion routine set that returns
  * STATUS_MORE_PROCESSING_REQUIRED.
  *
  * A disk with removable media - most USB sticks - refuses requests with STATUS_VERIFY_REQUIRED when its medium may
  * have been changed: after a request that timed out and a reset, say, or after the computer has slept. It wants the
  * file system to look whether it's still the same. Taken for an I/O error, it failed the commit it met, and the volume
- * went readonly with the stick untouched. So for these devices we wait for the request here, look at the medium, and
- * send the request again if it's the same. If not, the request fails as it did. */
-void call_device(_In_ device* dev, _In_ PIRP Irp) {
-    IO_STACK_LOCATION call;
+ * went readonly with the stick untouched. So the requests to these devices come back here first. One that was refused
+ * goes to a worker thread, which looks at the medium, and sends it again if it's the same. If not, the request fails as
+ * it did. The others don't wait for each other. */
+
+typedef struct {
+    device* dev;
+    PIRP Irp;
+    IO_STACK_LOCATION call; // as the request was sent
+    PIO_WORKITEM work_item;
+    KEVENT event;
+    bool wait; // whoever sent it waits, and sees to it
+} removable_call;
+
+_Function_class_(IO_COMPLETION_ROUTINE)
+static NTSTATUS __stdcall call_device_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr);
+
+static void send_to_removable(removable_call* rc) {
+    *IoGetNextIrpStackLocation(rc->Irp) = rc->call;
+    IoSetCompletionRoutine(rc->Irp, call_device_completion, rc, true, true, true);
+
+    IoCallDriver(rc->dev->devobj, rc->Irp);
+}
+
+/* For a request that has come back: sends it again as long as the device wants to have the medium verified. */
+static void repeat_while_unverified(removable_call* rc) {
+    rc->wait = true;
+
+    for (unsigned int tries = 0; rc->Irp->IoStatus.Status == STATUS_VERIFY_REQUIRED && tries < 5 && same_medium(rc->dev); tries++) {
+        WARN("the medium had to be verified: it's the same one\n");
+
+        rc->Irp->IoStatus.Status = STATUS_SUCCESS;
+        rc->Irp->IoStatus.Information = 0;
+        rc->Irp->PendingReturned = false;
+        rc->Irp->Cancel = false;
+
+        KeClearEvent(&rc->event);
+        send_to_removable(rc);
+        KeWaitForSingleObject(&rc->event, Executive, KernelMode, false, NULL);
+    }
+}
+
+_Function_class_(IO_WORKITEM_ROUTINE)
+static void __stdcall verify_medium_work(PDEVICE_OBJECT DeviceObject, PVOID con) {
+    removable_call* rc = con;
+    PIO_COMPLETION_ROUTINE routine = rc->call.CompletionRoutine;
+    PVOID context = rc->call.Context;
+    PIO_WORKITEM work_item = rc->work_item;
+    PDEVICE_OBJECT devobj = rc->dev->devobj;
+    PIRP Irp = rc->Irp;
+
+    UNUSED(DeviceObject);
+
+    repeat_while_unverified(rc);
+
+    ExFreePool(rc);
+
+    routine(devobj, Irp, context);
+
+    IoFreeWorkItem(work_item);
+}
+
+_Function_class_(IO_COMPLETION_ROUTINE)
+static NTSTATUS __stdcall call_device_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
+    removable_call* rc = conptr;
     PIO_COMPLETION_ROUTINE routine;
     PVOID context;
-    KEVENT event;
-    unsigned int tries;
+
+    if (rc->wait)
+        KeSetEvent(&rc->event, 0, false);
+    else if (Irp->IoStatus.Status == STATUS_VERIFY_REQUIRED)
+        IoQueueWorkItem(rc->work_item, verify_medium_work, CriticalWorkQueue, rc);
+    else {
+        routine = rc->call.CompletionRoutine;
+        context = rc->call.Context;
+
+        IoFreeWorkItem(rc->work_item);
+        ExFreePool(rc);
+
+        routine(DeviceObject, Irp, context);
+    }
+
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+void call_device(_In_ device* dev, _In_ PIRP Irp) {
+    removable_call* rc;
 
     if (!dev->removable) {
         IoCallDriver(dev->devobj, Irp);
         return;
     }
 
-    call = *IoGetNextIrpStackLocation(Irp);
-    routine = call.CompletionRoutine;
-    context = call.Context;
+    rc = ExAllocatePoolWithTag(NonPagedPool, sizeof(removable_call), ALLOC_TAG);
 
-    for (tries = 0; ; tries++) {
-        KeInitializeEvent(&event, NotificationEvent, false);
+    if (rc) {
+        rc->work_item = IoAllocateWorkItem(master_devobj);
 
-        *IoGetNextIrpStackLocation(Irp) = call;
-        IoSetCompletionRoutine(Irp, call_device_completion, &event, true, true, true);
-
-        IoCallDriver(dev->devobj, Irp);
-        KeWaitForSingleObject(&event, Executive, KernelMode, false, NULL);
-
-        if (Irp->IoStatus.Status != STATUS_VERIFY_REQUIRED || tries == 5 || !same_medium(dev))
-            break;
-
-        WARN("the medium had to be verified: it's the same one\n");
-
-        Irp->IoStatus.Status = STATUS_SUCCESS;
-        Irp->IoStatus.Information = 0;
-        Irp->PendingReturned = false;
-        Irp->Cancel = false;
+        if (!rc->work_item) {
+            ExFreePool(rc);
+            rc = NULL;
+        }
     }
 
-    routine(dev->devobj, Irp, context);
+    if (rc) {
+        rc->dev = dev;
+        rc->Irp = Irp;
+        rc->call = *IoGetNextIrpStackLocation(Irp);
+        rc->wait = false;
+        KeInitializeEvent(&rc->event, NotificationEvent, false);
+
+        send_to_removable(rc);
+    } else { // without memory for that, it's waited for here
+        removable_call rc2;
+
+        rc2.dev = dev;
+        rc2.Irp = Irp;
+        rc2.call = *IoGetNextIrpStackLocation(Irp);
+        rc2.wait = true;
+        rc2.work_item = NULL;
+        KeInitializeEvent(&rc2.event, NotificationEvent, false);
+
+        send_to_removable(&rc2);
+        KeWaitForSingleObject(&rc2.event, Executive, KernelMode, false, NULL);
+
+        repeat_while_unverified(&rc2);
+
+        rc2.call.CompletionRoutine(dev->devobj, Irp, rc2.call.Context);
+    }
 }
 
 bool check_superblock_checksum(struct btrfs_super_block* sb) {
