@@ -1331,10 +1331,11 @@ static NTSTATUS log_names(device_extension* Vcb, bool* changed) {
     while (le != &Vcb->dirty_filerefs) {
         file_ref* fileref = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
         fcb* fcb = fileref->fcb;
+        bool gone = fcb->deleted || fcb->inode_item.nlink == 0; // it might still be open
         NTSTATUS Status = STATUS_SUCCESS;
         log_tree* lt;
 
-        if (fileref->deleted ? !(fcb->logged && fcb->deleted) : fcb->logged && !fcb->log_full) {
+        if (fileref->deleted ? !(fcb->logged && gone) : fcb->logged && !fcb->log_full) {
             le = le->Flink;
             continue;
         }
