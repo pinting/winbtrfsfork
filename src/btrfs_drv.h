@@ -599,6 +599,7 @@ typedef struct {
     ULONG num_trim_entries;
     LIST_ENTRY trim_list;
     bool committed; // the last commit has written its superblock, with this in it
+    bool small_sectors; // smaller than a superblock
     struct btrfs_dev_item committed_devitem;
 } device;
 
@@ -1357,6 +1358,7 @@ root* find_default_subvol(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_ex
 
 void do_shutdown(PIRP Irp, bool unloading);
 bool check_superblock_checksum(struct btrfs_super_block* sb);
+bool check_or_replace_superblock(_In_ PDEVICE_OBJECT device, _In_opt_ PFILE_OBJECT fileobj, _Inout_ struct btrfs_super_block* sb, _In_ ULONG size);
 
 #ifdef _MSC_VER
 #define funcname __FUNCTION__

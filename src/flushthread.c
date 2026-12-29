@@ -2430,11 +2430,12 @@ static void calc_superblock_checksum(struct btrfs_super_block* sb) {
     }
 }
 
-/* values: the superblock's contents, but for what is the device's own. A log only needs the first one: the other copies stay
- * as the last commit has left them. */
+typedef enum { FIRST_SUPERBLOCK, OTHER_SUPERBLOCKS, ALL_SUPERBLOCKS } which_superblocks;
+
+// values: the superblock's contents, but for what is the device's own.
 static NTSTATUS write_superblock(device_extension* Vcb, device* device, const struct btrfs_super_block* values,
-                                 const struct btrfs_dev_item* devitem, bool first_only, write_superblocks_context* context) {
-    unsigned int i = 0;
+                                 const struct btrfs_dev_item* devitem, which_superblocks which, write_superblocks_context* context) {
+    unsigned int i = which == OTHER_SUPERBLOCKS ? 1 : 0;
 
     // All the documentation says that the Linux driver only writes one superblock
     // if it thinks a disk is an SSD, but this doesn't seem to be the case!
@@ -2527,7 +2528,7 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, const st
 
         i++;
 
-        if (first_only)
+        if (which == FIRST_SUPERBLOCK)
             break;
     }
 
@@ -2537,7 +2538,17 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, const st
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS send_superblocks(device_extension* Vcb, const struct btrfs_super_block* values, bool log) {
+static NTSTATUS flush_disk_caches(device_extension* Vcb);
+
+/* On a disk with sectors that are smaller than a superblock, a power cut can leave half of one. Its copies are written before
+ * it is then, so that one of them is always whole. */
+static bool needs_copies_first(const device* dev) {
+    return dev->devobj && !dev->readonly && dev->small_sectors &&
+           dev->devitem.total_bytes >= superblock_addrs[1] + sizeof(struct btrfs_super_block);
+}
+
+// copies: those that have to be there first. Otherwise all others; a log only needs the first superblock of a device.
+static NTSTATUS send_superblocks2(device_extension* Vcb, const struct btrfs_super_block* values, bool log, bool copies) {
     NTSTATUS Status;
     LIST_ENTRY* le;
     write_superblocks_context context;
@@ -2550,8 +2561,10 @@ static NTSTATUS send_superblocks(device_extension* Vcb, const struct btrfs_super
     while (le != &Vcb->devices) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
-        if (dev->devobj && !dev->readonly) {
-            Status = write_superblock(Vcb, dev, values, log ? &dev->committed_devitem : &dev->devitem, log, &context);
+        if (dev->devobj && !dev->readonly && (!copies || needs_copies_first(dev))) {
+            which_superblocks which = copies ? OTHER_SUPERBLOCKS : log || needs_copies_first(dev) ? FIRST_SUPERBLOCK : ALL_SUPERBLOCKS;
+
+            Status = write_superblock(Vcb, dev, values, log ? &dev->committed_devitem : &dev->devitem, which, &context);
             if (!NT_SUCCESS(Status)) {
                 ERR("write_superblock returned %08lx\n", Status);
                 goto end;
@@ -2615,6 +2628,26 @@ end:
     }
 
     return Status;
+}
+
+static NTSTATUS send_superblocks(device_extension* Vcb, const struct btrfs_super_block* values, bool log) {
+    bool copies = false;
+
+    for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices && !copies; le = le->Flink) {
+        copies = needs_copies_first(CONTAINING_RECORD(le, device, list_entry));
+    }
+
+    if (copies) {
+        NTSTATUS Status = send_superblocks2(Vcb, values, log, true);
+
+        if (NT_SUCCESS(Status) && !Vcb->options.no_barrier)
+            Status = flush_disk_caches(Vcb);
+
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    return send_superblocks2(Vcb, values, log, false);
 }
 
 static NTSTATUS write_superblocks(device_extension* Vcb, PIRP Irp) {

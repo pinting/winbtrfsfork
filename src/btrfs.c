@@ -3595,7 +3595,7 @@ static struct btrfs_super_block* read_first_superblock(_In_ device* dev) {
     }
 
     Status = sync_read_phys(dev->devobj, dev->fileobj, superblock_addrs[0], to_read, (PUCHAR)sb, true);
-    if (!NT_SUCCESS(Status) || !check_superblock_checksum(sb)) {
+    if (!NT_SUCCESS(Status) || !check_or_replace_superblock(dev->devobj, dev->fileobj, sb, to_read)) {
         WARN("couldn't read the superblock (%08lx)\n", Status);
         ExFreePool(sb);
         return NULL;
@@ -3823,6 +3823,39 @@ bool check_superblock_checksum(struct btrfs_super_block* sb) {
     }
 
     return false;
+}
+
+/* Whether a superblock that was read from the first place can be used. Half of it may be old, if the power failed while it
+ * was written (see needs_copies_first): then it's replaced by the first copy. What was formatted with another file system
+ * since doesn't count as Btrfs because of a copy, as the magic number is gone from the first place. */
+bool check_or_replace_superblock(_In_ PDEVICE_OBJECT device, _In_opt_ PFILE_OBJECT fileobj, _Inout_ struct btrfs_super_block* sb, _In_ ULONG size) {
+    struct btrfs_super_block* copy;
+    NTSTATUS Status;
+    bool good;
+
+    if (sb->magic != BTRFS_MAGIC)
+        return false;
+
+    if (check_superblock_checksum(sb))
+        return true;
+
+    copy = alloc_patiently(NonPagedPool, size);
+    if (!copy)
+        return false;
+
+    Status = sync_read_phys(device, fileobj, superblock_addrs[1], size, (PUCHAR)copy, true);
+
+    good = NT_SUCCESS(Status) && copy->magic == BTRFS_MAGIC && check_superblock_checksum(copy) &&
+           RtlCompareMemory(&copy->fsid, &sb->fsid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE;
+
+    if (good) {
+        WARN("the superblock is damaged: using its copy\n");
+        RtlCopyMemory(sb, copy, size);
+    }
+
+    ExFreePool(copy);
+
+    return good;
 }
 
 static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT fileobj, _In_ uint64_t length) {
@@ -4396,6 +4429,23 @@ static ULONG get_device_change_count(_In_ PDEVICE_OBJECT devobj) {
     return cc;
 }
 
+// What the disk writes as a whole, even if the power fails. That's 4 KB for most disks that say they have sectors of 512 bytes.
+static ULONG get_physical_sector_size(_In_ PDEVICE_OBJECT devobj) {
+    STORAGE_PROPERTY_QUERY spq = { .PropertyId = StorageAccessAlignmentProperty, .QueryType = PropertyStandardQuery };
+    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR alignment;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status;
+
+    Status = dev_ioctl(devobj, IOCTL_STORAGE_QUERY_PROPERTY, &spq, sizeof(spq), &alignment, sizeof(alignment), true, &iosb);
+
+    // (a partition that isn't aligned to them has none that it could count on)
+    if (NT_SUCCESS(Status) && iosb.Information >= sizeof(alignment) && alignment.BytesPerPhysicalSector > 0 &&
+        alignment.BytesOffsetForSectorAlignment == 0)
+        return alignment.BytesPerPhysicalSector;
+
+    return devobj->SectorSize > 0 ? devobj->SectorSize : 512;
+}
+
 void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_nums) {
     NTSTATUS Status;
     STORAGE_PROPERTY_QUERY spq;
@@ -4471,6 +4521,8 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
             TRACE("TRIM not supported\n");
     }
 #endif
+
+    dev->small_sectors = get_physical_sector_size(dev->devobj) < sizeof(struct btrfs_super_block);
 
     RtlZeroMemory(dev->stats, sizeof(uint64_t) * 5);
 }
@@ -5277,7 +5329,7 @@ static NTSTATUS check_mount_device(_In_ PDEVICE_OBJECT DeviceObject,
         goto end;
     }
 
-    if (!check_superblock_checksum(sb)) {
+    if (!check_or_replace_superblock(DeviceObject, NULL, sb, to_read)) {
         Status = STATUS_SUCCESS;
         goto end;
     }
@@ -5348,7 +5400,7 @@ static bool still_has_superblock(_In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT f
         ExFreePool(sb);
         return false;
     } else {
-        if (!check_superblock_checksum(sb)) {
+        if (!check_or_replace_superblock(device, fileobj, sb, to_read)) {
             ExFreePool(sb);
             return false;
         }
