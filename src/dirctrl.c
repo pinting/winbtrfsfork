@@ -1118,6 +1118,12 @@ static NTSTATUS notify_change_directory(device_extension* Vcb, PIRP Irp) {
         goto end;
     }
 
+    // another thread has closed the handle in the meantime, so nothing would ever complete this
+    if (ccb->closed) {
+        Status = STATUS_NOTIFY_CLEANUP;
+        goto end;
+    }
+
     // FIXME - raise exception if FCB marked for deletion?
 
     TRACE("FileObject %p\n", FileObject);

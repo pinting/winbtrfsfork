@@ -449,6 +449,7 @@ typedef struct _ccb {
     bool lxss;
     send_info* send;
     NTSTATUS send_status;
+    bool closed; // set under the fcb's lock when the last handle has gone
 } ccb;
 
 struct _device_extension;
