@@ -8717,7 +8717,7 @@ end:
     return Status;
 }
 
-static void roll_back_roots(LIST_ENTRY* roots) {
+void roll_back_roots(LIST_ENTRY* roots) {
     LIST_ENTRY* le;
 
     le = roots->Flink;

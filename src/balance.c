@@ -71,6 +71,75 @@ typedef struct {
 
 #define BALANCE_UNIT 0x100000 // only read 1 MB at a time
 
+// What do_write doesn't keep a copy of, for undo_relocation.
+typedef struct {
+    uint64_t root;
+    uint64_t chunk_root;
+} relocation_start;
+
+// Called with tree_lock held exclusively, before any extents get moved. This commits everything else first, so
+// that if moving them fails we can go back to the last commit.
+static NTSTATUS start_relocation(device_extension* Vcb, relocation_start* start) {
+    if (Vcb->readonly)
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
+    if (Vcb->need_write) {
+        NTSTATUS Status = do_write(Vcb, NULL);
+
+        if (!NT_SUCCESS(Status)) {
+            ERR("do_write returned %08lx\n", Status);
+            return Status;
+        }
+    }
+
+    start->root = Vcb->superblock.root;
+    start->chunk_root = Vcb->superblock.chunk_root;
+
+    return STATUS_SUCCESS;
+}
+
+// Extents couldn't be moved, for instance because of a full disk or an unreadable sector. The roots might
+// already point to blocks that were never written, and the trees in memory and the chunks' counters are a mix
+// of old and new. So discard all of it, which leaves what start_relocation has committed.
+static void undo_relocation(device_extension* Vcb, const relocation_start* start, LIST_ENTRY* rollback) {
+    LIST_ENTRY* le;
+
+    do_rollback(Vcb, rollback);
+
+    if (Vcb->readonly) // it was the commit that failed, which has already done this
+        return;
+
+    free_loaded_trees(Vcb);
+    roll_back_roots(&Vcb->roots);
+
+    le = Vcb->roots.Flink;
+    while (le != &Vcb->roots) {
+        root* r = CONTAINING_RECORD(le, root, list_entry);
+
+        r->root_item.bytenr = r->committed_address;
+
+        le = le->Flink;
+    }
+
+    Vcb->superblock.root = start->root;
+    Vcb->superblock.chunk_root = start->chunk_root;
+
+    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+
+        acquire_chunk_lock(c, Vcb);
+        c->used = c->oldused;
+        release_chunk_lock(c, Vcb);
+
+        le = le->Flink;
+    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+}
+
 static NTSTATUS add_metadata_reloc(_Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, LIST_ENTRY* items, traverse_ptr* tp,
                                    bool skinny, metadata_reloc** mr2, chunk* c, LIST_ENTRY* rollback) {
     NTSTATUS Status;
@@ -1102,6 +1171,7 @@ static NTSTATUS balance_metadata_chunk(device_extension* Vcb, chunk* c, bool* ch
     bool end_of_tree;
     LIST_ENTRY items, rollback;
     uint32_t loaded = 0;
+    relocation_start start;
 
     TRACE("chunk %I64x\n", c->offset);
 
@@ -1109,6 +1179,12 @@ static NTSTATUS balance_metadata_chunk(device_extension* Vcb, chunk* c, bool* ch
     InitializeListHead(&items);
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    Status = start_relocation(Vcb, &start);
+    if (!NT_SUCCESS(Status)) {
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        return Status;
+    }
 
     Vcb->tree_load_failed = false;
 
@@ -1192,7 +1268,7 @@ end:
     if (NT_SUCCESS(Status))
         clear_rollback(&rollback);
     else
-        do_rollback(Vcb, &rollback);
+        undo_relocation(Vcb, &start, &rollback);
 
     free_trees(Vcb);
 
@@ -1827,6 +1903,7 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
     uint64_t loaded = 0, num_loaded = 0;
     chunk* newchunk = NULL;
     uint8_t* data = NULL;
+    relocation_start start;
 
     TRACE("chunk %I64x\n", c->offset);
 
@@ -1835,6 +1912,12 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
     InitializeListHead(&metadata_items);
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    Status = start_relocation(Vcb, &start);
+    if (!NT_SUCCESS(Status)) {
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        return Status;
+    }
 
     Vcb->tree_load_failed = false;
 
@@ -2315,7 +2398,7 @@ end:
     if (NT_SUCCESS(Status)) {
         clear_rollback(&rollback);
     } else
-        do_rollback(Vcb, &rollback);
+        undo_relocation(Vcb, &start, &rollback);
 
     free_trees(Vcb);
 
