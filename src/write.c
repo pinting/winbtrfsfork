@@ -5671,6 +5671,207 @@ static void undo_growth(PFILE_OBJECT FileObject, const old_sizes* old) {
     }
 }
 
+/* Whether data for [start, end) of the file can be written before the file's lock is taken (see write_beside): it's whole
+ * sectors within the file, which get a new place on the disk. The caller holds the file's lock. */
+static bool goes_elsewhere(PFILE_OBJECT FileObject, fcb* fcb, uint64_t start, uint64_t end) {
+    if (fcb->deleted || fcb->subvol->dropped || end > fcb->inode_item.size || fcb->inode_item.flags & BTRFS_INODE_NODATACOW ||
+        may_be_inline(fcb, fcb->inode_item.size) || fcb_is_inline(fcb) || write_fcb_compressed(fcb))
+        return false;
+
+    // the cache would have to be flushed and purged first, with the file locked
+    if (FileObject->SectionObjectPointer->DataSectionObject)
+        return false;
+
+    for (LIST_ENTRY* le = first_extent_for(fcb, start); le != &fcb->extents; le = le->Flink) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+
+        if (ext->ignore)
+            continue;
+
+        if (ext->offset >= end)
+            break;
+
+        // preallocated space is there to be written to
+        if (ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC && ext->offset + ext->extent_data.num_bytes > start)
+            return false;
+    }
+
+    return true;
+}
+
+/* Takes space for data in one piece out of a chunk that's there already. */
+static chunk* take_data_space(device_extension* Vcb, uint64_t length, uint64_t* address, LIST_ENTRY* rollback) {
+    chunk* found = NULL;
+
+    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+
+    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks && !found; le = le->Flink) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+
+        if (!chunk_may_have_room(c, Vcb->data_flags, length))
+            continue;
+
+        acquire_chunk_lock(c, Vcb);
+
+        if (chunk_may_have_room(c, Vcb->data_flags, length) && find_data_address_in_chunk(Vcb, c, length, address) &&
+            NT_SUCCESS(space_list_subtract(c, *address, length, rollback))) {
+            c->used += length;
+            found = c;
+        }
+
+        release_chunk_lock(c, Vcb);
+    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+
+    return found;
+}
+
+/* Non-cached writes into a file, as databases and virtual machines send many of at a time: they get new places on the disk,
+ * so the data can be written there without the file being locked. Only then the file is locked, for as long as it takes to
+ * have it refer to them. Until that, readers find the old data. tree_lock is held all the time: a commit has either all of
+ * it or nothing.
+ *
+ * STATUS_NOT_SUPPORTED: nothing has been changed, and the write has to be done in the ordinary way. */
+static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP Irp, uint64_t start, ULONG length, void* buf,
+                             LIST_ENTRY* rollback) {
+    fcb* fcb = FileObject->FsContext;
+    ccb* ccb = FileObject->FsContext2;
+    uint64_t end = start + length, address;
+    struct btrfs_file_extent_item ed;
+    NTSTATUS Status;
+    void* csum = NULL;
+    chunk* c;
+    PKTHREAD outer_writer;
+    LARGE_INTEGER time;
+    struct btrfs_timespec now;
+    bool possible;
+
+    if (!ccb || !ccb->fileref || fcb->ads || fcb->type != BTRFS_FT_REG_FILE || fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ||
+        (start | length) & (Vcb->superblock.sectorsize - 1) || length > MAX_EXTENT_SIZE || !Irp->MdlAddress ||
+        !(Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL)) ||
+        ExIsResourceAcquiredSharedLite(&Vcb->tree_lock) || ExIsResourceAcquiredSharedLite(fcb->Header.Resource))
+        return STATUS_NOT_SUPPORTED;
+
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+
+    ExAcquireResourceSharedLite(fcb->Header.Resource, true);
+    possible = !Vcb->readonly && !Vcb->removing && goes_elsewhere(FileObject, fcb, start, end);
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    c = possible ? take_data_space(Vcb, length, &address, rollback) : NULL;
+
+    if (!c) {
+        do_rollback(Vcb, rollback);
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
+        ULONG sectors = length >> Vcb->sector_shift;
+
+        csum = alloc_patiently(PagedPool, sectors * Vcb->csum_size);
+        if (!csum) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail;
+        }
+
+        do_calc_job(Vcb, buf, sectors, csum);
+    }
+
+    Status = write_data_complete(Vcb, address, buf, length, Irp, c, true, 0, NormalPagePriority);
+    if (!NT_SUCCESS(Status)) {
+        ERR("write_data_complete returned %08lx\n", Status);
+        goto fail;
+    }
+
+    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    // it may have been cut off, deleted or cached meanwhile
+    if (!goes_elsewhere(FileObject, fcb, start, end) || !csum != !!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
+        ExReleaseResourceLite(fcb->Header.Resource);
+        Status = STATUS_NOT_SUPPORTED;
+        goto fail;
+    }
+
+    outer_writer = fcb->plain_writer;
+    fcb->plain_writer = KeGetCurrentThread(); // (see write_file2)
+    add_log_range(fcb, start, end);
+
+    Status = excise_extents(Vcb, fcb, start, end, Irp, rollback);
+
+    if (NT_SUCCESS(Status)) {
+        RtlZeroMemory(&ed, sizeof(ed));
+        ed.generation = Vcb->superblock.generation;
+        ed.ram_bytes = ed.disk_num_bytes = ed.num_bytes = length;
+        ed.compression = BTRFS_COMPRESS_NONE;
+        ed.type = BTRFS_FILE_EXTENT_REG;
+        ed.disk_bytenr = address;
+
+        Status = add_extent_to_fcb(fcb, start, &ed, sizeof(ed), true, csum, rollback);
+    }
+
+    if (NT_SUCCESS(Status)) {
+        csum = NULL; // the extent's
+        fcb->inode_item.nbytes += length;
+
+        ExAcquireResourceExclusiveLite(&c->changed_extents_lock, true);
+        Status = add_changed_extent_ref(c, address, length, fcb->subvol->id, fcb->inode, start, 1,
+                                        fcb->inode_item.flags & BTRFS_INODE_NODATASUM, rollback);
+        ExReleaseResourceLite(&c->changed_extents_lock);
+    }
+
+    if (NT_SUCCESS(Status)) {
+        note_data_allocation(Vcb, length);
+
+        KeQuerySystemTime(&time);
+        win_time_to_unix(time, &now);
+
+        fcb->inode_item.transid = Vcb->superblock.generation;
+        fcb->inode_item.sequence++;
+
+        if (!ccb->user_set_change_time)
+            fcb->inode_item.ctime = now;
+
+        if (!ccb->user_set_write_time) {
+            fcb->inode_item.mtime = now;
+            queue_notification_fcb(ccb->fileref, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
+        }
+
+        fcb->subvol->root_item.ctransid = Vcb->superblock.generation;
+        fcb->subvol->root_item.ctime = now;
+
+        Irp->IoStatus.Information = length;
+    } else {
+        ERR("the file couldn't be made to refer to its new data (%08lx)\n", Status);
+        do_rollback(Vcb, rollback);
+        fcb->log_full = true;
+    }
+
+    fcb->extents_changed = true;
+    fcb->inode_item_changed = true;
+    mark_fcb_dirty(fcb);
+
+    fcb->plain_writer = outer_writer;
+
+    ExReleaseResourceLite(fcb->Header.Resource);
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    if (csum)
+        ExFreePool(csum);
+
+    return Status;
+
+fail:
+    do_rollback(Vcb, rollback);
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    if (csum)
+        ExFreePool(csum);
+
+    return Status;
+}
+
 __attribute__((nonnull(1,2,4,5,11)))
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) {
@@ -5758,6 +5959,13 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         }
 
         reserved = true;
+    }
+
+    if (write_irp && no_cache && reserved && !append && !Irp->AssociatedIrp.SystemBuffer) {
+        Status = write_beside(Vcb, FileObject, Irp, off64, *length, buf, rollback);
+
+        if (Status != STATUS_NOT_SUPPORTED)
+            goto end;
     }
 
     if (paging_io) {
