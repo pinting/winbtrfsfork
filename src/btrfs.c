@@ -1788,6 +1788,7 @@ typedef struct {
     ULONG action;
     UNICODE_STRING stream; // a copy, behind this struct: the stream may be gone when the work item runs
     PIO_WORKITEM work_item;
+    bool merged; // filter_match is in fileref->changes_to_tell instead
 } notification_fcb;
 
 _Function_class_(IO_WORKITEM_ROUTINE)
@@ -1797,6 +1798,9 @@ static void __stdcall notification_work_item(PDEVICE_OBJECT DeviceObject, PVOID 
     UNUSED(DeviceObject);
 
     ExAcquireResourceSharedLite(&nf->fileref->fcb->Vcb->tree_lock, TRUE); // protect us from fileref being reaped
+
+    if (nf->merged) // from here on, a change needs a new work item
+        nf->filter_match = InterlockedExchange(&nf->fileref->changes_to_tell, 0);
 
     send_notification_fcb(nf->fileref, nf->filter_match, nf->action, nf->stream.Buffer ? &nf->stream : NULL);
 
@@ -1810,10 +1814,17 @@ static void __stdcall notification_work_item(PDEVICE_OBJECT DeviceObject, PVOID 
 }
 
 void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In_ ULONG action, _In_opt_ PUNICODE_STRING stream) {
+    bool merged = action == FILE_ACTION_MODIFIED && !stream;
     notification_fcb* nf;
     PIO_WORKITEM work_item;
 
-    if (shutting_down)
+    // Most changes, of which there are some for every write, interest nobody. (Who starts to listen at this moment, may
+    // have come too late for this one.)
+    if (shutting_down || IsListEmpty(&fileref->fcb->Vcb->DirNotifyList))
+        return;
+
+    // The one that is on its way tells this change as well.
+    if (merged && InterlockedOr(&fileref->changes_to_tell, filter_match) != 0)
         return;
 
     if (stream)
@@ -1835,14 +1846,14 @@ void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In
 
     if (!nf) {
         ERR("out of memory\n");
-        return;
+        goto fail;
     }
 
     work_item = IoAllocateWorkItem(master_devobj);
     if (!work_item) {
         ERR("out of memory\n");
         ExFreePool(nf);
-        return;
+        goto fail;
     }
 
     InterlockedIncrement(&fileref->refcount);
@@ -1850,9 +1861,16 @@ void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In
     nf->fileref = fileref;
     nf->filter_match = filter_match;
     nf->action = action;
+    nf->merged = merged;
     nf->work_item = work_item;
 
     IoQueueWorkItem(work_item, notification_work_item, DelayedWorkQueue, nf);
+
+    return;
+
+fail:
+    if (merged)
+        InterlockedExchange(&fileref->changes_to_tell, 0);
 }
 
 void mark_fcb_dirty(_In_ fcb* fcb) {

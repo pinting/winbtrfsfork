@@ -397,6 +397,8 @@ typedef struct _file_ref {
     dir_child* dead_dc; // what dc was, see retire_dir_child
     char* dead_utf8;
 
+    LONG changes_to_tell; // FILE_NOTIFY_CHANGE_ flags: a work item is about to report them (see queue_notification_fcb)
+
     bool dirty;
     bool unused; // it's in Vcb->unused_filerefs (protected by unused_mutex)
 
@@ -713,7 +715,8 @@ typedef struct {
     void* in;
     void* out;
     unsigned int inlen, outlen, off, space_left;
-    LONG left, not_started;
+    LONG left, not_started; // sectors, or 1
+    LONG piece; // of what one thread takes at a time
     KEVENT event;
     enum calc_thread_type type;
     NTSTATUS Status;

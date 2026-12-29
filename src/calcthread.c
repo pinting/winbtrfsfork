@@ -19,6 +19,36 @@
 #include "zstd/lib/common/xxhash.h"
 #include "crc32c.h"
 
+static void calc_csums(device_extension* Vcb, enum calc_thread_type type, uint8_t* data, uint32_t sectors, uint8_t* csum) {
+    uint32_t sector_size = Vcb->superblock.sectorsize;
+
+    for (uint32_t i = 0; i < sectors; i++) {
+        switch (type) {
+            case calc_thread_crc32c:
+                *(uint32_t*)csum = ~calc_crc32c(0xffffffff, data, sector_size);
+            break;
+
+            case calc_thread_xxhash:
+                *(uint64_t*)csum = XXH64(data, sector_size, 0);
+            break;
+
+            case calc_thread_sha256:
+                calc_sha256(csum, data, sector_size);
+            break;
+
+            case calc_thread_blake2:
+                blake2b(csum, BLAKE2_HASH_SIZE, data, sector_size);
+            break;
+
+            default:
+            break;
+        }
+
+        data += sector_size;
+        csum += Vcb->csum_size;
+    }
+}
+
 void calc_thread_main(device_extension* Vcb, calc_job* cj) {
     while (true) {
         KIRQL irql;
@@ -26,6 +56,7 @@ void calc_thread_main(device_extension* Vcb, calc_job* cj) {
         uint8_t* src;
         void* dest;
         bool last_one = false;
+        LONG num;
 
         KeAcquireSpinLock(&Vcb->calcthreads.spinlock, &irql);
 
@@ -47,21 +78,14 @@ void calc_thread_main(device_extension* Vcb, calc_job* cj) {
 
         src = cj2->in;
         dest = cj2->out;
+        num = min(cj2->piece, cj2->not_started);
 
-        switch (cj2->type) {
-            case calc_thread_crc32c:
-            case calc_thread_xxhash:
-            case calc_thread_sha256:
-            case calc_thread_blake2:
-                cj2->in = (uint8_t*)cj2->in + Vcb->superblock.sectorsize;
-                cj2->out = (uint8_t*)cj2->out + Vcb->csum_size;
-            break;
+        cj2->not_started -= num;
 
-            default:
-                break;
+        if (cj2->not_started > 0) { // (only checksums are in pieces)
+            cj2->in = src + ((size_t)num * Vcb->superblock.sectorsize);
+            cj2->out = (uint8_t*)dest + ((size_t)num * Vcb->csum_size);
         }
-
-        cj2->not_started--;
 
         if (cj2->not_started == 0) {
             RemoveEntryList(&cj2->list_entry);
@@ -72,19 +96,10 @@ void calc_thread_main(device_extension* Vcb, calc_job* cj) {
 
         switch (cj2->type) {
             case calc_thread_crc32c:
-                *(uint32_t*)dest = ~calc_crc32c(0xffffffff, src, Vcb->superblock.sectorsize);
-            break;
-
             case calc_thread_xxhash:
-                *(uint64_t*)dest = XXH64(src, Vcb->superblock.sectorsize, 0);
-            break;
-
             case calc_thread_sha256:
-                calc_sha256(dest, src, Vcb->superblock.sectorsize);
-            break;
-
             case calc_thread_blake2:
-                blake2b(dest, BLAKE2_HASH_SIZE, src, Vcb->superblock.sectorsize);
+                calc_csums(Vcb, cj2->type, src, (uint32_t)num, dest);
             break;
 
             case calc_thread_decomp_zlib:
@@ -130,7 +145,7 @@ void calc_thread_main(device_extension* Vcb, calc_job* cj) {
             break;
         }
 
-        if (InterlockedDecrement(&cj2->left) == 0)
+        if (InterlockedExchangeAdd(&cj2->left, -num) == num)
             KeSetEvent(&cj2->event, 0, false);
 
         if (last_one)
@@ -138,31 +153,41 @@ void calc_thread_main(device_extension* Vcb, calc_job* cj) {
     }
 }
 
+static enum calc_thread_type get_csum_job_type(uint16_t csum_type) {
+    switch (csum_type) {
+        case BTRFS_CSUM_TYPE_XXHASH:
+            return calc_thread_xxhash;
+
+        case BTRFS_CSUM_TYPE_SHA256:
+            return calc_thread_sha256;
+
+        case BTRFS_CSUM_TYPE_BLAKE2:
+            return calc_thread_blake2;
+
+        default:
+            return calc_thread_crc32c;
+    }
+}
+
+/* Calculates the checksums of the sectors. Waking other threads up and waiting for them takes as long as the checksums of
+ * a good many sectors, so that is only done for more than those. */
 void do_calc_job(device_extension* Vcb, uint8_t* data, uint32_t sectors, void* csum) {
+    enum calc_thread_type type = get_csum_job_type(Vcb->superblock.csum_type);
+    bool fast = type == calc_thread_crc32c || type == calc_thread_xxhash;
+    uint32_t piece = fast ? 32 : 4;
     KIRQL irql;
     calc_job cj;
+
+    if (sectors <= piece * 2) {
+        calc_csums(Vcb, type, data, sectors, csum);
+        return;
+    }
 
     cj.in = data;
     cj.out = csum;
     cj.left = cj.not_started = sectors;
-
-    switch (Vcb->superblock.csum_type) {
-        case BTRFS_CSUM_TYPE_CRC32:
-            cj.type = calc_thread_crc32c;
-        break;
-
-        case BTRFS_CSUM_TYPE_XXHASH:
-            cj.type = calc_thread_xxhash;
-        break;
-
-        case BTRFS_CSUM_TYPE_SHA256:
-            cj.type = calc_thread_sha256;
-        break;
-
-        case BTRFS_CSUM_TYPE_BLAKE2:
-            cj.type = calc_thread_blake2;
-        break;
-    }
+    cj.piece = piece;
+    cj.type = type;
 
     KeInitializeEvent(&cj.event, NotificationEvent, false);
 
@@ -196,7 +221,7 @@ NTSTATUS add_calc_job_decomp(device_extension* Vcb, uint8_t compression, void* i
     cj->out = out;
     cj->outlen = outlen;
     cj->off = off;
-    cj->left = cj->not_started = 1;
+    cj->left = cj->not_started = cj->piece = 1;
     cj->Status = STATUS_SUCCESS;
 
     switch (compression) {
@@ -249,7 +274,7 @@ NTSTATUS add_calc_job_comp(device_extension* Vcb, uint8_t compression, void* in,
     cj->inlen = inlen;
     cj->out = out;
     cj->outlen = outlen;
-    cj->left = cj->not_started = 1;
+    cj->left = cj->not_started = cj->piece = 1;
     cj->Status = STATUS_SUCCESS;
 
     switch (compression) {
