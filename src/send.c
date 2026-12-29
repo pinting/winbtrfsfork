@@ -1382,8 +1382,8 @@ static NTSTATUS look_for_collision(send_context* context, send_dir* sd, char* na
             return STATUS_OBJECT_NAME_COLLISION;
         }
 
-        di = (struct btrfs_dir_item*)((uint8_t*)&di[1] + di->data_len + di->name_len);
         len -= (uint16_t)sizeof(struct btrfs_dir_item) + di->data_len + di->name_len;
+        di = (struct btrfs_dir_item*)((uint8_t*)&di[1] + di->data_len + di->name_len);
     } while (len > 0);
 
     return STATUS_SUCCESS;
