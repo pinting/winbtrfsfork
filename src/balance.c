@@ -2675,9 +2675,9 @@ end:
         Status = do_write(Vcb, NULL);
         if (!NT_SUCCESS(Status))
             ERR("do_write returned %08lx\n", Status);
-    }
 
-    free_trees(Vcb);
+        free_trees(Vcb); // not if it has failed before this, as there might be changes to commit
+    }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
