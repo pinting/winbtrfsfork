@@ -3256,8 +3256,8 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
             if (!NT_SUCCESS(Status)) {
                 ERR("balance_data_chunk returned %08lx\n", Status);
                 Vcb->balance.status = Status;
-                rc->list_entry_balance.Flink = NULL;
                 rc->reloc = false;
+                rc->list_entry_balance.Flink = NULL;
                 return Status;
             }
 
@@ -3267,20 +3267,19 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
                 Vcb->balance.stopping = true;
 
             if (Vcb->balance.stopping) {
-                rc->list_entry_balance.Flink = NULL;
                 rc->reloc = false;
+                rc->list_entry_balance.Flink = NULL;
                 *newchunk = NULL;
                 return STATUS_SUCCESS;
             }
         } while (changed);
 
-        rc->list_entry_balance.Flink = NULL;
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
         rc->changed = true;
         rc->space_changed = true;
         rc->balance_num = Vcb->balance.balance_num;
-
-        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+        rc->list_entry_balance.Flink = NULL; // after this a commit can free it
 
         Status = do_write(Vcb, NULL);
         if (!NT_SUCCESS(Status)) {
