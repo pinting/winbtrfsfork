@@ -5727,6 +5727,32 @@ static chunk* take_data_space(device_extension* Vcb, uint64_t length, uint64_t* 
     return found;
 }
 
+/* A program can change its buffer while it's written, and so can whoever writes to the file through the cache or a mapped
+ * view. What reached the disk wouldn't fit its checksum then, and couldn't be read any more; or the copies on several
+ * disks would differ. So a copy is written. If there's no memory for one, NULL: the data is written as it is, which is
+ * how memory gets free again. */
+static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool pagefile) {
+    uint64_t copies = BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_DUP | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 |
+                      BTRFS_BLOCK_GROUP_RAID6 | BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4;
+    uint8_t* data;
+
+    if (pagefile || (fcb->inode_item.flags & BTRFS_INODE_NODATASUM && !(fcb->Vcb->data_flags & copies)))
+        return NULL;
+
+    data = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+    if (!data)
+        return NULL;
+
+    try {
+        RtlCopyMemory(data, buf, length);
+    } except (EXCEPTION_EXECUTE_HANDLER) { // do_write_file will find that, too
+        ExFreePool(data);
+        data = NULL;
+    }
+
+    return data;
+}
+
 /* Non-cached writes into a file, as databases and virtual machines send many of at a time: they get new places on the disk,
  * so the data can be written there without the file being locked. Only then the file is locked, for as long as it takes to
  * have it refer to them. Until that, readers find the old data. tree_lock is held all the time: a commit has either all of
@@ -5741,6 +5767,7 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
     struct btrfs_file_extent_item ed;
     NTSTATUS Status;
     void* csum = NULL;
+    uint8_t* copy;
     chunk* c;
     PKTHREAD outer_writer;
     LARGE_INTEGER time;
@@ -5767,6 +5794,10 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
         return STATUS_NOT_SUPPORTED;
     }
 
+    copy = copy_changing_data(fcb, buf, length, false);
+    if (copy)
+        buf = copy;
+
     if (!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
         ULONG sectors = length >> Vcb->sector_shift;
 
@@ -5779,7 +5810,7 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
         do_calc_job(Vcb, buf, sectors, csum);
     }
 
-    Status = write_data_complete(Vcb, address, buf, length, Irp, c, true, 0, NormalPagePriority);
+    Status = write_data_complete(Vcb, address, buf, length, Irp, c, !copy, 0, NormalPagePriority);
     if (!NT_SUCCESS(Status)) {
         ERR("write_data_complete returned %08lx\n", Status);
         goto fail;
@@ -5860,6 +5891,9 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
     if (csum)
         ExFreePool(csum);
 
+    if (copy)
+        ExFreePool(copy);
+
     return Status;
 
 fail:
@@ -5869,33 +5903,10 @@ fail:
     if (csum)
         ExFreePool(csum);
 
+    if (copy)
+        ExFreePool(copy);
+
     return Status;
-}
-
-/* A program can change its buffer while it's written, and so can whoever writes to the file through the cache or a mapped
- * view. What reached the disk wouldn't fit its checksum then, and couldn't be read any more; or the copies on several
- * disks would differ. So a copy is written. If there's no memory for one, NULL: the data is written as it is, which is
- * how memory gets free again. */
-static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool pagefile) {
-    uint64_t copies = BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_DUP | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 |
-                      BTRFS_BLOCK_GROUP_RAID6 | BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4;
-    uint8_t* data;
-
-    if (pagefile || (fcb->inode_item.flags & BTRFS_INODE_NODATASUM && !(fcb->Vcb->data_flags & copies)))
-        return NULL;
-
-    data = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
-    if (!data)
-        return NULL;
-
-    try {
-        RtlCopyMemory(data, buf, length);
-    } except (EXCEPTION_EXECUTE_HANDLER) { // do_write_file will find that, too
-        ExFreePool(data);
-        data = NULL;
-    }
-
-    return data;
 }
 
 __attribute__((nonnull(1,2,4,5,11)))
