@@ -3282,7 +3282,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
         goto end2;
     }
 
-    size = gli.Length.QuadPart;
+    size = gli.Length.QuadPart & ~(uint64_t)(Vcb->superblock.sectorsize - 1); // as Linux does
 
     if (size < 0x100000) {
         ERR("device was not large enough to hold FS (%I64x bytes, need at least 1 MB)\n", size);
@@ -5475,7 +5475,7 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
         }
 
         if (br->size == 0) {
-            br->size = gli.Length.QuadPart;
+            br->size = gli.Length.QuadPart & ~(uint64_t)(Vcb->superblock.sectorsize - 1);
 
             if (dev->devitem.total_bytes == br->size) {
                 TRACE("size unchanged, returning STATUS_SUCCESS\n");
@@ -5483,8 +5483,8 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
                 goto end;
             }
 
-            if (br->size == 0) {
-                ERR("IOCTL_DISK_GET_LENGTH_INFO returned 0 length\n");
+            if (br->size < dev->devitem.total_bytes) {
+                ERR("device has shrunk to %I64x bytes, less than its size in the filesystem (%I64x)\n", br->size, dev->devitem.total_bytes);
                 Status = STATUS_INTERNAL_ERROR;
                 goto end;
             }
