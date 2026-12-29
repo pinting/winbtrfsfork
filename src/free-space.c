@@ -1431,6 +1431,8 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
 
     // write cache
 
+    Vcb->log.commit_size += c->cache->inode_item.size;
+
     Status = do_write_file(c->cache, 0, c->cache->inode_item.size, data, NULL,
                            false, 0, NULL);
     if (!NT_SUCCESS(Status)) {

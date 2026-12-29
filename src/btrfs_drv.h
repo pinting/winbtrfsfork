@@ -974,6 +974,8 @@ typedef struct _device_extension {
         struct _log_block* top; // root of the tree containing the other trees' roots
         LIST_ENTRY space; // space used by the log's blocks
         uint32_t num_blocks;
+        uint64_t extra; // written to the log since the last commit, beyond what a short log would have needed
+        uint64_t commit_size; // metadata written by the last commit
     } log;
 
     ERESOURCE log_lock; // held while something is written to the log. Acquired before tree_lock.

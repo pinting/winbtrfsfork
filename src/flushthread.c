@@ -2291,6 +2291,8 @@ static NTSTATUS write_trees(device_extension* Vcb, PIRP Irp) {
             tw->data = data;
             tw->allocated = false;
 
+            Vcb->log.commit_size += tw->length;
+
             // sorted by address. New blocks mostly arrive in this order.
             for (le2 = tree_writes.Blink; le2 != &tree_writes; le2 = le2->Blink) {
                 if (CONTAINING_RECORD(le2, tree_write, list_entry)->address < tw->address)

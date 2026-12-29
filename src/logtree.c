@@ -811,6 +811,8 @@ void free_log(device_extension* Vcb) {
 NTSTATUS end_log(device_extension* Vcb) {
     free_log_trees(Vcb);
     Vcb->log.broken = false;
+    Vcb->log.extra = 0;
+    Vcb->log.commit_size = 0; // counted from here on
     Vcb->superblock.log_root = 0;
     Vcb->superblock.log_root_level = 0;
 
@@ -944,6 +946,8 @@ static NTSTATUS queue_log_block(device_extension* Vcb, LIST_ENTRY* writes, log_b
     tw = ExAllocatePoolWithTag(PagedPool, sizeof(tree_write), ALLOC_TAG);
     if (!tw)
         return STATUS_INSUFFICIENT_RESOURCES;
+
+    Vcb->log.extra += Vcb->superblock.nodesize;
 
     tw->address = b->address;
     tw->length = Vcb->superblock.nodesize;
@@ -1166,6 +1170,9 @@ static NTSTATUS write_log(device_extension* Vcb) {
     InitializeListHead(&writes);
 
     Status = queue_log(Vcb, &writes);
+
+    // a short log only has one leaf and the block that refers to it
+    Vcb->log.extra -= min(Vcb->log.extra, 2 * (uint64_t)Vcb->superblock.nodesize);
 
     if (NT_SUCCESS(Status))
         ExConvertExclusiveToSharedLite(&Vcb->tree_lock);
@@ -1694,7 +1701,9 @@ NTSTATUS log_writes(device_extension* Vcb, LIST_ENTRY* requests) {
     bool changed = false;
     LIST_ENTRY* le;
 
-    if (!can_log(Vcb) || !room_for_log(Vcb))
+    // The longer the log gets, the more blocks each forced write has to change. Once that has cost more than a
+    // commit would, do one, as this makes the log short again.
+    if (!can_log(Vcb) || !room_for_log(Vcb) || Vcb->log.extra > Vcb->log.commit_size)
         return STATUS_NOT_SUPPORTED;
 
     Status = log_names(Vcb, &changed);
