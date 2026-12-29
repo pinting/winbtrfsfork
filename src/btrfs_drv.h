@@ -325,6 +325,7 @@ typedef struct _fcb {
     struct {
         uint64_t length, start, end;
     } unwritten; // cached data on a disk for quick removal, see write_promptly (protected by Header.FastMutex)
+    bool written_unlocked; // somebody has got pages of the cache to write into them later, as a file server does
     bool mapped_for_writing; // a program has mapped it, at some time (the cache manager's own mapping doesn't count)
     ULONG atts;
     SHARE_ACCESS share_access;

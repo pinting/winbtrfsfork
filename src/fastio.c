@@ -422,6 +422,8 @@ static BOOLEAN __stdcall fast_io_prepare_mdl_write(PFILE_OBJECT FileObject, PLAR
         return false;
     }
 
+    fcb->written_unlocked = true;
+
     ret = FileOffset->QuadPart + Length <= min(fcb->Header.FileSize.QuadPart, fcb->Header.ValidDataLength.QuadPart) &&
           FsRtlPrepareMdlWriteDev(FileObject, FileOffset, Length, LockKey, MdlChain, IoStatus, DeviceObject);
 

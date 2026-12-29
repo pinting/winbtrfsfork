@@ -5769,13 +5769,19 @@ void free_copy_buffers(device_extension* Vcb) {
 /* A program can change its buffer while it's written, and so can whoever writes to the file through the cache or a mapped
  * view. What reached the disk wouldn't fit its checksum then, and couldn't be read any more; or the copies on several
  * disks would differ. So a copy is written. If there's no memory for one, NULL: the data is written as it is, which is
- * how memory gets free again. */
-static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool pagefile) {
+ * how memory gets free again.
+ *
+ * What the cache writes (paging_io) nobody changes meanwhile, as long as only the cache manager writes into it: that takes
+ * the file's lock, which the caller holds exclusively. */
+static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool paging_io, bool pagefile) {
     uint64_t copies = BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_DUP | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 |
                       BTRFS_BLOCK_GROUP_RAID6 | BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4;
     uint8_t* data;
 
     if (pagefile || (fcb->inode_item.flags & BTRFS_INODE_NODATASUM && !(fcb->Vcb->data_flags & copies)))
+        return NULL;
+
+    if (paging_io && !fcb->mapped_for_writing && !fcb->written_unlocked && ExIsResourceAcquiredExclusiveLite(fcb->Header.Resource))
         return NULL;
 
     data = take_copy_buffer(fcb->Vcb, length);
@@ -5833,7 +5839,7 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
         return STATUS_NOT_SUPPORTED;
     }
 
-    copy = copy_changing_data(fcb, buf, length, false);
+    copy = copy_changing_data(fcb, buf, length, false, false);
     if (copy)
         buf = copy;
 
@@ -6230,6 +6236,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             }
 
             if (IrpSp->MinorFunction & IRP_MN_MDL) {
+                fcb->written_unlocked = true;
+
                 CcPrepareMdlWrite(FileObject, &offset, *length, &Irp->MdlAddress, &Irp->IoStatus);
 
                 Status = Irp->IoStatus.Status;
@@ -6365,7 +6373,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         TRACE("fcb %p FileSize = %I64x\n", fcb, fcb->Header.FileSize.QuadPart);
 
         if (!make_inline && !compress && off64 == start_data && off64 + *length == end_data) {
-            data = copy_changing_data(fcb, buf, *length, pagefile);
+            data = copy_changing_data(fcb, buf, *length, paging_io, pagefile);
             copied = data != NULL;
             no_buf = !copied;
 
