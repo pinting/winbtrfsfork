@@ -332,12 +332,17 @@ NTSTATUS space_list_subtract2(space_list* list, uint64_t address, uint64_t lengt
 
 // Adds all of other's pieces to list.
 NTSTATUS space_list_merge(space_list* list, space_list* other) {
-    for (LIST_ENTRY* le = other->list.Flink; le != &other->list; le = le->Flink) {
+    LIST_ENTRY* le;
+
+    le = other->list.Flink;
+    while (le != &other->list) {
         space* s = CONTAINING_RECORD(le, space, list_entry);
         NTSTATUS Status = space_list_add2(list, s->address, s->size, NULL, NULL);
 
         if (!NT_SUCCESS(Status))
             return Status;
+
+        le = le->Flink;
     }
 
     return STATUS_SUCCESS;

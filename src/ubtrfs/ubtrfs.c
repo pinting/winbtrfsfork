@@ -678,10 +678,12 @@ static NTSTATUS write_roots(HANDLE h, LIST_ENTRY* roots, uint32_t node_size,
 
 // Generates random (version 4) UUIDs, which identify filesystems and devices.
 static bool get_uuids(uint8_t* uuids, unsigned int num) {
+    unsigned int i;
+
     if (!SystemFunction036(uuids, num * BTRFS_UUID_SIZE))
         return false;
 
-    for (unsigned int i = 0; i < num; i++) {
+    for (i = 0; i < num; i++) {
         uint8_t* uuid = &uuids[i * BTRFS_UUID_SIZE];
 
         uuid[6] = (uuid[6] & 0xf) | 0x40;
@@ -1303,8 +1305,9 @@ static NTSTATUS open_volume(PUNICODE_STRING name, HANDLE* h) {
 static NTSTATUS try_lock(HANDLE h, unsigned int tries, DWORD wait) {
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
     IO_STATUS_BLOCK iosb;
+    unsigned int i;
 
-    for (unsigned int i = 0; i < tries; i++) {
+    for (i = 0; i < tries; i++) {
         if (i != 0)
             Sleep(wait);
 
@@ -1326,12 +1329,13 @@ static NTSTATUS try_lock(HANDLE h, unsigned int tries, DWORD wait) {
 static NTSTATUS lock_volume(PUNICODE_STRING name, HANDLE* h) {
     NTSTATUS Status;
     IO_STATUS_BLOCK iosb;
+    unsigned int i;
 
     Status = try_lock(*h, 20, 100);
     if (NT_SUCCESS(Status))
         return Status;
 
-    for (unsigned int i = 0; i < 20; i++) {
+    for (i = 0; i < 20; i++) {
         NtFsControlFile(*h, NULL, NULL, NULL, &iosb, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0);
         NtClose(*h);
 

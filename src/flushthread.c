@@ -572,6 +572,8 @@ nextdev:
 // for it each time, although most of the space freed by a commit is soon used again. Called after a commit
 // with tree_lock held exclusively, so that nobody can allocate the space in the meantime.
 static void trim_freed_space(device_extension* Vcb) {
+    LIST_ENTRY* le;
+
     if (Vcb->num_untrimmed == 0)
         return;
 
@@ -579,12 +581,15 @@ static void trim_freed_space(device_extension* Vcb) {
 
     ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
 
-    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
         LIST_ENTRY* le2;
 
-        if (IsListEmpty(&c->untrimmed.list))
+        if (IsListEmpty(&c->untrimmed.list)) {
+            le = le->Flink;
             continue;
+        }
 
         acquire_chunk_lock(c, Vcb);
 
@@ -605,6 +610,8 @@ static void trim_freed_space(device_extension* Vcb) {
         clear_space_list(&c->untrimmed);
 
         release_chunk_lock(c, Vcb);
+
+        le = le->Flink;
     }
 
     ExReleaseResourceLite(&Vcb->chunk_lock);
@@ -1758,6 +1765,7 @@ NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
     NTSTATUS Status = STATUS_SUCCESS, group_status = STATUS_SUCCESS;
     uint16_t copies, i = 0, failed = 0, allowed = 0;
     bool group_ok = false;
+    LIST_ENTRY* le;
 
     if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5)
         allowed = 1;
@@ -1772,7 +1780,8 @@ NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
     else
         copies = c->chunk_item->num_stripes;
 
-    for (LIST_ENTRY* le = wtc->stripes.Flink; le != &wtc->stripes; le = le->Flink) {
+    le = wtc->stripes.Flink;
+    while (le != &wtc->stripes) {
         write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
 
         if (i % copies == 0) {
@@ -1797,6 +1806,8 @@ NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
             Status = group_status;
         else if (failed > allowed && allowed > 0 && !NT_SUCCESS(group_status))
             Status = group_status;
+
+        le = le->Flink;
     }
 
     return Status;
@@ -2636,9 +2647,13 @@ end:
 
 static NTSTATUS send_superblocks(device_extension* Vcb, const struct btrfs_super_block* values, bool log) {
     bool copies = false;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices && !copies; le = le->Flink) {
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices && !copies) {
         copies = needs_copies_first(CONTAINING_RECORD(le, device, list_entry));
+
+        le = le->Flink;
     }
 
     if (copies) {
@@ -3087,6 +3102,8 @@ static NTSTATUS update_chunk_usage(device_extension* Vcb, PIRP Irp) {
     ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
 
     while (le != &Vcb->chunks) {
+        unsigned int pass;
+
         c = CONTAINING_RECORD(le, chunk, list_entry);
 
         acquire_chunk_lock(c, Vcb);
@@ -3104,7 +3121,7 @@ static NTSTATUS update_chunk_usage(device_extension* Vcb, PIRP Irp) {
         // Start with the extents that nothing refers to any more, as the list isn't in that order. A new
         // extent can begin at the same address as an old one but with a different length, as
         // rationalize_extents joins neighbours, and there can only be one extent item per address.
-        for (unsigned int pass = 0; pass < 2; pass++) {
+        for (pass = 0; pass < 2; pass++) {
             le2 = c->changed_extents.Flink;
             while (le2 != &c->changed_extents) {
                 LIST_ENTRY* le3 = le2->Flink;
@@ -4159,7 +4176,7 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
                         child_tree = td->treeholder.tree;
 
                         if (!child_tree) {
-                            ERR("the only child of root %I64x's top tree isn't loaded\n", t->root->id);
+                            ERR("only child of root %I64x's top tree isn't loaded\n", t->root->id);
                             return STATUS_INTERNAL_ERROR;
                         }
 
@@ -4868,11 +4885,13 @@ static void sift_extent_down(extent** exts, uint32_t pos, uint32_t num, bool by_
 // Sorts by the extent's address, or by the address its checksums are for. This is a heapsort, as it needs
 // neither recursion nor extra memory.
 static void sort_extents(extent** exts, uint32_t num, bool by_csum) {
-    for (uint32_t i = num / 2; i > 0; i--) {
+    uint32_t i;
+
+    for (i = num / 2; i > 0; i--) {
         sift_extent_down(exts, i - 1, num, by_csum);
     }
 
-    for (uint32_t i = num; i > 1; i--) {
+    for (i = num; i > 1; i--) {
         extent* last = exts[i - 1];
 
         exts[i - 1] = exts[0];
@@ -4893,14 +4912,19 @@ static NTSTATUS add_new_checksums(fcb* fcb, PIRP Irp) {
     uint32_t num_exts = 0;
     uint64_t count = 0, total = 0;
     NTSTATUS Status = STATUS_SUCCESS;
+    LIST_ENTRY* le;
+    uint32_t i;
 
-    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+    le = fcb->extents.Flink;
+    while (le != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
         if (has_new_checksums(ext)) {
             count++;
             total += csum_sectors(fcb, ext);
         }
+
+        le = le->Flink;
     }
 
     if (count == 0)
@@ -4909,7 +4933,8 @@ static NTSTATUS add_new_checksums(fcb* fcb, PIRP Irp) {
     exts = count > 1 && count < 0x7fffffff ? alloc_patiently(PagedPool, (SIZE_T)count * sizeof(extent*)) : NULL;
 
     if (!exts) { // do them one at a time instead
-        for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        le = fcb->extents.Flink;
+        while (le != &fcb->extents) {
             extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
             if (has_new_checksums(ext)) {
@@ -4917,23 +4942,28 @@ static NTSTATUS add_new_checksums(fcb* fcb, PIRP Irp) {
                 if (!NT_SUCCESS(Status))
                     return Status;
             }
+
+            le = le->Flink;
         }
 
         return STATUS_SUCCESS;
     }
 
-    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+    le = fcb->extents.Flink;
+    while (le != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
         if (has_new_checksums(ext))
             exts[num_exts++] = ext;
+
+        le = le->Flink;
     }
 
     sort_extents(exts, num_exts, true);
 
     run = alloc_patiently(PagedPool, (SIZE_T)min(total, CSUM_RUN_SECTORS) * Vcb->csum_size);
 
-    for (uint32_t i = 0; i < num_exts; ) {
+    for (i = 0; i < num_exts; ) {
         uint64_t address = csum_address(exts[i]), sectors = 0;
         uint32_t first = i;
 
@@ -5037,10 +5067,15 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
     bool changed = false, truncating = false;
     chunk* c = NULL;
     NTSTATUS Status = STATUS_SUCCESS;
+    LIST_ENTRY* le;
+    uint32_t i;
 
-    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+    le = fcb->extents.Flink;
+    while (le != &fcb->extents) {
         if (can_rationalize(CONTAINING_RECORD(le, extent, list_entry)))
             count++;
+
+        le = le->Flink;
     }
 
     if (count == 0 || count > 0x7fffffff)
@@ -5052,16 +5087,19 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
         return STATUS_SUCCESS;
     }
 
-    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+    le = fcb->extents.Flink;
+    while (le != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
         if (can_rationalize(ext))
             exts[num_exts++] = ext;
+
+        le = le->Flink;
     }
 
     sort_extents(exts, num_exts, false);
 
-    for (uint32_t i = 0; i < num_exts; i++) {
+    for (i = 0; i < num_exts; i++) {
         if (i == 0 || exts[i]->extent_data.disk_bytenr != exts[i - 1]->extent_data.disk_bytenr)
             num_ranges++;
     }
@@ -5074,7 +5112,7 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
 
     num_ranges = 0;
 
-    for (uint32_t i = 0; i < num_exts; i++) {
+    for (i = 0; i < num_exts; i++) {
         struct btrfs_file_extent_item* ed = &exts[i]->extent_data;
         uint64_t skip_end = ed->disk_num_bytes - ed->offset - ed->num_bytes;
         extent_range* er;
@@ -5110,7 +5148,7 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
         er->chunk = c;
     }
 
-    for (uint32_t i = 0; i < num_ranges; i++) {
+    for (i = 0; i < num_ranges; i++) {
         if (ranges[i].skip_start != 0 || ranges[i].skip_end != 0)
             truncating = true;
     }
@@ -5118,15 +5156,16 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
     if (truncating) {
         // truncate beginning or end of extent if unused
 
-        for (uint32_t i = 0; i < num_ranges; i++) {
+        for (i = 0; i < num_ranges; i++) {
             extent_range* er = &ranges[i];
             uint64_t new_address = er->address + er->skip_start;
             uint64_t new_length = er->length - er->skip_start - er->skip_end;
+            uint32_t j;
 
             if (er->skip_start == 0 && er->skip_end == 0)
                 continue;
 
-            for (uint32_t j = er->first; j < er->first + er->num; j++) {
+            for (j = er->first; j < er->first + er->num; j++) {
                 Status = move_extent_ref(fcb, er->chunk, exts[j], new_address, new_length, Irp);
                 if (!NT_SUCCESS(Status))
                     goto end;
@@ -5153,7 +5192,7 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
     // merge together adjacent extents
     last = 0;
 
-    for (uint32_t i = 1; i < num_ranges; i++) {
+    for (i = 1; i < num_ranges; i++) {
         extent_range* er = &ranges[last];
         extent_range* er2 = &ranges[i];
 
@@ -5170,13 +5209,14 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
     if (!changed)
         goto end;
 
-    for (uint32_t i = 0; i <= last; i++) {
+    for (i = 0; i <= last; i++) {
         extent_range* er = &ranges[i];
+        uint32_t j;
 
         if (!er->changed)
             continue;
 
-        for (uint32_t j = er->first; j < er->first + er->num; j++) {
+        for (j = er->first; j < er->first + er->num; j++) {
             Status = move_extent_ref(fcb, er->chunk, exts[j], er->address, er->length, Irp);
             if (!NT_SUCCESS(Status))
                 goto end;
@@ -5206,8 +5246,10 @@ static bool goes_on(const extent* ext, uint64_t length, const extent* next) {
 // rather than one record at a time.
 static NTSTATUS join_extents(fcb* fcb, PIRP Irp) {
     device_extension* Vcb = fcb->Vcb;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+    le = fcb->extents.Flink;
+    while (le != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
         struct btrfs_file_extent_item* ed = &ext->extent_data;
         uint64_t length;
@@ -5215,13 +5257,17 @@ static NTSTATUS join_extents(fcb* fcb, PIRP Irp) {
         int32_t joined = 0;
         chunk* c;
         NTSTATUS Status;
+        LIST_ENTRY* le2;
 
-        if ((ed->type != BTRFS_FILE_EXTENT_REG && ed->type != BTRFS_FILE_EXTENT_PREALLOC) || ed->disk_num_bytes == 0)
+        if ((ed->type != BTRFS_FILE_EXTENT_REG && ed->type != BTRFS_FILE_EXTENT_PREALLOC) || ed->disk_num_bytes == 0) {
+            le = le->Flink;
             continue;
+        }
 
         length = ed->num_bytes;
 
-        for (LIST_ENTRY* le2 = le->Flink; le2 != &fcb->extents; le2 = le2->Flink) {
+        le2 = le->Flink;
+        while (le2 != &fcb->extents) {
             extent* next = CONTAINING_RECORD(le2, extent, list_entry);
 
             if (!goes_on(ext, length, next))
@@ -5229,10 +5275,14 @@ static NTSTATUS join_extents(fcb* fcb, PIRP Irp) {
 
             length += next->extent_data.num_bytes;
             joined++;
+
+            le2 = le2->Flink;
         }
 
-        if (joined == 0)
+        if (joined == 0) {
+            le = le->Flink;
             continue;
+        }
 
         c = get_chunk_from_address(Vcb, ed->disk_bytenr);
         if (!c) {
@@ -5284,6 +5334,8 @@ static NTSTATUS join_extents(fcb* fcb, PIRP Irp) {
         }
 
         ed->generation = Vcb->superblock.generation;
+
+        le = le->Flink;
     }
 
     return STATUS_SUCCESS;
@@ -5865,8 +5917,9 @@ static uint64_t stripe_length_on_disk(chunk* c) {
 
 static void give_back_chunk_space(device_extension* Vcb, chunk* c) {
     uint64_t len = stripe_length_on_disk(c);
+    uint16_t i;
 
-    for (uint16_t i = 0; i < c->chunk_item->num_stripes; i++) {
+    for (i = 0; i < c->chunk_item->num_stripes; i++) {
         uint64_t start = c->chunk_item->stripe[i].offset, end = start + len;
         device* dev = c->devices[i];
 
@@ -5892,14 +5945,18 @@ static void give_back_chunk_space(device_extension* Vcb, chunk* c) {
 _Requires_exclusive_lock_held_(Vcb->chunk_lock)
 bool reuse_dropped_chunks(device_extension* Vcb, bool last_resort) {
     bool found = false;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = Vcb->dropped_chunks.Flink; le != &Vcb->dropped_chunks; le = le->Flink) {
+    le = Vcb->dropped_chunks.Flink;
+    while (le != &Vcb->dropped_chunks) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
 
         if (!c->space_given_back && (c->oldused == 0 || last_resort)) {
             give_back_chunk_space(Vcb, c);
             found = true;
         }
+
+        le = le->Flink;
     }
 
     return found;
@@ -5914,7 +5971,9 @@ static void release_dropped_chunks(device_extension* Vcb) {
 
         if (!c->space_given_back) {
             if (Vcb->trim && !Vcb->options.no_trim) {
-                for (uint16_t i = 0; i < c->chunk_item->num_stripes; i++) {
+                uint16_t i;
+
+                for (i = 0; i < c->chunk_item->num_stripes; i++) {
                     if (c->devices[i]->devobj && !c->devices[i]->readonly && c->devices[i]->trim)
                         add_trim_entry_avoid_sb(Vcb, c->devices[i], c->chunk_item->stripe[i].offset, stripe_length_on_disk(c));
                 }
@@ -6381,7 +6440,9 @@ static void repair_kept_block(device_extension* Vcb, chunk* c, partial_stripe* p
         repaired = is_kept_block(Vcb, buf, kb);
 
     if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6) { // another disk might be wrong as well
-        for (uint16_t bad = 0; bad < c->chunk_item->num_stripes && !repaired; bad++) {
+        uint16_t bad;
+
+        for (bad = 0; bad < c->chunk_item->num_stripes && !repaired; bad++) {
             if (bad != stripe && NT_SUCCESS(partial_stripe_rebuild(Vcb, c, startoff, parity, stripe, bad, offset % sl, len, buf)))
                 repaired = is_kept_block(Vcb, buf, kb);
         }
@@ -6413,6 +6474,7 @@ static void check_kept_sectors(device_extension* Vcb, chunk* c, partial_stripe* 
     kept_block kb;
     uint64_t end = ps->address + ((uint64_t)ps->bmplen << Vcb->sector_shift);
     ULONG node_sectors = Vcb->superblock.nodesize >> Vcb->sector_shift;
+    ULONG i;
 
     if (RtlAreBitsClear(&ps->bmp, 0, ps->bmplen))
         return;
@@ -6455,7 +6517,7 @@ static void check_kept_sectors(device_extension* Vcb, chunk* c, partial_stripe* 
 
     kb.csum = NULL;
 
-    for (ULONG i = 0; i + node_sectors <= ps->bmplen; i++) {
+    for (i = 0; i + node_sectors <= ps->bmplen; i++) {
         struct btrfs_extent_item* ei;
 
         if (!RtlAreBitsSet(&ps->bmp, i, node_sectors))
@@ -7720,17 +7782,22 @@ NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t
 // Keep a copy of the last commit's superblock for the log, as from now on Vcb->superblock belongs to the next
 // one.
 static void keep_superblock(device_extension* Vcb) {
+    LIST_ENTRY* le;
+
     Vcb->log.superblock = Vcb->superblock;
     Vcb->log.possible = Vcb->root_root->treeholder.tree != NULL;
 
     if (Vcb->log.possible)
         RtlCopyMemory(Vcb->log.chunk_tree_uuid, Vcb->root_root->treeholder.tree->header.chunk_tree_uuid, BTRFS_UUID_SIZE);
 
-    for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices; le = le->Flink) {
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
         dev->committed_devitem = dev->devitem;
         dev->committed = dev->devobj && !dev->readonly;
+
+        le = le->Flink;
     }
 }
 
@@ -8034,11 +8101,16 @@ static NTSTATUS check_for_orphans(device_extension* Vcb, PIRP Irp) {
 
 // The superblock has been written, so these are the roots to return to if a later commit fails.
 static void note_committed_roots(device_extension* Vcb) {
-    for (LIST_ENTRY* le = Vcb->roots.Flink; le != &Vcb->roots; le = le->Flink) {
+    LIST_ENTRY* le;
+
+    le = Vcb->roots.Flink;
+    while (le != &Vcb->roots) {
         root* r = CONTAINING_RECORD(le, root, list_entry);
 
         r->committed_address = r->treeholder.address;
         r->committed_generation = r->treeholder.generation;
+
+        le = le->Flink;
     }
 }
 
@@ -8046,16 +8118,23 @@ static void note_committed_roots(device_extension* Vcb) {
 // open or mapped still have theirs, so free it now. Those left from before a crash have already been dealt
 // with by check_for_orphans.
 static NTSTATUS free_dropped_orphans(device_extension* Vcb, PIRP Irp) {
-    for (LIST_ENTRY* le = Vcb->drop_roots.Flink; le != &Vcb->drop_roots; le = le->Flink) {
-        root* r = CONTAINING_RECORD(le, root, list_entry);
+    LIST_ENTRY* le;
 
-        for (LIST_ENTRY* le2 = r->fcbs.Flink; le2 != &r->fcbs; le2 = le2->Flink) {
+    le = Vcb->drop_roots.Flink;
+    while (le != &Vcb->drop_roots) {
+        root* r = CONTAINING_RECORD(le, root, list_entry);
+        LIST_ENTRY* le2;
+
+        le2 = r->fcbs.Flink;
+        while (le2 != &r->fcbs) {
             fcb* fcb = CONTAINING_RECORD(le2, struct _fcb, list_entry);
             NTSTATUS Status = STATUS_SUCCESS;
             uint64_t end;
 
-            if (fcb->ads || fcb->deleted || fcb->type == BTRFS_FT_DIR)
+            if (fcb->ads || fcb->deleted || fcb->type == BTRFS_FT_DIR) {
+                le2 = le2->Flink;
                 continue;
+            }
 
             ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
@@ -8074,7 +8153,11 @@ static NTSTATUS free_dropped_orphans(device_extension* Vcb, PIRP Irp) {
                 ERR("excise_extents returned %08lx\n", Status);
                 return Status;
             }
+
+            le2 = le2->Flink;
         }
+
+        le = le->Flink;
     }
 
     return STATUS_SUCCESS;
@@ -8448,7 +8531,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
     }
 
     if (Vcb->tree_load_failed) {
-        ERR("a tree couldn't be read during the commit: not writing the superblock\n");
+        ERR("could not read tree during commit, not writing superblock\n");
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto end;
     }
@@ -8550,12 +8633,17 @@ end:
 }
 
 static void roll_back_roots(LIST_ENTRY* roots) {
-    for (LIST_ENTRY* le = roots->Flink; le != roots; le = le->Flink) {
+    LIST_ENTRY* le;
+
+    le = roots->Flink;
+    while (le != roots) {
         root* r = CONTAINING_RECORD(le, root, list_entry);
 
         r->treeholder.address = r->committed_address;
         r->treeholder.generation = r->committed_generation;
         r->treeholder.tree = NULL;
+
+        le = le->Flink;
     }
 }
 
@@ -8629,12 +8717,13 @@ static void do_flush(device_extension* Vcb) {
 void finish_volume(device_extension* Vcb) {
     fcb* cached[MAX_CACHED_ORPHANS];
     unsigned int num_cached;
+    unsigned int i;
 
     if (!Vcb->mapped_orphans && Vcb->num_untrimmed == 0)
         return;
 
     // on the first pass, cached data might still be holding references to them
-    for (unsigned int i = 0; i < 4; i++) {
+    for (i = 0; i < 4; i++) {
         num_cached = 0;
 
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);

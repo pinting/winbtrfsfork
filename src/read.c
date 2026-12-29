@@ -261,6 +261,7 @@ static NTSTATUS find_unread_sectors(device_extension* Vcb, uint64_t reladdr, uin
     for (ULONG i = 0; i < sectors; i++) {
         uint64_t sectaddr = reladdr + ((uint64_t)i << Vcb->sector_shift), off;
         uint16_t stripe, first = 0, copies = 1;
+        uint16_t j;
 
         if (context->type == BTRFS_BLOCK_GROUP_RAID5 || context->type == BTRFS_BLOCK_GROUP_RAID6) {
             uint16_t data_stripes = ci->num_stripes - (context->type == BTRFS_BLOCK_GROUP_RAID6 ? 2 : 1);
@@ -275,7 +276,7 @@ static NTSTATUS find_unread_sectors(device_extension* Vcb, uint64_t reladdr, uin
         } else // DUP, where only one copy was requested
             copies = ci->num_stripes;
 
-        for (uint16_t j = first; j < first + copies; j++) {
+        for (j = first; j < first + copies; j++) {
             if (context->stripes[j].status == ReadDataStatus_Error || (copies == 1 && (!devices[j] || !devices[j]->devobj))) {
                 RtlSetBits(&context->unread_bmp, i, 1);
                 break;
@@ -1364,6 +1365,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
         uint8_t* sector;
         void* ptr = context->csum;
         bool rewrite = !Vcb->readonly; // cleared if a write fails, as the disk might be beyond repair
+        ULONG i;
 
         sector = alloc_patiently(NonPagedPool, (ci->num_stripes + 2) << Vcb->sector_shift);
         if (!sector) {
@@ -1371,7 +1373,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        for (ULONG i = 0; i < sectors; i++) {
+        for (i = 0; i < sectors; i++) {
             uint64_t off;
             uint16_t physstripe, parity1, parity2;
 
@@ -2939,11 +2941,12 @@ static NTSTATUS __stdcall read_at_once_completion(PDEVICE_OBJECT DeviceObject, P
 // returns -1.
 static int choose_copy(chunk* c) {
     const struct btrfs_chunk* ci = c->chunk_item;
+    uint16_t n;
 
     if (ci->type & (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6))
         return -1;
 
-    for (uint16_t n = 0; n < ci->num_stripes; n++) {
+    for (n = 0; n < ci->num_stripes; n++) {
         uint16_t i = (c->last_stripe + n) % ci->num_stripes;
 
         if (c->devices[i] && c->devices[i]->devobj) {
@@ -3021,6 +3024,8 @@ static void read_parts_at_once(fcb* fcb, LIST_ENTRY* read_parts) {
         uint32_t length = 0, pos = 0;
         reads_at_once all;
         uint8_t* buf;
+        LIST_ENTRY* le2;
+        unsigned int i;
 
         for (; le != read_parts && num < MAX_READS_AT_ONCE; le = le->Flink) {
             read_part* rp = CONTAINING_RECORD(le, read_part, list_entry);
@@ -3041,7 +3046,8 @@ static void read_parts_at_once(fcb* fcb, LIST_ENTRY* read_parts) {
         if (!buf)
             break;
 
-        for (LIST_ENTRY* le2 = first; le2 != le; le2 = le2->Flink) {
+        le2 = first;
+        while (le2 != le) {
             read_part* rp = CONTAINING_RECORD(le2, read_part, list_entry);
 
             if (rp->to_read <= MAX_READ_AT_ONCE) {
@@ -3050,13 +3056,15 @@ static void read_parts_at_once(fcb* fcb, LIST_ENTRY* read_parts) {
 
                 pos += rp->to_read;
             }
+
+            le2 = le2->Flink;
         }
 
         if (prepared > 0) {
             KeInitializeEvent(&all.event, NotificationEvent, false);
             all.left = prepared;
 
-            for (unsigned int i = 0; i < prepared; i++) {
+            for (i = 0; i < prepared; i++) {
                 call_device(raos[i].dev, raos[i].Irp);
             }
 
@@ -3065,7 +3073,7 @@ static void read_parts_at_once(fcb* fcb, LIST_ENTRY* read_parts) {
 
         length = 0;
 
-        for (unsigned int i = 0; i < prepared; i++) {
+        for (i = 0; i < prepared; i++) {
             read_part* rp = raos[i].rp;
 
             if (NT_SUCCESS(raos[i].Irp->IoStatus.Status) && raos[i].Irp->IoStatus.Information == rp->to_read &&

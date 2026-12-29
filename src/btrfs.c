@@ -2096,17 +2096,21 @@ bool keep_while_mapped(fcb* fcb) {
 unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached) {
     LONG left = 0;
     unsigned int num_cached = 0;
+    LIST_ENTRY* le;
 
     if (!InterlockedExchange(&Vcb->mapped_orphans, 0))
         return 0;
 
-    for (LIST_ENTRY* le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs; le = le->Flink) {
+    le = Vcb->all_fcbs.Flink;
+    while (le != &Vcb->all_fcbs) {
         fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
         LIST_ENTRY rollback;
         uint64_t end;
 
-        if (!is_mapped_orphan(fcb))
+        if (!is_mapped_orphan(fcb)) {
+            le = le->Flink;
             continue;
+        }
 
         if (fcb->refcount > 0) {
             if (fcb->nonpaged->segment_object.DataSectionObject && num_cached < MAX_CACHED_ORPHANS) {
@@ -2116,6 +2120,7 @@ unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached) {
             }
 
             left = 1;
+            le = le->Flink;
             continue;
         }
 
@@ -2132,6 +2137,7 @@ unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached) {
                 do_rollback(Vcb, &rollback);
                 ExReleaseResourceLite(fcb->Header.Resource);
                 left = 1;
+                le = le->Flink;
                 continue;
             }
 
@@ -2144,6 +2150,8 @@ unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached) {
         set_inode_deleted(fcb);
 
         ExReleaseResourceLite(fcb->Header.Resource);
+
+        le = le->Flink;
     }
 
     if (left)
@@ -2156,10 +2164,11 @@ unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached) {
 // runs low on memory, so discard them. Called without tree_lock, as writing a page needs it.
 void purge_mapped_orphans(fcb** cached, unsigned int num_cached) {
     LARGE_INTEGER zero;
+    unsigned int i;
 
     zero.QuadPart = 0;
 
-    for (unsigned int i = 0; i < num_cached; i++) {
+    for (i = 0; i < num_cached; i++) {
         fcb* fcb = cached[i];
 
         ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
@@ -2456,6 +2465,8 @@ void stop_balance_and_scrub(device_extension* Vcb) {
 // Initializes everything a volume needs before anything is read from its disks. free_volume undoes this and
 // frees whatever has been loaded since, so that a mount can fail at any point.
 static void init_volume(_Out_ device_extension* Vcb) {
+    unsigned int j;
+
     RtlZeroMemory(Vcb, sizeof(device_extension));
     Vcb->type = VCB_TYPE_FS;
 
@@ -2489,7 +2500,7 @@ static void init_volume(_Out_ device_extension* Vcb) {
     InitializeListHead(&Vcb->trees);
     InitializeListHead(&Vcb->dirty_trees);
 
-    for (unsigned int j = 0; j < TREES_HASH_SIZE; j++) {
+    for (j = 0; j < TREES_HASH_SIZE; j++) {
         InitializeListHead(&Vcb->trees_hash[j]);
     }
 
@@ -2828,14 +2839,18 @@ void set_inode_deleted(_In_ fcb* fcb) {
 
     if (fcb->list_entry.Flink) {
         LIST_ENTRY* list = fcb_hash_list(fcb->subvol, fcb->hash);
+        LIST_ENTRY* le;
 
-        for (LIST_ENTRY* le = list->Flink; le != list; le = le->Flink) {
+        le = list->Flink;
+        while (le != list) {
             struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry_hash);
 
             if (fcb2->ads && fcb2->inode == fcb->inode && !fcb2->deleted) {
                 fcb2->deleted = true;
                 mark_fcb_dirty(fcb2);
             }
+
+            le = le->Flink;
         }
     }
 
@@ -3713,10 +3728,12 @@ static void send_to_removable(removable_call* rc) {
 
 // Resends a completed request for as long as the device wants the medium to be verified.
 static void repeat_while_unverified(removable_call* rc) {
+    unsigned int tries;
+
     rc->wait = true;
 
-    for (unsigned int tries = 0; rc->Irp->IoStatus.Status == STATUS_VERIFY_REQUIRED && tries < 5 && same_medium(rc->dev); tries++) {
-        WARN("the medium had to be verified: it's the same one\n");
+    for (tries = 0; rc->Irp->IoStatus.Status == STATUS_VERIFY_REQUIRED && tries < 5 && same_medium(rc->dev); tries++) {
+        WARN("medium was verified and hasn't changed\n");
 
         rc->Irp->IoStatus.Status = STATUS_SUCCESS;
         rc->Irp->IoStatus.Information = 0;
@@ -3900,7 +3917,7 @@ bool check_or_replace_superblock(_In_ PDEVICE_OBJECT device, _In_opt_ PFILE_OBJE
            RtlCompareMemory(&copy->fsid, &sb->fsid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE;
 
     if (good) {
-        WARN("the superblock is damaged: using its copy\n");
+        WARN("superblock is damaged, using copy\n");
         RtlCopyMemory(sb, copy, size);
     }
 
@@ -6309,7 +6326,7 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
 
     // the stick was changed on another computer, so what we have in memory is out of date
     if (dev->sb_known && !is_our_superblock(dev, sb)) {
-        ERR("the file system has been written to by somebody else\n");
+        ERR("filesystem has been written to by somebody else\n");
         ExFreePool(sb);
         return STATUS_WRONG_VOLUME;
     }

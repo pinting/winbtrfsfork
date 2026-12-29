@@ -475,9 +475,13 @@ bool find_data_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t length
 // lookup needs one. Call this with chunk_lock held exclusively whenever Vcb->chunks has changed.
 void index_chunks(device_extension* Vcb) {
     ULONG num = 0;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
         num++;
+
+        le = le->Flink;
     }
 
     Vcb->chunk_index_ok = false;
@@ -498,7 +502,8 @@ void index_chunks(device_extension* Vcb) {
 
     num = 0;
 
-    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
         chunk_place* p = &Vcb->chunk_index[num];
 
@@ -510,6 +515,8 @@ void index_chunks(device_extension* Vcb) {
             return;
 
         num++;
+
+        le = le->Flink;
     }
 
     Vcb->chunk_index_num = num;
@@ -588,13 +595,17 @@ static uint64_t find_new_chunk_address(device_extension* Vcb, uint64_t size) {
 
         if (!c || c->offset >= lastaddr + size) {
             uint64_t start = lastaddr;
+            LIST_ENTRY* le2;
 
             // if this commit fails, the chunks it dropped get used again at the same addresses
-            for (LIST_ENTRY* le2 = Vcb->dropped_chunks.Flink; le2 != &Vcb->dropped_chunks; le2 = le2->Flink) {
+            le2 = Vcb->dropped_chunks.Flink;
+            while (le2 != &Vcb->dropped_chunks) {
                 chunk* c2 = CONTAINING_RECORD(le2, chunk, list_entry);
 
                 if (c2->offset < lastaddr + size && c2->offset + c2->chunk_item->length > lastaddr)
                     lastaddr = c2->offset + c2->chunk_item->length;
+
+                le2 = le2->Flink;
             }
 
             if (lastaddr == start)
@@ -2657,10 +2668,12 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
 end:
 
     if (!NT_SUCCESS(Status)) {
+        uint32_t j;
+
         // free_write_data_stripes only frees the MDLs of stripes in wtc->stripes, and those from i onwards
         // haven't been added yet. If they aren't unlocked here, the buffer gets freed with its pages still
         // locked (bugcheck 4E, PFN_LIST_CORRUPT, under Driver Verifier's low resources simulation).
-        for (uint32_t j = i; j < c->chunk_item->num_stripes; j++) {
+        for (j = i; j < c->chunk_item->num_stripes; j++) {
             if (stripes[j].mdl && (j == 0 || stripes[j].mdl != stripes[j - 1].mdl)) {
                 if (stripes[j].mdl->MdlFlags & MDL_PAGES_LOCKED)
                     MmUnlockPages(stripes[j].mdl);
@@ -2760,6 +2773,7 @@ static NTSTATUS start_write(device_extension* Vcb, uint64_t address, void* data,
                             chunk* c, bool file_write, uint64_t irp_offset, ULONG priority) {
     NTSTATUS Status;
     bool sent = false;
+                                LIST_ENTRY* le;
 
     try {
         Status = write_data(Vcb, address, data, length, wtc, Irp, c, file_write, irp_offset, priority);
@@ -2773,13 +2787,16 @@ static NTSTATUS start_write(device_extension* Vcb, uint64_t address, void* data,
         return Status;
     }
 
-    for (LIST_ENTRY* le = wtc->stripes.Flink; le != &wtc->stripes; le = le->Flink) {
+    le = wtc->stripes.Flink;
+    while (le != &wtc->stripes) {
         write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
 
         if (stripe->status != WriteDataStatus_Ignore) {
             call_device(stripe->device, stripe->Irp);
             sent = true;
         }
+
+        le = le->Flink;
     }
 
     if (!sent)
@@ -2865,7 +2882,7 @@ static void finish_first_write(device_extension* Vcb, write_batch* batch) {
     NTSTATUS Status = finish_write(Vcb, bw->c, &bw->wtc);
 
     if (!NT_SUCCESS(Status)) {
-        ERR("a part of a write failed with %08lx\n", Status);
+        ERR("part of a write failed with %08lx\n", Status);
         batch->Status = Status;
     }
 
@@ -4357,11 +4374,16 @@ static NTSTATUS zero_end_of_sector(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY*
 
 // Returns the first extent, or NULL if there isn't one.
 static extent* first_live_extent(fcb* fcb) {
-    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+    LIST_ENTRY* le;
+
+    le = fcb->extents.Flink;
+    while (le != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
         if (!ext->ignore)
             return ext;
+
+        le = le->Flink;
     }
 
     return NULL;
@@ -4371,16 +4393,21 @@ static extent* first_live_extent(fcb* fcb) {
 // space preallocated after it, the file could grow to any size, and would still be treated as a small inline
 // file and read into a single buffer.
 bool may_be_inline(fcb* fcb, uint64_t size) {
+    LIST_ENTRY* le;
+
     if (size > fcb->Vcb->options.max_inline)
         return false;
 
-    for (LIST_ENTRY* le = fcb->extents.Blink; le != &fcb->extents; le = le->Blink) {
+    le = fcb->extents.Blink;
+    while (le != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
         if (!ext->ignore) {
             return ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE ||
                    ext->offset + ext->extent_data.num_bytes <= sector_align(size, fcb->Vcb->superblock.sectorsize);
         }
+
+        le = le->Blink;
     }
 
     return true;
@@ -5626,7 +5653,7 @@ void drop_stale_pages(fcb* fcb, uint64_t new_size) {
     if (CcPurgeCacheSection(&fcb->nonpaged->segment_object, &offset, 0, false))
         fcb->stale_from = UINT64_MAX;
     else
-        WARN("inode %I64x: the cache still has what was behind %I64x\n", fcb->inode, fcb->stale_from);
+        WARN("inode %I64x: cache still has old data from after %I64x\n", fcb->inode, fcb->stale_from);
 }
 
 // Called without locks after a write to a disk with the "quick removal" policy. The disk might be pulled out
@@ -5749,6 +5776,8 @@ static void undo_growth(PFILE_OBJECT FileObject, const old_sizes* old) {
 // Whether we can write the data before locking the file (see write_beside). It has to be whole sectors within
 // the file which get allocated new space. The caller holds the file's lock.
 static bool goes_elsewhere(PFILE_OBJECT FileObject, fcb* fcb, uint64_t start, uint64_t end) {
+    LIST_ENTRY* le;
+
     if (fcb->deleted || fcb->subvol->dropped || end > fcb->inode_item.size || fcb->inode_item.flags & BTRFS_INODE_NODATACOW ||
         may_be_inline(fcb, fcb->inode_item.size) || fcb_is_inline(fcb) || write_fcb_compressed(fcb))
         return false;
@@ -5757,11 +5786,14 @@ static bool goes_elsewhere(PFILE_OBJECT FileObject, fcb* fcb, uint64_t start, ui
     if (FileObject->SectionObjectPointer->DataSectionObject)
         return false;
 
-    for (LIST_ENTRY* le = first_extent_for(fcb, start); le != &fcb->extents; le = le->Flink) {
+    le = first_extent_for(fcb, start);
+    while (le != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
-        if (ext->ignore)
+        if (ext->ignore) {
+            le = le->Flink;
             continue;
+        }
 
         if (ext->offset >= end)
             break;
@@ -5769,6 +5801,8 @@ static bool goes_elsewhere(PFILE_OBJECT FileObject, fcb* fcb, uint64_t start, ui
         // preallocated extents get written in place
         if (ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC && ext->offset + ext->extent_data.num_bytes > start)
             return false;
+
+        le = le->Flink;
     }
 
     return true;
@@ -5777,14 +5811,18 @@ static bool goes_elsewhere(PFILE_OBJECT FileObject, fcb* fcb, uint64_t start, ui
 // Allocates contiguous data space from an existing chunk.
 static chunk* take_data_space(device_extension* Vcb, uint64_t length, uint64_t* address, LIST_ENTRY* rollback) {
     chunk* found = NULL;
+    LIST_ENTRY* le;
 
     ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
 
-    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks && !found; le = le->Flink) {
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks && !found) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
 
-        if (!chunk_may_have_room(c, Vcb->data_flags, length))
+        if (!chunk_may_have_room(c, Vcb->data_flags, length)) {
+            le = le->Flink;
             continue;
+        }
 
         acquire_chunk_lock(c, Vcb);
 
@@ -5795,6 +5833,8 @@ static chunk* take_data_space(device_extension* Vcb, uint64_t length, uint64_t* 
         }
 
         release_chunk_lock(c, Vcb);
+
+        le = le->Flink;
     }
 
     ExReleaseResourceLite(&Vcb->chunk_lock);
@@ -5989,7 +6029,7 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
 
         Irp->IoStatus.Information = length;
     } else {
-        ERR("the file couldn't be made to refer to its new data (%08lx)\n", Status);
+        ERR("could not update file to refer to its new data (%08lx)\n", Status);
         do_rollback(Vcb, rollback);
         fcb->log_full = true;
     }
@@ -6829,7 +6869,7 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
             LARGE_INTEGER delay;
 
             if (tries == 0)
-                WARN("the cache manager couldn't wait; trying the write again\n");
+                WARN("cache manager couldn't wait, retrying write\n");
 
             tries++;
             delay.QuadPart = -10000LL * (tries < 20 ? tries : 20); // ms

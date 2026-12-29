@@ -61,6 +61,7 @@ const char* check_superblock_values(const struct btrfs_super_block* sb) {
 const char* check_chunk(const struct btrfs_chunk* c, uint32_t size, uint64_t address, uint32_t sectorsize) {
     uint64_t profile;
     uint32_t n;
+    uint32_t i;
 
     if (size < offsetof(struct btrfs_chunk, stripe))
         return "size";
@@ -96,7 +97,7 @@ const char* check_chunk(const struct btrfs_chunk* c, uint32_t size, uint64_t add
     if (profile == BTRFS_BLOCK_GROUP_RAID10 && (c->sub_stripes != 2 || n % 2 != 0))
         return "sub-stripes";
 
-    for (uint32_t i = 0; i < n; i++) {
+    for (i = 0; i < n; i++) {
         if (c->stripe[i].offset % sectorsize != 0)
             return "address of a stripe";
     }
@@ -395,8 +396,8 @@ static int key_before(const struct btrfs_key* a, const struct btrfs_key* b) {
 const char* check_tree_block(const check_params* p, const uint8_t* buf, uint32_t* item) {
     const struct btrfs_header* th = (const struct btrfs_header*)buf;
     const uint8_t* body = buf + sizeof(struct btrfs_header);
-    const uint32_t space = p->nodesize - sizeof(struct btrfs_header);
-    const uint32_t n = th->nritems;
+    uint32_t space = p->nodesize - sizeof(struct btrfs_header);
+    uint32_t n = th->nritems;
     const char* wrong;
 
     *item = 0;
@@ -406,11 +407,12 @@ const char* check_tree_block(const check_params* p, const uint8_t* buf, uint32_t
 
     if (th->level > 0) {
         const struct btrfs_key_ptr* kp = (const struct btrfs_key_ptr*)body;
+        uint32_t i;
 
         if (n == 0 || n > space / sizeof(struct btrfs_key_ptr))
             return "number of items";
 
-        for (uint32_t i = 0; i < n; i++) {
+        for (i = 0; i < n; i++) {
             *item = i;
 
             if (i > 0 && !key_before(&kp[i - 1].key, &kp[i].key))
@@ -421,11 +423,12 @@ const char* check_tree_block(const check_params* p, const uint8_t* buf, uint32_t
         }
     } else {
         const struct btrfs_item* it = (const struct btrfs_item*)body;
+        uint32_t i;
 
         if (n > space / sizeof(struct btrfs_item))
             return "number of items";
 
-        for (uint32_t i = 0; i < n; i++) {
+        for (i = 0; i < n; i++) {
             *item = i;
 
             if (i > 0 && !key_before(&it[i - 1].key, &it[i].key))

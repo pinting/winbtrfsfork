@@ -134,16 +134,21 @@ static void free_log_block(device_extension* Vcb, log_block* b) {
 
 // Marks the space of a block as unused, as of the next superblock that doesn't refer to it.
 static void replace_log_space(device_extension* Vcb, uint64_t address) {
+    LIST_ENTRY* le;
+
     if (address == 0)
         return;
 
-    for (LIST_ENTRY* le = Vcb->log.space.Flink; le != &Vcb->log.space; le = le->Flink) {
+    le = Vcb->log.space.Flink;
+    while (le != &Vcb->log.space) {
         log_space* ls = CONTAINING_RECORD(le, log_space, list_entry);
 
         if (ls->address == address) {
             ls->replaced = true;
             return;
         }
+
+        le = le->Flink;
     }
 }
 
@@ -152,11 +157,12 @@ static void delete_log_item(device_extension* Vcb, log_block* b, uint32_t i) {
     struct btrfs_item* items = leaf_items(b);
     uint8_t* body = b->data + sizeof(struct btrfs_header);
     uint32_t size = items[i].size, low = items[h->nritems - 1].offset;
+    uint32_t j;
 
     // the data of later items is stored below this one's
     RtlMoveMemory(body + low + size, body + low, items[i].offset - low);
 
-    for (uint32_t j = i + 1; j < h->nritems; j++) {
+    for (j = i + 1; j < h->nritems; j++) {
         items[j].offset += size;
     }
 
@@ -175,12 +181,13 @@ static void insert_log_item(device_extension* Vcb, log_block* b, uint32_t i, con
     struct btrfs_item* items = leaf_items(b);
     uint8_t* body = b->data + sizeof(struct btrfs_header);
     uint32_t end = data_end(Vcb, b, i), low = data_end(Vcb, b, h->nritems);
+    uint32_t j;
 
     RtlMoveMemory(body + low - size, body + low, end - low);
     RtlMoveMemory(&items[i + 1], &items[i], (h->nritems - i) * sizeof(struct btrfs_item));
     h->nritems++;
 
-    for (uint32_t j = i + 1; j < h->nritems; j++) {
+    for (j = i + 1; j < h->nritems; j++) {
         items[j].offset -= size;
     }
 
@@ -232,14 +239,18 @@ static log_tree* get_log_tree(device_extension* Vcb, uint64_t root) {
 static void find_log_item(log_tree* lt, const struct btrfs_key* key, log_pos* pos) {
     log_block* leaf = CONTAINING_RECORD(lt->leaves.Flink, log_block, list_entry);
     uint32_t from = 0, to;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = leaf->list_entry.Flink; le != &lt->leaves; le = le->Flink) {
+    le = leaf->list_entry.Flink;
+    while (le != &lt->leaves) {
         log_block* b = CONTAINING_RECORD(le, log_block, list_entry);
 
         if (keycmp(leaf_items(b)[0].key, (*key)) == 1)
             break;
 
         leaf = b;
+
+        le = le->Flink;
     }
 
     to = leaf_header(leaf)->nritems;
@@ -290,6 +301,7 @@ static NTSTATUS add_log_item(device_extension* Vcb, log_tree* lt, const struct b
     log_pos pos;
     log_block* right;
     uint32_t n, half, bytes;
+    uint32_t i;
 
     find_log_item(lt, key, &pos);
 
@@ -338,13 +350,13 @@ static NTSTATUS add_log_item(device_extension* Vcb, log_tree* lt, const struct b
 
     InsertHeadList(&pos.leaf->list_entry, &right->list_entry);
 
-    for (uint32_t i = half; i < n; i++) {
+    for (i = half; i < n; i++) {
         struct btrfs_item* item = &leaf_items(pos.leaf)[i];
 
         insert_log_item(Vcb, right, i - half, &item->key, item_data(pos.leaf, i), item->size);
     }
 
-    for (uint32_t i = n; i > half; i--) {
+    for (i = n; i > half; i--) {
         delete_log_item(Vcb, pos.leaf, i - 1);
     }
 
@@ -389,9 +401,13 @@ static bool drop_log_item(device_extension* Vcb, log_pos* pos) {
 
 // Removes everything the log has for a file, except for its checksums, which are harmless.
 static void remove_logged_file(device_extension* Vcb, log_tree* lt, uint64_t inode) {
-    const struct btrfs_key key = { inode, 0, 0 };
+    struct btrfs_key key;
     log_pos pos;
     bool more;
+
+    key.objectid = inode;
+    key.type = 0;
+    key.offset = 0;
 
     find_log_item(lt, &key, &pos);
     more = at_log_item(&pos);
@@ -405,8 +421,12 @@ static void remove_logged_file(device_extension* Vcb, log_tree* lt, uint64_t ino
 // range gets extended. The log has to match what the file has now, so any extents that have since been split
 // or truncated have to be logged again.
 static void remove_logged_extents(device_extension* Vcb, log_tree* lt, uint64_t inode, uint64_t* start, uint64_t* end) {
-    const struct btrfs_key key = { inode, BTRFS_EXTENT_DATA_KEY, 0 };
+    struct btrfs_key key;
     bool again;
+
+    key.objectid = inode;
+    key.type = BTRFS_EXTENT_DATA_KEY;
+    key.offset = 0;
 
     do {
         log_pos pos;
@@ -447,7 +467,7 @@ static void remove_logged_extents(device_extension* Vcb, log_tree* lt, uint64_t 
 // Checksums belong to an address on disk, which won't be written again before the next commit. So any already
 // in the log are still correct, and we only have to add the others.
 static NTSTATUS log_checksums(device_extension* Vcb, log_tree* lt, uint64_t address, uint64_t sectors, const uint8_t* csum) {
-    const uint64_t most = min(MAX_LOG_CSUM_ITEM, body_size(Vcb) / 4) / Vcb->csum_size;
+    uint64_t most = min(MAX_LOG_CSUM_ITEM, body_size(Vcb) / 4) / Vcb->csum_size;
 
     while (sectors > 0) {
         struct btrfs_key key = { BTRFS_EXTENT_CSUM_OBJECTID, BTRFS_EXTENT_CSUM_KEY, address };
@@ -498,8 +518,12 @@ static NTSTATUS log_checksums(device_extension* Vcb, log_tree* lt, uint64_t addr
 
 // Logs an explicit hole, so that replaying the log removes whatever the last commit has there.
 static NTSTATUS log_hole(device_extension* Vcb, log_tree* lt, uint64_t inode, uint64_t start, uint64_t end) {
-    const struct btrfs_key key = { inode, BTRFS_EXTENT_DATA_KEY, start };
+    struct btrfs_key key;
     struct btrfs_file_extent_item ed;
+
+    key.objectid = inode;
+    key.type = BTRFS_EXTENT_DATA_KEY;
+    key.offset = start;
 
     RtlZeroMemory(&ed, sizeof(ed));
     ed.generation = Vcb->superblock.generation;
@@ -514,6 +538,7 @@ static NTSTATUS log_range(log_tree* lt, fcb* fcb, uint64_t start, uint64_t end) 
     device_extension* Vcb = fcb->Vcb;
     uint64_t file_end = sector_align(fcb->inode_item.size, Vcb->superblock.sectorsize), done;
     NTSTATUS Status;
+    LIST_ENTRY* le;
 
     end = min(end, file_end);
 
@@ -529,23 +554,30 @@ static NTSTATUS log_range(log_tree* lt, fcb* fcb, uint64_t start, uint64_t end) 
         old_start = start;
         old_end = end;
 
-        for (LIST_ENTRY* le = first_extent_for(fcb, start); le != &fcb->extents; le = le->Flink) {
+        le = first_extent_for(fcb, start);
+        while (le != &fcb->extents) {
             extent* ext = CONTAINING_RECORD(le, extent, list_entry);
             uint64_t ext_end;
 
-            if (ext->ignore)
+            if (ext->ignore) {
+                le = le->Flink;
                 continue;
+            }
 
             if (ext->offset >= end)
                 break;
 
             ext_end = ext->offset + extent_item_length(&ext->extent_data);
 
-            if (ext_end <= start)
+            if (ext_end <= start) {
+                le = le->Flink;
                 continue;
+            }
 
             start = min(start, ext->offset);
             end = max(end, ext_end);
+
+            le = le->Flink;
         }
 
         if (start == old_start && end == old_end)
@@ -554,19 +586,26 @@ static NTSTATUS log_range(log_tree* lt, fcb* fcb, uint64_t start, uint64_t end) 
 
     done = start;
 
-    for (LIST_ENTRY* le = first_extent_for(fcb, start); le != &fcb->extents; le = le->Flink) {
+    le = first_extent_for(fcb, start);
+    while (le != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
         struct btrfs_file_extent_item* ed = &ext->extent_data;
         struct btrfs_key key;
 
-        if (ext->ignore || ext->offset + extent_item_length(ed) <= start)
+        if (ext->ignore || ext->offset + extent_item_length(ed) <= start) {
+            le = le->Flink;
             continue;
+        }
 
         if (ext->offset >= end)
             break;
 
         if (ed->type == BTRFS_FILE_EXTENT_INLINE && fcb->created && ext->offset == 0) { // nothing else in the file in this case
-            const struct btrfs_key inline_key = { fcb->inode, BTRFS_EXTENT_DATA_KEY, 0 };
+            struct btrfs_key inline_key;
+
+            inline_key.objectid = fcb->inode;
+            inline_key.type = BTRFS_EXTENT_DATA_KEY;
+            inline_key.offset = 0;
 
             return add_log_item(Vcb, lt, &inline_key, ed, ext->datalen);
         }
@@ -604,6 +643,8 @@ static NTSTATUS log_range(log_tree* lt, fcb* fcb, uint64_t start, uint64_t end) 
             return Status;
 
         done = ext->offset + ed->num_bytes;
+
+        le = le->Flink;
     }
 
     if (done < end)
@@ -756,12 +797,16 @@ static NTSTATUS note_log_space(device_extension* Vcb, uint64_t address) {
 // Whether there's enough free metadata space that the log can't take away what the next commit needs.
 static bool room_for_log(device_extension* Vcb) {
     uint64_t left = 0;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
 
         if (c->chunk_item->type == Vcb->metadata_flags && !c->readonly && !c->reloc && !c->created)
             left += c->chunk_item->length - c->used;
+
+        le = le->Flink;
     }
 
     return left >= LOG_METADATA_LEFT + ((uint64_t)MAX_LOG_BLOCKS * 2 * Vcb->superblock.nodesize);
@@ -769,15 +814,19 @@ static bool room_for_log(device_extension* Vcb) {
 
 static NTSTATUS place_log_block(device_extension* Vcb, log_block* b) {
     NTSTATUS Status = STATUS_DISK_FULL;
+    LIST_ENTRY* le;
 
     ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
 
-    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
         uint64_t address;
 
-        if (c->chunk_item->type != Vcb->metadata_flags || c->readonly || c->reloc || c->created)
+        if (c->chunk_item->type != Vcb->metadata_flags || c->readonly || c->reloc || c->created) {
+            le = le->Flink;
             continue;
+        }
 
         acquire_chunk_lock(c, Vcb);
 
@@ -798,6 +847,8 @@ static NTSTATUS place_log_block(device_extension* Vcb, log_block* b) {
         }
 
         release_chunk_lock(c, Vcb);
+
+        le = le->Flink;
     }
 
     ExReleaseResourceLite(&Vcb->chunk_lock);
@@ -856,20 +907,26 @@ static NTSTATUS queue_log_tree(device_extension* Vcb, LIST_ENTRY* writes, log_tr
     struct btrfs_key_ptr* ptr;
     uint32_t n = 0;
     NTSTATUS Status;
+    LIST_ENTRY* le;
 
     *changed = false;
 
-    for (LIST_ENTRY* le = lt->leaves.Flink; le != &lt->leaves; le = le->Flink) {
+    le = lt->leaves.Flink;
+    while (le != &lt->leaves) {
         log_block* b = CONTAINING_RECORD(le, log_block, list_entry);
 
-        if (!b->dirty)
+        if (!b->dirty) {
+            le = le->Flink;
             continue;
+        }
 
         Status = queue_log_block(Vcb, writes, b, 0);
         if (!NT_SUCCESS(Status))
             return Status;
 
         *changed = true;
+
+        le = le->Flink;
     }
 
     if (!several) {
@@ -898,8 +955,11 @@ static NTSTATUS queue_log_tree(device_extension* Vcb, LIST_ENTRY* writes, log_tr
     // if an empty leaf has been removed, the others don't change but the count does
     ptr = (struct btrfs_key_ptr*)(lt->node->data + sizeof(struct btrfs_header));
 
-    for (LIST_ENTRY* le = lt->leaves.Flink; le != &lt->leaves; le = le->Flink) {
+    le = lt->leaves.Flink;
+    while (le != &lt->leaves) {
         n++;
+
+        le = le->Flink;
     }
 
     if (n != leaf_header(lt->node)->nritems)
@@ -914,13 +974,16 @@ static NTSTATUS queue_log_tree(device_extension* Vcb, LIST_ENTRY* writes, log_tr
     RtlZeroMemory(ptr, body_size(Vcb));
     leaf_header(lt->node)->nritems = n;
 
-    for (LIST_ENTRY* le = lt->leaves.Flink; le != &lt->leaves; le = le->Flink) {
+    le = lt->leaves.Flink;
+    while (le != &lt->leaves) {
         log_block* b = CONTAINING_RECORD(le, log_block, list_entry);
 
         ptr->key = leaf_items(b)[0].key;
         ptr->blockptr = b->address;
         ptr->generation = Vcb->superblock.generation;
         ptr++;
+
+        le = le->Flink;
     }
 
     return queue_log_block(Vcb, writes, lt->node, 1);
@@ -930,6 +993,7 @@ static NTSTATUS queue_log_tree(device_extension* Vcb, LIST_ENTRY* writes, log_tr
 static NTSTATUS queue_log(device_extension* Vcb, LIST_ENTRY* writes) {
     log_block* top = Vcb->log.top;
     NTSTATUS Status;
+    LIST_ENTRY* le;
 
     if (!top) {
         top = Vcb->log.top = new_log_block(Vcb);
@@ -938,21 +1002,28 @@ static NTSTATUS queue_log(device_extension* Vcb, LIST_ENTRY* writes) {
             return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    for (LIST_ENTRY* le = Vcb->log.trees.Flink; le != &Vcb->log.trees; le = le->Flink) {
+    le = Vcb->log.trees.Flink;
+    while (le != &Vcb->log.trees) {
         log_tree* lt = CONTAINING_RECORD(le, log_tree, list_entry);
-        const struct btrfs_key key = { BTRFS_TREE_LOG_OBJECTID, BTRFS_ROOT_ITEM_KEY, lt->root };
+        struct btrfs_key key;
         struct btrfs_header* h = leaf_header(top);
         struct btrfs_root_item ri;
         log_block* root;
         bool changed;
         uint32_t i;
 
+        key.objectid = BTRFS_TREE_LOG_OBJECTID;
+        key.type = BTRFS_ROOT_ITEM_KEY;
+        key.offset = lt->root;
+
         Status = queue_log_tree(Vcb, writes, lt, &root, &changed);
         if (!NT_SUCCESS(Status))
             return Status;
 
-        if (!changed)
+        if (!changed) {
+            le = le->Flink;
             continue;
+        }
 
         RtlZeroMemory(&ri, sizeof(ri));
         ri.inode.generation = 1;
@@ -974,6 +1045,8 @@ static NTSTATUS queue_log(device_extension* Vcb, LIST_ENTRY* writes) {
             return STATUS_INSUFFICIENT_RESOURCES;
 
         insert_log_item(Vcb, top, i, &key, &ri, sizeof(ri));
+
+        le = le->Flink;
     }
 
     return top->dirty ? queue_log_block(Vcb, writes, top, 0) : STATUS_SUCCESS;
@@ -986,12 +1059,16 @@ static void log_is_written(device_extension* Vcb) {
 
     for (le = Vcb->log.trees.Flink; le != &Vcb->log.trees; le = le->Flink) {
         log_tree* lt = CONTAINING_RECORD(le, log_tree, list_entry);
+        LIST_ENTRY* le2;
 
         if (lt->node)
             lt->node->dirty = false;
 
-        for (LIST_ENTRY* le2 = lt->leaves.Flink; le2 != &lt->leaves; le2 = le2->Flink) {
+        le2 = lt->leaves.Flink;
+        while (le2 != &lt->leaves) {
             CONTAINING_RECORD(le2, log_block, list_entry)->dirty = false;
+
+            le2 = le2->Flink;
         }
     }
 
@@ -1067,8 +1144,10 @@ static bool is_new_file(const file_ref* fileref) {
 // Whether the log can contain every name that has changed since the last commit.
 static bool can_log_names(device_extension* Vcb) {
     unsigned int num = 0;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = Vcb->dirty_filerefs.Flink; le != &Vcb->dirty_filerefs; le = le->Flink) {
+    le = Vcb->dirty_filerefs.Flink;
+    while (le != &Vcb->dirty_filerefs) {
         const file_ref* fileref = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
 
         if (++num > MAX_LOG_NAMES)
@@ -1077,6 +1156,8 @@ static bool can_log_names(device_extension* Vcb) {
         // a file that was created and deleted again has never been on disk
         if (!(fileref->created && fileref->deleted) && !is_new_file(fileref))
             return false;
+
+        le = le->Flink;
     }
 
     return true;
@@ -1084,6 +1165,8 @@ static bool can_log_names(device_extension* Vcb) {
 
 // Whether what we'd log contains everything that a program could rely on after a commit.
 static bool can_log(device_extension* Vcb, fcb* fcb) {
+    LIST_ENTRY* le;
+
     if (!Vcb->log.possible || Vcb->log.broken || Vcb->options.no_log || Vcb->balance.thread)
         return false;
 
@@ -1097,22 +1180,29 @@ static bool can_log(device_extension* Vcb, fcb* fcb) {
     if (!IsListEmpty(&Vcb->drop_roots) || !can_log_names(Vcb))
         return false;
 
-    for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices; le = le->Flink) {
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
         if (dev->devobj && !dev->readonly && !dev->committed)
             return false;
+
+        le = le->Flink;
     }
 
     return true;
 }
 
 static NTSTATUS log_xattr(log_tree* lt, const fcb* fcb, const char* name, uint16_t name_len, const void* value, uint32_t value_len) {
-    const struct btrfs_key key = { fcb->inode, BTRFS_XATTR_ITEM_KEY, calc_crc32c(0xfffffffe, (uint8_t*)name, name_len) };
+    struct btrfs_key key;
     uint32_t size = (uint32_t)sizeof(struct btrfs_dir_item) + name_len + value_len;
     struct btrfs_dir_item* di;
     NTSTATUS Status;
     log_pos pos;
+
+    key.objectid = fcb->inode;
+    key.type = BTRFS_XATTR_ITEM_KEY;
+    key.offset = calc_crc32c(0xfffffffe, (uint8_t*)name, name_len);
 
     find_log_item(lt, &key, &pos);
 
@@ -1141,6 +1231,7 @@ static NTSTATUS log_xattr(log_tree* lt, const fcb* fcb, const char* name, uint16
 // Logs what a commit would store in addition to the file's data, i.e. permissions, attributes and so on.
 static NTSTATUS log_xattrs(log_tree* lt, const fcb* fcb) {
     NTSTATUS Status = STATUS_SUCCESS;
+    LIST_ENTRY* le;
 
     if (fcb->sd_dirty && !fcb->sd_deleted)
         Status = log_xattr(lt, fcb, EA_NTACL, sizeof(EA_NTACL) - 1, fcb->sd, RtlLengthSecurityDescriptor(fcb->sd));
@@ -1163,11 +1254,14 @@ static NTSTATUS log_xattrs(log_tree* lt, const fcb* fcb) {
         Status = log_xattr(lt, fcb, EA_PROP_COMPRESSION, sizeof(EA_PROP_COMPRESSION) - 1, method, (uint32_t)strlen(method));
     }
 
-    for (LIST_ENTRY* le = fcb->xattrs.Flink; le != &fcb->xattrs && NT_SUCCESS(Status); le = le->Flink) {
+    le = fcb->xattrs.Flink;
+    while (le != &fcb->xattrs && NT_SUCCESS(Status)) {
         const xattr* xa = CONTAINING_RECORD(le, xattr, list_entry);
 
         if (xa->dirty && xa->valuelen > 0)
             Status = log_xattr(lt, fcb, xa->data, xa->namelen, &xa->data[xa->namelen], xa->valuelen);
+
+        le = le->Flink;
     }
 
     return Status;
@@ -1176,12 +1270,20 @@ static NTSTATUS log_xattrs(log_tree* lt, const fcb* fcb) {
 // Logs a new file in its current state, replacing anything already in the log for it.
 static NTSTATUS log_new_file(log_tree* lt, const file_ref* fileref) {
     const ANSI_STRING* name = &fileref->dc->utf8;
-    const uint32_t ref_size = (uint32_t)sizeof(struct btrfs_inode_ref) + name->Length;
+    uint32_t ref_size = (uint32_t)sizeof(struct btrfs_inode_ref) + name->Length;
     fcb* fcb = fileref->fcb;
-    const struct btrfs_key inode_key = { fcb->inode, BTRFS_INODE_ITEM_KEY, 0 };
-    const struct btrfs_key ref_key = { fcb->inode, BTRFS_INODE_REF_KEY, fileref->parent->fcb->inode };
+    struct btrfs_key inode_key;
+    struct btrfs_key ref_key;
     struct btrfs_inode_ref* ref;
     NTSTATUS Status;
+
+    ref_key.objectid = fcb->inode;
+    ref_key.type = BTRFS_INODE_REF_KEY;
+    ref_key.offset = fileref->parent->fcb->inode;
+
+    inode_key.objectid = fcb->inode;
+    inode_key.type = BTRFS_INODE_ITEM_KEY;
+    inode_key.offset = 0;
 
     if (fcb->logged)
         remove_logged_file(fcb->Vcb, lt, fcb->inode);
@@ -1219,14 +1321,19 @@ static NTSTATUS log_new_file(log_tree* lt, const file_ref* fileref) {
 
 // Makes sure that the log has all new files, and none that no longer exist.
 static NTSTATUS log_names(device_extension* Vcb, bool* changed) {
-    for (LIST_ENTRY* le = Vcb->dirty_filerefs.Flink; le != &Vcb->dirty_filerefs; le = le->Flink) {
+    LIST_ENTRY* le;
+
+    le = Vcb->dirty_filerefs.Flink;
+    while (le != &Vcb->dirty_filerefs) {
         file_ref* fileref = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
         fcb* fcb = fileref->fcb;
         NTSTATUS Status = STATUS_SUCCESS;
         log_tree* lt;
 
-        if (fileref->deleted ? !(fcb->logged && fcb->deleted) : fcb->logged && !fcb->log_full)
+        if (fileref->deleted ? !(fcb->logged && fcb->deleted) : fcb->logged && !fcb->log_full) {
+            le = le->Flink;
             continue;
+        }
 
         lt = get_log_tree(Vcb, fcb->subvol->id);
         if (!lt)
@@ -1246,22 +1353,29 @@ static NTSTATUS log_names(device_extension* Vcb, bool* changed) {
             return Status;
 
         *changed = true;
+
+        le = le->Flink;
     }
 
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS log_file(device_extension* Vcb, fcb* fcb) {
-    const struct btrfs_key key = { fcb->inode, BTRFS_INODE_ITEM_KEY, 0 };
+    struct btrfs_key key;
     log_tree* lt = get_log_tree(Vcb, fcb->subvol->id);
     NTSTATUS Status;
+    uint32_t i;
+
+    key.objectid = fcb->inode;
+    key.type = BTRFS_INODE_ITEM_KEY;
+    key.offset = 0;
 
     if (!lt)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     Status = add_log_item(Vcb, lt, &key, &fcb->inode_item, sizeof(struct btrfs_inode_item));
 
-    for (uint32_t i = 0; i < fcb->log_ranges.num && NT_SUCCESS(Status); i++) {
+    for (i = 0; i < fcb->log_ranges.num && NT_SUCCESS(Status); i++) {
         Status = log_range(lt, fcb, fcb->log_ranges.range[i].start, fcb->log_ranges.range[i].end);
     }
 
@@ -1270,11 +1384,16 @@ static NTSTATUS log_file(device_extension* Vcb, fcb* fcb) {
 
 // Linux never has an empty tree in its log.
 static bool has_empty_tree(device_extension* Vcb) {
-    for (LIST_ENTRY* le = Vcb->log.trees.Flink; le != &Vcb->log.trees; le = le->Flink) {
+    LIST_ENTRY* le;
+
+    le = Vcb->log.trees.Flink;
+    while (le != &Vcb->log.trees) {
         const log_tree* lt = CONTAINING_RECORD(le, log_tree, list_entry);
 
         if (leaf_header(CONTAINING_RECORD(lt->leaves.Flink, log_block, list_entry))->nritems == 0)
             return true;
+
+        le = le->Flink;
     }
 
     return false;
@@ -1429,6 +1548,7 @@ static NTSTATUS read_log_tree(device_extension* Vcb, uint64_t address, root* sub
     traverse_ptr tp;
     NTSTATUS Status;
     bool end = false;
+    LIST_ENTRY* le;
 
     if (!r)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1448,17 +1568,22 @@ static NTSTATUS read_log_tree(device_extension* Vcb, uint64_t address, root* sub
     if (Status == STATUS_NOT_FOUND) // empty
         Status = STATUS_SUCCESS;
 
-    for (LIST_ENTRY* le = Vcb->trees.Flink; le != &Vcb->trees && NT_SUCCESS(Status); le = le->Flink) {
+    le = Vcb->trees.Flink;
+    while (le != &Vcb->trees && NT_SUCCESS(Status)) {
         tree* t = CONTAINING_RECORD(le, tree, list_entry);
 
-        if (t->root != r)
+        if (t->root != r) {
+            le = le->Flink;
             continue;
+        }
 
         if (t->header.owner != BTRFS_TREE_LOG_OBJECTID) {
-            WARN("the block at %I64x isn't the log's\n", t->header.bytenr);
+            WARN("block at %I64x doesn't belong to the log\n", t->header.bytenr);
             Status = STATUS_NOT_SUPPORTED;
         } else
             Status = add_replay_extent(&rp->blocks, t->header.bytenr, Vcb->superblock.nodesize, NULL, 0, NULL);
+
+        le = le->Flink;
     }
 
     free_trees_root(Vcb, r);
@@ -1470,11 +1595,16 @@ static NTSTATUS read_log_tree(device_extension* Vcb, uint64_t address, root* sub
 }
 
 static root* find_root(device_extension* Vcb, uint64_t id) {
-    for (LIST_ENTRY* le = Vcb->roots.Flink; le != &Vcb->roots; le = le->Flink) {
+    LIST_ENTRY* le;
+
+    le = Vcb->roots.Flink;
+    while (le != &Vcb->roots) {
         root* r = CONTAINING_RECORD(le, root, list_entry);
 
         if (r->id == id)
             return r;
+
+        le = le->Flink;
     }
 
     return NULL;
@@ -1483,12 +1613,14 @@ static root* find_root(device_extension* Vcb, uint64_t id) {
 static NTSTATUS read_log(device_extension* Vcb, replay* rp, PIRP Irp) {
     LIST_ENTRY trees;
     NTSTATUS Status;
+    LIST_ENTRY* le;
 
     InitializeListHead(&trees);
 
     Status = read_log_tree(Vcb, Vcb->superblock.log_root, NULL, &trees, rp, Irp);
 
-    for (LIST_ENTRY* le = trees.Flink; le != &trees && NT_SUCCESS(Status); le = le->Flink) {
+    le = trees.Flink;
+    while (le != &trees && NT_SUCCESS(Status)) {
         replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
         root* subvol;
 
@@ -1502,12 +1634,14 @@ static NTSTATUS read_log(device_extension* Vcb, replay* rp, PIRP Irp) {
         subvol = find_root(Vcb, ri->key.offset);
 
         if (!subvol) {
-            WARN("the log has changes to subvolume %I64x, which isn't there\n", ri->key.offset);
+            WARN("log has changes to subvolume %I64x, which doesn't exist\n", ri->key.offset);
             Status = STATUS_NOT_SUPPORTED;
             break;
         }
 
         Status = read_log_tree(Vcb, ((struct btrfs_root_item*)ri->data)->bytenr, subvol, &rp->items, rp, Irp);
+
+        le = le->Flink;
     }
 
     free_replay_list(&trees);
@@ -1540,9 +1674,13 @@ static bool is_free_space(chunk* c, uint64_t address, uint64_t length) {
 // Works out whether an extent in the log is one that the last commit already has, or free space, in which
 // case we allocate it here so that nothing else can. If it's neither, the log doesn't belong to this volume.
 static NTSTATUS claim_replay_extent(device_extension* Vcb, replay_extent* re, bool data, PIRP Irp) {
-    const struct btrfs_key key = { re->address, BTRFS_EXTENT_ITEM_KEY, re->length };
+    struct btrfs_key key;
     tree_data* td = NULL;
     NTSTATUS Status = STATUS_SUCCESS;
+
+    key.objectid = re->address;
+    key.type = BTRFS_EXTENT_ITEM_KEY;
+    key.offset = re->length;
 
     re->c = get_chunk_from_address(Vcb, re->address);
 
@@ -1569,7 +1707,7 @@ static NTSTATUS claim_replay_extent(device_extension* Vcb, replay_extent* re, bo
 
     if (NT_SUCCESS(Status)) {
         if (!is_free_space(re->c, re->address, re->length)) {
-            WARN("the log has %I64x bytes at %I64x, which aren't free\n", re->length, re->address);
+            WARN("log uses %I64x bytes at %I64x, which aren't free\n", re->length, re->address);
             Status = STATUS_NOT_SUPPORTED;
         } else
             Status = space_list_subtract(re->c, re->address, re->length, NULL);
@@ -1584,11 +1722,16 @@ static NTSTATUS claim_replay_extent(device_extension* Vcb, replay_extent* re, bo
 }
 
 static replay_extent* find_replay_extent(replay* rp, uint64_t address, uint64_t length) {
-    for (LIST_ENTRY* le = rp->extents.Flink; le != &rp->extents; le = le->Flink) {
+    LIST_ENTRY* le;
+
+    le = rp->extents.Flink;
+    while (le != &rp->extents) {
         replay_extent* re = CONTAINING_RECORD(le, replay_extent, list_entry);
 
         if (re->address == address && re->length == length)
             return re;
+
+        le = le->Flink;
     }
 
     return NULL;
@@ -1607,18 +1750,24 @@ static NTSTATUS get_replay_csums(device_extension* Vcb, replay* rp, uint64_t add
 
     while (have < sectors) {
         uint64_t at = address + (have << Vcb->sector_shift), n = 0;
+        LIST_ENTRY* le;
 
-        for (LIST_ENTRY* le = rp->csums.Flink; le != &rp->csums; le = le->Flink) {
+        le = rp->csums.Flink;
+        while (le != &rp->csums) {
             replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
             uint64_t num = ri->size / Vcb->csum_size, first;
 
-            if (ri->key.type != BTRFS_EXTENT_CSUM_KEY || ri->key.offset > at || ri->key.offset + (num << Vcb->sector_shift) <= at)
+            if (ri->key.type != BTRFS_EXTENT_CSUM_KEY || ri->key.offset > at || ri->key.offset + (num << Vcb->sector_shift) <= at) {
+                le = le->Flink;
                 continue;
+            }
 
             first = (at - ri->key.offset) >> Vcb->sector_shift;
             n = min(num - first, sectors - have);
             RtlCopyMemory(csum + (have * Vcb->csum_size), ri->data + (first * Vcb->csum_size), (SIZE_T)(n * Vcb->csum_size));
             break;
+
+            le = le->Flink;
         }
 
         if (n == 0) {
@@ -1665,11 +1814,16 @@ static bool has_name(const tree_data* td, const char* name, uint16_t name_len) {
 // name.
 static NTSTATUS check_new_name(device_extension* Vcb, replay* rp, const replay_item* ri, PIRP Irp) {
     const struct btrfs_inode_ref* ref = (const struct btrfs_inode_ref*)ri->data;
-    const struct btrfs_key folder = { ri->key.offset, BTRFS_INODE_ITEM_KEY, 0 };
+    struct btrfs_key folder;
     struct btrfs_key key = { ri->key.offset, BTRFS_DIR_INDEX_KEY, 0 };
     ULONG length;
     tree_data* td;
     NTSTATUS Status;
+    LIST_ENTRY* le;
+
+    folder.objectid = ri->key.offset;
+    folder.type = BTRFS_INODE_ITEM_KEY;
+    folder.offset = 0;
 
     if (ri->size <= sizeof(struct btrfs_inode_ref) || ref->name_len == 0 || ri->size != sizeof(struct btrfs_inode_ref) + ref->name_len ||
         ref->name_len > MAX_NAME_LEN || ref->index < 2 || !NT_SUCCESS(utf8_to_utf16(NULL, 0, &length, (char*)&ref[1], ref->name_len)) ||
@@ -1702,13 +1856,16 @@ static NTSTATUS check_new_name(device_extension* Vcb, replay* rp, const replay_i
     if (td && has_name(td, (const char*)&ref[1], ref->name_len))
         return STATUS_NOT_SUPPORTED;
 
-    for (LIST_ENTRY* le = rp->items.Flink; le != &ri->list_entry; le = le->Flink) {
+    le = rp->items.Flink;
+    while (le != &ri->list_entry) {
         const replay_item* ri2 = CONTAINING_RECORD(le, replay_item, list_entry);
         const struct btrfs_inode_ref* ref2 = (const struct btrfs_inode_ref*)ri2->data;
 
         if (ri2->key.type == BTRFS_INODE_REF_KEY && ri2->subvol == ri->subvol && ri2->key.offset == ri->key.offset &&
             (ref2->index == ref->index || (ref2->name_len == ref->name_len && RtlCompareMemory(&ref2[1], &ref[1], ref->name_len) == ref->name_len)))
             return STATUS_NOT_SUPPORTED;
+
+        le = le->Flink;
     }
 
     return STATUS_SUCCESS;
@@ -1749,7 +1906,7 @@ static NTSTATUS check_logged_inode(device_extension* Vcb, replay_item* ri, PIRP 
 
 static NTSTATUS check_logged_extent(device_extension* Vcb, replay* rp, replay_item* ri, const struct btrfs_inode_item* ii, uint64_t from) {
     const struct btrfs_file_extent_item* ed = (const struct btrfs_file_extent_item*)ri->data;
-    const uint32_t mask = Vcb->superblock.sectorsize - 1;
+    uint32_t mask = Vcb->superblock.sectorsize - 1;
     uint64_t in_extent;
     replay_extent* re;
     NTSTATUS Status;
@@ -1797,8 +1954,10 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
     replay_item* inode = NULL;
     uint64_t from = 0;
     unsigned int names = 0;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = rp->items.Flink; le != &rp->items; le = le->Flink) {
+    le = rp->items.Flink;
+    while (le != &rp->items) {
         replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
         NTSTATUS Status;
 
@@ -1842,6 +2001,8 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
                  ri->subvol->id, Status);
             return Status;
         }
+
+        le = le->Flink;
     }
 
     return inode && inode->new_file && names != 1 ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
@@ -1851,8 +2012,10 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
 static NTSTATUS claim_log(device_extension* Vcb, replay* rp, PIRP Irp) {
     replay_item* inode = NULL;
     NTSTATUS Status;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = rp->blocks.Flink; le != &rp->blocks; le = le->Flink) {
+    le = rp->blocks.Flink;
+    while (le != &rp->blocks) {
         replay_extent* re = CONTAINING_RECORD(le, replay_extent, list_entry);
 
         Status = claim_replay_extent(Vcb, re, false, Irp);
@@ -1862,15 +2025,21 @@ static NTSTATUS claim_log(device_extension* Vcb, replay* rp, PIRP Irp) {
         Status = note_log_space(Vcb, re->address);
         if (!NT_SUCCESS(Status))
             return Status;
+
+        le = le->Flink;
     }
 
-    for (LIST_ENTRY* le = rp->extents.Flink; le != &rp->extents; le = le->Flink) {
+    le = rp->extents.Flink;
+    while (le != &rp->extents) {
         Status = claim_replay_extent(Vcb, CONTAINING_RECORD(le, replay_extent, list_entry), true, Irp);
         if (!NT_SUCCESS(Status))
             return Status;
+
+        le = le->Flink;
     }
 
-    for (LIST_ENTRY* le = rp->items.Flink; le != &rp->items; le = le->Flink) {
+    le = rp->items.Flink;
+    while (le != &rp->items) {
         replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
         struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)ri->data;
         bool plain, found;
@@ -1880,8 +2049,10 @@ static NTSTATUS claim_log(device_extension* Vcb, replay* rp, PIRP Irp) {
             inode = ri;
 
         if (ri->key.type != BTRFS_EXTENT_DATA_KEY || !data_has_csums((struct btrfs_inode_item*)inode->data, ed) ||
-            find_replay_extent(rp, ed->disk_bytenr, ed->disk_num_bytes)->known)
+            find_replay_extent(rp, ed->disk_bytenr, ed->disk_num_bytes)->known) {
+            le = le->Flink;
             continue;
+        }
 
         plain = ed->compression == BTRFS_COMPRESS_NONE;
 
@@ -1891,11 +2062,13 @@ static NTSTATUS claim_log(device_extension* Vcb, replay* rp, PIRP Irp) {
             return Status;
 
         if (!found) {
-            WARN("the log has no checksums for %I64x\n", ed->disk_bytenr);
+            WARN("log has no checksums for %I64x\n", ed->disk_bytenr);
             return STATUS_NOT_SUPPORTED;
         }
 
         ExFreePool(csum);
+
+        le = le->Flink;
     }
 
     return STATUS_SUCCESS;
@@ -1965,14 +2138,18 @@ static NTSTATUS insert_copy(device_extension* Vcb, root* r, uint64_t inode, uint
 // Adds a new file's name to its directory in the tree.
 static NTSTATUS replay_name_items(device_extension* Vcb, const replay_item* ri, PIRP Irp) {
     const struct btrfs_inode_ref* ref = (const struct btrfs_inode_ref*)ri->data;
-    const struct btrfs_key key = { ri->key.offset, BTRFS_DIR_ITEM_KEY, calc_crc32c(0xfffffffe, (uint8_t*)&ref[1], ref->name_len) };
-    const uint32_t size = (uint32_t)sizeof(struct btrfs_dir_item) + ref->name_len;
+    struct btrfs_key key;
+    uint32_t size = (uint32_t)sizeof(struct btrfs_dir_item) + ref->name_len;
     uint32_t before = 0;
     struct btrfs_dir_item* di;
     uint8_t* data;
     traverse_ptr tp;
     NTSTATUS Status;
     bool same_hash;
+
+    key.objectid = ri->key.offset;
+    key.type = BTRFS_DIR_ITEM_KEY;
+    key.offset = calc_crc32c(0xfffffffe, (uint8_t*)&ref[1], ref->name_len);
 
     Status = find_item(Vcb, ri->subvol, &tp, &key, false, Irp);
     if (!NT_SUCCESS(Status))
@@ -2093,29 +2270,35 @@ end:
 static NTSTATUS replay_new_file(device_extension* Vcb, replay* rp, replay_item* inode, PIRP Irp) {
     root* r = inode->subvol;
     NTSTATUS Status;
+    LIST_ENTRY* le;
 
     if ((uint64_t)r->lastinode < inode->key.objectid)
         r->lastinode = inode->key.objectid;
 
     Status = insert_copy(Vcb, r, inode->key.objectid, BTRFS_INODE_ITEM_KEY, 0, inode->data, inode->size, Irp);
 
-    for (LIST_ENTRY* le = inode->list_entry.Flink; le != &rp->items && NT_SUCCESS(Status); le = le->Flink) {
+    le = inode->list_entry.Flink;
+    while (le != &rp->items && NT_SUCCESS(Status)) {
         replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
 
         if (ri->key.type == BTRFS_INODE_ITEM_KEY)
             break;
 
-        if (ri->key.type == BTRFS_EXTENT_DATA_KEY && ((struct btrfs_file_extent_item*)ri->data)->type != BTRFS_FILE_EXTENT_INLINE)
+        if (ri->key.type == BTRFS_EXTENT_DATA_KEY && ((struct btrfs_file_extent_item*)ri->data)->type != BTRFS_FILE_EXTENT_INLINE) {
+            le = le->Flink;
             continue;
+        }
 
         Status = insert_copy(Vcb, r, ri->key.objectid, ri->key.type, ri->key.offset, ri->data, ri->size, Irp);
 
         if (NT_SUCCESS(Status) && ri->key.type == BTRFS_INODE_REF_KEY)
             Status = replay_name(Vcb, ri, Irp);
+
+        le = le->Flink;
     }
 
     if (!NT_SUCCESS(Status))
-        ERR("the new file %I64x couldn't be made (%08lx)\n", inode->key.objectid, Status);
+        ERR("could not create new file %I64x (%08lx)\n", inode->key.objectid, Status);
 
     return Status;
 }
@@ -2124,6 +2307,7 @@ static NTSTATUS replay_file(device_extension* Vcb, replay* rp, replay_item* inod
     const struct btrfs_inode_item* ii = (const struct btrfs_inode_item*)inode->data;
     NTSTATUS Status;
     fcb* fcb;
+    LIST_ENTRY* le;
 
     ExAcquireResourceExclusiveLite(&Vcb->fcb_lock, true);
     Status = open_fcb(Vcb, inode->subvol, inode->key.objectid, BTRFS_FT_REG_FILE, NULL, false, NULL, &fcb, PagedPool, Irp);
@@ -2136,18 +2320,23 @@ static NTSTATUS replay_file(device_extension* Vcb, replay* rp, replay_item* inod
 
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    for (LIST_ENTRY* le = inode->list_entry.Flink; le != &rp->items; le = le->Flink) {
+    le = inode->list_entry.Flink;
+    while (le != &rp->items) {
         replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
 
         if (ri->key.type == BTRFS_INODE_ITEM_KEY)
             break;
 
-        if (ri->key.type != BTRFS_EXTENT_DATA_KEY || ((struct btrfs_file_extent_item*)ri->data)->type == BTRFS_FILE_EXTENT_INLINE)
+        if (ri->key.type != BTRFS_EXTENT_DATA_KEY || ((struct btrfs_file_extent_item*)ri->data)->type == BTRFS_FILE_EXTENT_INLINE) {
+            le = le->Flink;
             continue;
+        }
 
         Status = replay_extent_item(Vcb, rp, fcb, ri, ii, Irp);
         if (!NT_SUCCESS(Status))
             break;
+
+        le = le->Flink;
     }
 
     if (NT_SUCCESS(Status)) {
@@ -2156,11 +2345,14 @@ static NTSTATUS replay_file(device_extension* Vcb, replay* rp, replay_item* inod
         fcb->inode_item = *ii;
 
         // calculate this again, as Linux doesn't update it when logging
-        for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        le = fcb->extents.Flink;
+        while (le != &fcb->extents) {
             extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
             if (!ext->ignore && (ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE || ext->extent_data.disk_num_bytes != 0))
                 nbytes += extent_item_length(&ext->extent_data);
+
+            le = le->Flink;
         }
 
         fcb->inode_item.nbytes = nbytes;
@@ -2198,28 +2390,35 @@ void replay_log(device_extension* Vcb, PIRP Irp) {
         Status = claim_log(Vcb, &rp, Irp);
 
     if (NT_SUCCESS(Status)) {
-        for (LIST_ENTRY* le = rp.items.Flink; le != &rp.items && NT_SUCCESS(Status); le = le->Flink) {
+        LIST_ENTRY* le;
+
+        le = rp.items.Flink;
+        while (le != &rp.items && NT_SUCCESS(Status)) {
             replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
 
-            if (ri->key.type != BTRFS_INODE_ITEM_KEY)
+            if (ri->key.type != BTRFS_INODE_ITEM_KEY) {
+                le = le->Flink;
                 continue;
+            }
 
             if (ri->new_file)
                 Status = replay_new_file(Vcb, &rp, ri, Irp);
 
             if (NT_SUCCESS(Status))
                 Status = replay_file(Vcb, &rp, ri, Irp);
+
+            le = le->Flink;
         }
 
         if (NT_SUCCESS(Status))
             Status = do_write(Vcb, Irp); // this makes the volume readonly if it fails
 
         if (NT_SUCCESS(Status))
-            WARN("took in the changes that were in the log\n");
+            WARN("replayed log\n");
         else
-            ERR("the changes in the log couldn't be made (%08lx)\n", Status);
+            ERR("could not replay log (%08lx)\n", Status);
     } else
-        WARN("mounting read-only because there's a log that only Linux can replay (%08lx)\n", Status);
+        WARN("mounting read-only as only Linux can replay the log (%08lx)\n", Status);
 
     if (!NT_SUCCESS(Status))
         Vcb->readonly = true;

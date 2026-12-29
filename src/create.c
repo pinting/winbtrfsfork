@@ -34,15 +34,16 @@ static const WCHAR datastring[] = L"::$DATA";
 // Whether a stream's name ends in :$DATA, ignoring case.
 bool ends_with_data_suffix(const UNICODE_STRING* name) {
     static const WCHAR suf[] = L":$DATA";
-    const ULONG len = (sizeof(suf) / sizeof(WCHAR)) - 1;
+    ULONG len = (sizeof(suf) / sizeof(WCHAR)) - 1;
     const WCHAR* end;
+    ULONG i;
 
     if (name->Length < len * sizeof(WCHAR))
         return false;
 
     end = &name->Buffer[(name->Length / sizeof(WCHAR)) - len];
 
-    for (ULONG i = 0; i < len; i++) {
+    for (i = 0; i < len; i++) {
         if ((end[i] >= 'a' && end[i] <= 'z' ? end[i] - 'a' + 'A' : end[i]) != suf[i])
             return false;
     }
@@ -233,15 +234,20 @@ NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uin
 
     if (dc) {
         if (dc->key.type == BTRFS_ROOT_ITEM_KEY) {
+            LIST_ENTRY* le;
+
             *subvol = NULL;
 
-            for (LIST_ENTRY* le = fcb->Vcb->roots.Flink; le != &fcb->Vcb->roots; le = le->Flink) {
+            le = fcb->Vcb->roots.Flink;
+            while (le != &fcb->Vcb->roots) {
                 root* r2 = CONTAINING_RECORD(le, root, list_entry);
 
                 if (r2->id == dc->key.objectid) {
                     *subvol = r2;
                     break;
                 }
+
+                le = le->Flink;
             }
 
             *inode = BTRFS_FIRST_FREE_OBJECTID;
@@ -714,17 +720,23 @@ static NTSTATUS load_hardlink(fcb* fcb, POOL_TYPE pooltype, uint64_t parent, uin
 static fcb* find_open_fcb(root* subvol, uint64_t inode, uint32_t hash) {
     LIST_ENTRY* list = fcb_hash_list(subvol, hash);
     fcb* deleted_fcb = NULL;
+    LIST_ENTRY* le;
 
-    for (LIST_ENTRY* le = list->Flink; le != list; le = le->Flink) {
+    le = list->Flink;
+    while (le != list) {
         fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_hash);
 
-        if (fcb->inode != inode || fcb->ads)
+        if (fcb->inode != inode || fcb->ads) {
+            le = le->Flink;
             continue;
+        }
 
         if (!fcb->deleted)
             return fcb;
 
         deleted_fcb = fcb;
+
+        le = le->Flink;
     }
 
     return deleted_fcb;
@@ -4686,7 +4698,7 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
 
             // a volume handle has no fileref, but we don't need one if the ID says which subvolume it's for
             if (!related && (id >> 40 == 0 || inode == 0)) {
-                WARN("short file ID %I64x says nothing without a related fileref\n", id);
+                WARN("short file ID %I64x given without a related fileref\n", id);
                 Status = STATUS_INVALID_PARAMETER;
                 goto exit;
             }
@@ -4696,14 +4708,19 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
             // the upper bits identify the subvolume (see make_file_id). If they're not set, use the subvolume
             // of the handle.
             if (id >> 40 != 0 && inode != 0) {
+                LIST_ENTRY* le;
+
                 subvol = NULL;
 
-                for (LIST_ENTRY* le = Vcb->roots.Flink; le != &Vcb->roots; le = le->Flink) {
+                le = Vcb->roots.Flink;
+                while (le != &Vcb->roots) {
                     root* r = CONTAINING_RECORD(le, root, list_entry);
 
                     if ((r->id == BTRFS_FS_TREE_OBJECTID || (r->id >= 0x100 && r->id < 0x8000000000000000)) &&
                         (r->id & 0xffffff) == id >> 40 && (!subvol || (related && r == related->fcb->subvol)))
                         subvol = r;
+
+                    le = le->Flink;
                 }
 
                 if (!subvol) {

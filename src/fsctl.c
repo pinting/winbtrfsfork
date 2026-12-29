@@ -2426,6 +2426,8 @@ void write_unwritten(device_extension* Vcb) {
     struct _fcb** fcbs;
 
     do {
+        ULONG i;
+
         count = num = 0;
         fcbs = NULL;
 
@@ -2460,7 +2462,7 @@ void write_unwritten(device_extension* Vcb) {
         release_fcb_lock(Vcb);
         ExReleaseResourceLite(&Vcb->tree_lock);
 
-        for (ULONG i = 0; i < num; i++) {
+        for (i = 0; i < num; i++) {
             NTSTATUS Status = STATUS_SUCCESS;
 
             ExAcquireFastMutex(fcbs[i]->Header.FastMutex);
@@ -3074,13 +3076,18 @@ static NTSTATUS is_device_part_of_mounted_btrfs_raid(PDEVICE_OBJECT devobj, PFIL
             ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
             if (Vcb->superblock.num_devices > 1) {
-                for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices; le = le->Flink) {
+                LIST_ENTRY* le;
+
+                le = Vcb->devices.Flink;
+                while (le != &Vcb->devices) {
                     device* dev = CONTAINING_RECORD(le, device, list_entry);
 
                     if (RtlCompareMemory(&dev->devitem.uuid, &devuuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
                         Status = STATUS_DEVICE_NOT_READY;
                         break;
                     }
+
+                    le = le->Flink;
                 }
             }
 
@@ -4208,12 +4215,16 @@ static NTSTATUS check_inode_used(_In_ _Requires_exclusive_lock_held_(_Curr_->tre
     traverse_ptr tp;
     NTSTATUS Status;
     LIST_ENTRY* list;
+                                     LIST_ENTRY* le;
 
     list = fcb_hash_list(subvol, hash);
 
-    for (LIST_ENTRY* le = list->Flink; le != list; le = le->Flink) {
+    le = list->Flink;
+    while (le != list) {
         if (CONTAINING_RECORD(le, struct _fcb, list_entry_hash)->inode == inode)
             return STATUS_SUCCESS;
+
+        le = le->Flink;
     }
 
     searchkey.objectid = inode;
@@ -5201,6 +5212,7 @@ static NTSTATUS get_subvols(device_extension* Vcb, void* data, ULONG length, PIR
     uint8_t* pos = data;
     btrfs_subvol* last = NULL;
     UNICODE_STRING us;
+    LIST_ENTRY* le;
 
     // this would reveal the paths of subvolumes in directories that the user can't open
     if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), Irp->RequestorMode))
@@ -5223,21 +5235,26 @@ static NTSTATUS get_subvols(device_extension* Vcb, void* data, ULONG length, PIR
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
-    for (LIST_ENTRY* le = Vcb->roots.Flink; le != &Vcb->roots; le = le->Flink) {
+    le = Vcb->roots.Flink;
+    while (le != &Vcb->roots) {
         root* r = CONTAINING_RECORD(le, root, list_entry);
         btrfs_subvol bs;
         ULONG entry_len;
 
         // no references means that Linux hasn't finished deleting it
-        if (r->id < 0x100 || r->id >= 0x8000000000000000 || r->root_item.refs == 0)
+        if (r->id < 0x100 || r->id >= 0x8000000000000000 || r->root_item.refs == 0) {
+            le = le->Flink;
             continue;
+        }
 
         RtlZeroMemory(&bs, sizeof(bs));
 
         bs.Status = get_subvol_path(Vcb, r, &us, &bs.parent, Irp);
 
-        if (bs.Status == STATUS_OBJECT_NAME_NOT_FOUND) // deleted
+        if (bs.Status == STATUS_OBJECT_NAME_NOT_FOUND) { // deleted
+            le = le->Flink;
             continue;
+        }
 
         if (bs.Status == STATUS_INSUFFICIENT_RESOURCES) {
             Status = bs.Status;
@@ -5273,6 +5290,8 @@ static NTSTATUS get_subvols(device_extension* Vcb, void* data, ULONG length, PIR
 
         pos += entry_len;
         length -= entry_len;
+
+        le = le->Flink;
     }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
@@ -5998,7 +6017,7 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
 
     Status = check_output_buffer(Irp, type, IrpSp->Parameters.FileSystemControl.OutputBufferLength);
     if (!NT_SUCCESS(Status)) {
-        WARN("there is no output buffer for fsctl %x (%08lx)\n", type, Status);
+        WARN("no output buffer for fsctl %x (%08lx)\n", type, Status);
         return Status;
     }
 

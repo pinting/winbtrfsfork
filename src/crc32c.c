@@ -86,9 +86,12 @@ static uint32_t behind_part[4][256];
 
 void init_crc32c_parallel(void) {
     static uint8_t zeros[PART_SIZE];
+    unsigned int i;
 
-    for (unsigned int i = 0; i < 4; i++) {
-        for (uint32_t j = 0; j < 256; j++) {
+    for (i = 0; i < 4; i++) {
+        uint32_t j;
+
+        for (j = 0; j < 256; j++) {
             behind_part[i][j] = calc_crc32c_hw(j << (i * 8), zeros, PART_SIZE);
         }
     }
@@ -108,8 +111,9 @@ uint32_t __stdcall calc_crc32c_parallel(_In_ uint32_t seed, _In_reads_bytes_(msg
         const uint64_t* second = (const uint64_t*)(msg + PART_SIZE);
         const uint64_t* third = (const uint64_t*)(msg + (2 * PART_SIZE));
         uint64_t crc1 = seed, crc2 = 0, crc3 = 0;
+        unsigned int i;
 
-        for (unsigned int i = 0; i < PART_SIZE / sizeof(uint64_t); i++) {
+        for (i = 0; i < PART_SIZE / sizeof(uint64_t); i++) {
             crc1 = _mm_crc32_u64(crc1, first[i]);
             crc2 = _mm_crc32_u64(crc2, second[i]);
             crc3 = _mm_crc32_u64(crc3, third[i]);

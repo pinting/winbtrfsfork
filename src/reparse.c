@@ -772,7 +772,7 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
         Status = STATUS_NOT_A_REPARSE_POINT;
         goto end;
     } else if (!NT_SUCCESS(Status = check_reparse_owner(fcb, rdb, buflen, Irp))) {
-        WARN("the reparse point is another's (%08lx)\n", Status);
+        WARN("reparse point has a different owner (%08lx)\n", Status);
         goto end;
     } else if (reparse_point_is_data(fcb)) {
         LARGE_INTEGER time;

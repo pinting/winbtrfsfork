@@ -103,8 +103,9 @@ static bool hibernation_enabled() {
 bool can_hibernate() {
     power_capabilities caps;
     NTSTATUS Status;
+    unsigned int i;
 
-    for (unsigned int i = 0; ; i++) {
+    for (i = 0; ; i++) {
         RtlZeroMemory(&caps, sizeof(caps));
 
         Status = ZwPowerInformation(SystemPowerCapabilities, NULL, 0, &caps, sizeof(caps));
@@ -143,9 +144,10 @@ void end_mount() {
 
 static void dismount_all() {
     unsigned int num = 0;
+    unsigned int ms;
 
     // wait for those already in progress
-    for (unsigned int ms = 0; InterlockedCompareExchange(&mounts_running, 0, 0) != 0 && ms < MOUNT_TIMEOUT; ms += 10) {
+    for (ms = 0; InterlockedCompareExchange(&mounts_running, 0, 0) != 0 && ms < MOUNT_TIMEOUT; ms += 10) {
         sleep_ms(10);
     }
 
@@ -239,7 +241,7 @@ static void __stdcall power_state_changed(PVOID con, PVOID arg1, PVOID arg2) {
     timeout.QuadPart = -10000000 * (LONGLONG)DISMOUNT_TIMEOUT;
 
     if (KeWaitForSingleObject(&dismount_finished, Executive, KernelMode, false, &timeout) == STATUS_TIMEOUT)
-        ERR("the volumes aren't dismounted after %u seconds\n", DISMOUNT_TIMEOUT);
+        ERR("volumes still not dismounted after %u seconds\n", DISMOUNT_TIMEOUT);
 }
 
 NTSTATUS init_power() {

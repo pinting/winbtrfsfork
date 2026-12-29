@@ -1295,8 +1295,9 @@ static void next_free_range(free_range* r) {
     while (true) {
         space* s = NULL;
         unsigned int which = 0;
+        unsigned int i;
 
-        for (unsigned int i = 0; i < 2; i++) {
+        for (i = 0; i < 2; i++) {
             space* s2 = CONTAINING_RECORD(r->next[i], space, list_entry);
 
             if (r->next[i] != &r->lists[i]->list && (!s || s2->address < s->address)) {

@@ -21,8 +21,9 @@
 
 static void calc_csums(device_extension* Vcb, enum calc_thread_type type, uint8_t* data, uint32_t sectors, uint8_t* csum) {
     uint32_t sector_size = Vcb->superblock.sectorsize;
+    uint32_t i;
 
-    for (uint32_t i = 0; i < sectors; i++) {
+    for (i = 0; i < sectors; i++) {
         switch (type) {
             case calc_thread_crc32c:
                 *(uint32_t*)csum = ~calc_crc32c(0xffffffff, data, sector_size);

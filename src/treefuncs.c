@@ -1011,24 +1011,28 @@ static ULONG max_kept_leaves() {
 __attribute__((nonnull(1)))
 void trim_memory(device_extension* Vcb) {
     ULONG leaves = 0, max_leaves = max_kept_leaves();
+    LIST_ENTRY* le;
+    unsigned int round;
 
     if (Vcb->balance.thread || Vcb->rolled_back) {
         free_trees(Vcb);
         return;
     }
 
-    for (LIST_ENTRY* le = Vcb->trees.Flink; le != &Vcb->trees; le = le->Flink) {
+    le = Vcb->trees.Flink;
+    while (le != &Vcb->trees) {
         tree* t = CONTAINING_RECORD(le, tree, list_entry);
 
         t->uniqueness_determined = false; // this might be different for the next transaction
 
         if (t->header.level == 0)
             leaves++;
+
+        le = le->Flink;
     }
 
-    for (unsigned int round = 0; round < 2 && leaves > max_leaves; round++) {
-        LIST_ENTRY* le = Vcb->trees.Flink;
-
+    for (round = 0; round < 2 && leaves > max_leaves; round++) {
+        le = Vcb->trees.Flink;
         while (le != &Vcb->trees && leaves > max_leaves) {
             tree* t = CONTAINING_RECORD(le, tree, list_entry);
 

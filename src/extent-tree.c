@@ -100,7 +100,7 @@ NTSTATUS insert_data_ref(device_extension* Vcb, uint64_t address, struct btrfs_e
         return Status;
 
     if (found) {
-        ERR("extent %I64x has a reference by root %I64x, inode %I64x, offset %I64x already\n", address, edr->root,
+        ERR("extent %I64x already has a reference by root %I64x, inode %I64x, offset %I64x\n", address, edr->root,
             edr->objectid, edr->offset);
         return STATUS_INTERNAL_ERROR;
     }
@@ -3007,6 +3007,9 @@ static __inline LIST_ENTRY* changed_index_slot(chunk* c, uint64_t address) {
 // hundred thousand of these between commits, and searching the list for each one is slow, so index them by
 // address once there are many.
 void add_changed_extent(chunk* c, changed_extent* ce) {
+    unsigned int i;
+    LIST_ENTRY* le;
+
     InsertTailList(&c->changed_extents, &ce->list_entry);
     c->num_changed_extents++;
 
@@ -3022,14 +3025,17 @@ void add_changed_extent(chunk* c, changed_extent* ce) {
     if (!c->changed_index) // works without this, only slower
         return;
 
-    for (unsigned int i = 0; i < CHANGED_INDEX_SIZE; i++) {
+    for (i = 0; i < CHANGED_INDEX_SIZE; i++) {
         InitializeListHead(&c->changed_index[i]);
     }
 
-    for (LIST_ENTRY* le = c->changed_extents.Flink; le != &c->changed_extents; le = le->Flink) {
+    le = c->changed_extents.Flink;
+    while (le != &c->changed_extents) {
         changed_extent* ce2 = CONTAINING_RECORD(le, changed_extent, list_entry);
 
         InsertTailList(changed_index_slot(c, ce2->address), &ce2->index_entry);
+
+        le = le->Flink;
     }
 }
 

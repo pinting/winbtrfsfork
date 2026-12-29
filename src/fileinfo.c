@@ -755,11 +755,12 @@ static __inline LIST_ENTRY* dir_hash_list(fcb* fcb, uint32_t hash, bool uc) {
 
 static NTSTATUS new_dir_hash(fcb* fcb, uint32_t size) {
     LIST_ENTRY* lists = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY) * 2 * size, ALLOC_TAG);
+    uint32_t i;
 
     if (!lists)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    for (uint32_t i = 0; i < 2 * size; i++) {
+    for (i = 0; i < 2 * size; i++) {
         InitializeListHead(&lists[i]);
     }
 
@@ -784,12 +785,13 @@ NTSTATUS add_dir_hash(fcb* fcb) {
 static void grow_dir_hash(fcb* fcb) {
     LIST_ENTRY* old = fcb->dir_hash;
     uint32_t old_size = fcb->dir_hash_size;
+    uint32_t i;
 
     // if we're out of memory, the lists just get longer
     if (old_size >= 0x400000 || !NT_SUCCESS(new_dir_hash(fcb, old_size * 4)))
         return;
 
-    for (uint32_t i = 0; i < old_size; i++) {
+    for (i = 0; i < old_size; i++) {
         while (!IsListEmpty(&old[i])) {
             dir_child* dc = CONTAINING_RECORD(RemoveHeadList(&old[i]), dir_child, list_entry_hash);
 
@@ -809,34 +811,42 @@ static void grow_dir_hash(fcb* fcb) {
 // For a case-insensitive search, name has to be uppercase already. Called with dir_children_lock held.
 dir_child* find_dir_child(fcb* fcb, const UNICODE_STRING* name, uint32_t hash, bool case_sensitive) {
     LIST_ENTRY* list;
+    LIST_ENTRY* le;
 
     if (!fcb->dir_hash)
         return NULL;
 
     list = dir_hash_list(fcb, hash, !case_sensitive);
 
-    for (LIST_ENTRY* le = list->Flink; le != list; le = le->Flink) {
+    le = list->Flink;
+    while (le != list) {
         dir_child* dc;
         const UNICODE_STRING* dc_name;
 
         if (case_sensitive) {
             dc = CONTAINING_RECORD(le, dir_child, list_entry_hash);
 
-            if (dc->hash != hash)
+            if (dc->hash != hash) {
+                le = le->Flink;
                 continue;
+            }
 
             dc_name = &dc->name;
         } else {
             dc = CONTAINING_RECORD(le, dir_child, list_entry_hash_uc);
 
-            if (dc->hash_uc != hash)
+            if (dc->hash_uc != hash) {
+                le = le->Flink;
                 continue;
+            }
 
             dc_name = &dc->name_uc;
         }
 
         if (dc_name->Length == name->Length && RtlCompareMemory(dc_name->Buffer, name->Buffer, name->Length) == name->Length)
             return dc;
+
+        le = le->Flink;
     }
 
     return NULL;
@@ -948,9 +958,11 @@ static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb
 // them until the next commit.
 
 void init_fcb_lists(root* r) {
+    unsigned int i;
+
     InitializeListHead(&r->fcbs);
 
-    for (unsigned int i = 0; i < FIRST_FCB_HASH_SIZE; i++) {
+    for (i = 0; i < FIRST_FCB_HASH_SIZE; i++) {
         InitializeListHead(&r->first_fcb_hash[i]);
     }
 
@@ -976,18 +988,19 @@ static void grow_fcb_hash(root* r) {
     LIST_ENTRY* old = r->fcb_hash;
     uint32_t old_size = r->fcb_hash_size, size = old_size * 4;
     LIST_ENTRY* lists = old_size < 0x100000 ? ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY) * size, ALLOC_TAG) : NULL;
+    uint32_t i;
 
     if (!lists) // the lists just get longer in this case
         return;
 
-    for (uint32_t i = 0; i < size; i++) {
+    for (i = 0; i < size; i++) {
         InitializeListHead(&lists[i]);
     }
 
     r->fcb_hash = lists;
     r->fcb_hash_size = size;
 
-    for (uint32_t i = 0; i < old_size; i++) {
+    for (i = 0; i < old_size; i++) {
         while (!IsListEmpty(&old[i])) { // keep them in order
             fcb* fcb = CONTAINING_RECORD(RemoveHeadList(&old[i]), struct _fcb, list_entry_hash);
 
@@ -2763,7 +2776,7 @@ static NTSTATUS prepare_rename(file_ref* fileref, file_ref* related, const ANSI_
 
     Status = same_directory ? prepare_rename_paths(fileref, fnus, parts) : prepare_move(fileref, utf8, fnus, parts);
     if (!NT_SUCCESS(Status))
-        ERR("preparing the rename failed: %08lx\n", Status);
+        ERR("prepare_rename returned %08lx\n", Status);
 
     return Status;
 }
@@ -2859,7 +2872,10 @@ static void rename_in_same_directory(file_ref* fileref, ccb* ccb, rename_parts* 
 }
 
 static void remove_hardlink(fcb* fcb, uint64_t parent, uint64_t index) {
-    for (LIST_ENTRY* le = fcb->hardlinks.Flink; le != &fcb->hardlinks; le = le->Flink) {
+    LIST_ENTRY* le;
+
+    le = fcb->hardlinks.Flink;
+    while (le != &fcb->hardlinks) {
         hardlink* hl = CONTAINING_RECORD(le, hardlink, list_entry);
 
         if (hl->parent == parent && hl->index == index) {
@@ -2867,6 +2883,8 @@ static void remove_hardlink(fcb* fcb, uint64_t parent, uint64_t index) {
             free_hardlink(hl);
             break;
         }
+
+        le = le->Flink;
     }
 }
 
@@ -4362,8 +4380,9 @@ static NTSTATUS set_case_sensitive_information(PIRP Irp) {
 static NTSTATUS rename_or_link(device_extension* Vcb, PIRP Irp, bool link, bool ex) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status;
+    unsigned int tries;
 
-    for (unsigned int tries = 0; ; tries++) {
+    for (tries = 0; ; tries++) {
         file_ref* busy = NULL;
         NTSTATUS Status2;
 
@@ -4458,6 +4477,8 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
     switch (IrpSp->Parameters.SetFile.FileInformationClass) {
         case FileAllocationInformation:
         {
+            unsigned int i;
+
             TRACE("FileAllocationInformation\n");
 
             if (Irp->RequestorMode == UserMode && !(ccb->access & FILE_WRITE_DATA)) {
@@ -4468,7 +4489,7 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
 
             Status = set_allocation_information(Vcb, Irp, IrpSp->FileObject);
 
-            for (unsigned int i = 0; still_mapped(Status, Irp, i); i++)
+            for (i = 0; still_mapped(Status, Irp, i); i++)
                 Status = set_allocation_information(Vcb, Irp, IrpSp->FileObject);
 
             if (Status == STATUS_DISK_FULL && !fcb->ads && commit_to_make_room(Vcb, fcb, Irp))
@@ -4508,6 +4529,8 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
 
         case FileEndOfFileInformation:
         {
+            unsigned int i;
+
             TRACE("FileEndOfFileInformation\n");
 
             if (Irp->RequestorMode == UserMode && !(ccb->access & (FILE_WRITE_DATA | FILE_APPEND_DATA))) {
@@ -4518,7 +4541,7 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
 
             Status = set_end_of_file_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.AdvanceOnly);
 
-            for (unsigned int i = 0; still_mapped(Status, Irp, i); i++)
+            for (i = 0; still_mapped(Status, Irp, i); i++)
                 Status = set_end_of_file_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.AdvanceOnly);
 
             if (Status == STATUS_DISK_FULL && !fcb->ads && commit_to_make_room(Vcb, fcb, Irp))

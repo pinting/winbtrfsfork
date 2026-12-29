@@ -350,6 +350,7 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
     uint8_t* data = NULL;
     uint32_t sector_size;
     bool ret = true;
+                         unsigned int tries;
 
     TRACE("%.*S\n", (int)(devpath->Length / sizeof(WCHAR)), devpath->Buffer);
 
@@ -391,7 +392,7 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
     // Retry for a while if we're out of memory, which can also be reported by the device's own driver, or
     // caused by Driver Verifier's low resources simulation. If we don't recognize a Btrfs volume here,
     // Windows mounts it as RAW and Explorer offers to format it.
-    for (unsigned int tries = 0; ; tries++) {
+    for (tries = 0; ; tries++) {
         Status = sync_read_phys(DeviceObject, FileObject, superblock_addrs[0], toread, data, true);
 
         if (!out_of_resources(Status) || tries == 39)
@@ -1144,7 +1145,9 @@ static bool try_enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
 // its file object, and so the device and its driver, until a restart. So retry the allocation for a while.
 // This is fine as we're called at PASSIVE_LEVEL in one of PnP's system threads.
 static void enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
-    for (unsigned int tries = 0; !try_enqueue_pnp_callback(name, func); tries++) {
+    unsigned int tries;
+
+    for (tries = 0; !try_enqueue_pnp_callback(name, func); tries++) {
         LARGE_INTEGER delay;
 
         if (tries == 100) {
@@ -1259,14 +1262,18 @@ static void mountmgr_process_drive(PDEVICE_OBJECT mountmgr, PUNICODE_STRING devi
 
             for (le = pdo_list.Flink; le != &pdo_list; le = le->Flink) {
                 pdo_device_extension* pdode = CONTAINING_RECORD(le, pdo_device_extension, list_entry);
+                LIST_ENTRY* le2;
 
                 ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
 
-                for (LIST_ENTRY* le2 = pdode->children.Flink; le2 != &pdode->children; le2 = le2->Flink) {
+                le2 = pdode->children.Flink;
+                while (le2 != &pdode->children) {
                     volume_child* vc = CONTAINING_RECORD(le2, volume_child, list_entry);
 
                     if (vc == vc2)
                         vc->had_drive_letter = true;
+
+                    le2 = le2->Flink;
                 }
 
                 ExReleaseResourceLite(&pdode->child_lock);

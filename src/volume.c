@@ -1618,7 +1618,7 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
                 // next commit would overwrite these, so leave the disk out until the volume is mounted again,
                 // which will then start from this disk.
                 if (sb->generation >= Vcb->superblock.generation) {
-                    ERR("device %I64x is newer than the mounted volume (generation %I64x, not below %I64x): not using it\n",
+                    ERR("device %I64x is newer than the mounted volume (generation %I64x, expected less than %I64x), not using it\n",
                         dev->devitem.devid, sb->generation, Vcb->superblock.generation);
                     break;
                 }

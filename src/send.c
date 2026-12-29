@@ -2908,7 +2908,7 @@ static NTSTATUS add_inline_ext(LIST_ENTRY* exts, traverse_ptr* tp) {
     send_ext* se;
 
     if (ed->ram_bytes > MAX_SEND_WRITE || (ed->compression == BTRFS_COMPRESS_LZO && inlen < sizeof(uint32_t))) {
-        ERR("(%I64x,%x,%I64x) has %u bytes of inline data for %I64u\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset, inlen, ed->ram_bytes);
+        ERR("(%I64x,%x,%I64x) has %u bytes of inline data, expected %I64u\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset, inlen, ed->ram_bytes);
         return STATUS_INTERNAL_ERROR;
     }
 
@@ -3311,6 +3311,7 @@ static void __stdcall send_thread(void* ctx) {
     send_context* context = (send_context*)ctx;
     NTSTATUS Status;
     struct btrfs_key searchkey;
+    ULONG i;
 
     ExAcquireResourceExclusiveLite(&context->Vcb->tree_lock, true);
 
@@ -3816,7 +3817,7 @@ end:
     if (context->parent)
         InterlockedDecrement(&context->parent->send_ops);
 
-    for (ULONG i = 0; i < context->num_clones; i++) {
+    for (i = 0; i < context->num_clones; i++) {
         InterlockedDecrement(&context->clones[i]->send_ops);
     }
 
@@ -3839,6 +3840,7 @@ end:
 static NTSTATUS hold_subvol(device_extension* Vcb, fcb* fcb) {
     root* r = fcb->subvol;
     NTSTATUS Status = STATUS_SUCCESS;
+    LIST_ENTRY* le;
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
@@ -3847,9 +3849,12 @@ static NTSTATUS hold_subvol(device_extension* Vcb, fcb* fcb) {
         Status = STATUS_FILE_DELETED;
 
     // deleted but not committed yet
-    for (LIST_ENTRY* le = Vcb->drop_roots.Flink; le != &Vcb->drop_roots; le = le->Flink) {
+    le = Vcb->drop_roots.Flink;
+    while (le != &Vcb->drop_roots) {
         if (CONTAINING_RECORD(le, root, list_entry) == r)
             Status = STATUS_FILE_DELETED;
+
+        le = le->Flink;
     }
 
     if (Vcb->removing)
@@ -3880,6 +3885,7 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
     PFILE_OBJECT* cloneobjs = NULL;
     bool held_parent = false;
     OBJECT_ATTRIBUTES oa;
+    ULONG i;
 
     if (!FileObject || !FileObject->FsContext || !FileObject->FsContext2 || FileObject->FsContext == Vcb->volume_fcb)
         return STATUS_INVALID_PARAMETER;
@@ -3974,7 +3980,7 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
                 goto end;
             }
 
-            for (ULONG i = 0; i < num_clones; i++) {
+            for (i = 0; i < num_clones; i++) {
                 HANDLE h;
                 struct _fcb* clonefcb;
 
@@ -4115,7 +4121,7 @@ end:
         if (held_parent)
             InterlockedDecrement(&parsubvol->send_ops);
 
-        for (ULONG i = 0; i < held_clones; i++) {
+        for (i = 0; i < held_clones; i++) {
             InterlockedDecrement(&clones[i]->send_ops);
         }
 
@@ -4125,7 +4131,7 @@ end:
 
     // Do this last, without holding any locks. It might close the file, which waits for any send started
     // through it.
-    for (ULONG i = 0; i < num_cloneobjs; i++) {
+    for (i = 0; i < num_cloneobjs; i++) {
         ObDereferenceObject(cloneobjs[i]);
     }
 
@@ -4211,10 +4217,12 @@ NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* 
 void cancel_sends(device_extension* Vcb) {
     while (Vcb->running_sends != 0) {
         LARGE_INTEGER delay;
+        LIST_ENTRY* le;
 
         ExAcquireResourceExclusiveLite(&Vcb->send_load_lock, true);
 
-        for (LIST_ENTRY* le = Vcb->send_ops.Flink; le != &Vcb->send_ops; le = le->Flink) {
+        le = Vcb->send_ops.Flink;
+        while (le != &Vcb->send_ops) {
             send_info* send = CONTAINING_RECORD(le, send_info, list_entry);
 
             if (!send->cancelling) {
@@ -4224,6 +4232,8 @@ void cancel_sends(device_extension* Vcb) {
                 send->cancelling = true;
                 KeSetEvent(&send->cleared_event, 0, false);
             }
+
+            le = le->Flink;
         }
 
         ExReleaseResourceLite(&Vcb->send_load_lock);

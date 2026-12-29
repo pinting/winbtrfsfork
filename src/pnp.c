@@ -598,7 +598,10 @@ static bool query_target_device(device_extension* Vcb, PIRP Irp) {
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
     if (!Vcb->removing) {
-        for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices; le = le->Flink) {
+        LIST_ENTRY* le;
+
+        le = Vcb->devices.Flink;
+        while (le != &Vcb->devices) {
             device* dev = CONTAINING_RECORD(le, device, list_entry);
 
             if (dev->devobj && dev->fileobj) {
@@ -606,6 +609,8 @@ static bool query_target_device(device_extension* Vcb, PIRP Irp) {
                 ObReferenceObject(fileobj);
                 break;
             }
+
+            le = le->Flink;
         }
     }
 

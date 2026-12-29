@@ -1179,7 +1179,7 @@ static NTSTATUS balance_metadata_chunk(device_extension* Vcb, chunk* c, bool* ch
 
 end:
     if (NT_SUCCESS(Status) && Vcb->tree_load_failed) { // we might have missed some references
-        ERR("a tree couldn't be read: not moving anything\n");
+        ERR("could not read tree, not moving anything\n");
         Status = STATUS_IO_DEVICE_ERROR;
     }
 
@@ -2257,7 +2257,7 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
 
 end:
     if (NT_SUCCESS(Status) && Vcb->tree_load_failed) { // we might have missed some references
-        ERR("a tree couldn't be read: not moving anything\n");
+        ERR("could not read tree, not moving anything\n");
         Status = STATUS_IO_DEVICE_ERROR;
     }
 
@@ -2774,10 +2774,12 @@ static NTSTATUS commit_emptied_chunks(_Requires_exclusive_lock_held_(_Curr_->tre
 // Whether any chunk has a stripe on dev going beyond this address.
 static bool chunks_on_device(device_extension* Vcb, device* dev, uint64_t beyond) {
     bool found = false;
+    LIST_ENTRY* le;
 
     ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
 
-    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks && !found; le = le->Flink) {
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks && !found) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
         uint64_t stripe_len = c->chunk_item->length / get_chunk_size_factor(c);
 
@@ -2787,6 +2789,8 @@ static bool chunks_on_device(device_extension* Vcb, device* dev, uint64_t beyond
                 break;
             }
         }
+
+        le = le->Flink;
     }
 
     ExReleaseResourceLite(&Vcb->chunk_lock);

@@ -681,8 +681,9 @@ static bool is_disk_gone(NTSTATUS Status) {
 // zeroed, and if bad is given their bits get set. Returns the number of these sectors.
 static ULONG reread_sectors(device_extension* Vcb, device* dev, uint64_t address, uint8_t* buf, uint32_t length, RTL_BITMAP* bad) {
     ULONG num_bad = 0;
+    uint32_t off;
 
-    for (uint32_t off = 0; off < length; off += Vcb->superblock.sectorsize) {
+    for (off = 0; off < length; off += Vcb->superblock.sectorsize) {
         NTSTATUS Status = sync_read_phys(dev->devobj, dev->fileobj, address + off, Vcb->superblock.sectorsize, buf + off, false);
 
         if (!NT_SUCCESS(Status)) {
@@ -1746,16 +1747,22 @@ static NTSTATUS scrub_data_extent(device_extension* Vcb, chunk* c, uint64_t offs
 // Whether an address belongs to a pagefile in use. Windows writes to these without taking any of our locks.
 static bool is_in_page_file(device_extension* Vcb, uint64_t addr) {
     bool found = false;
+    LIST_ENTRY* le;
 
     acquire_fcb_lock_shared(Vcb);
 
-    for (LIST_ENTRY* le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs && !found; le = le->Flink) {
+    le = Vcb->all_fcbs.Flink;
+    while (le != &Vcb->all_fcbs && !found) {
         fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
+        LIST_ENTRY* le2;
 
-        if (!(fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE))
+        if (!(fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE)) {
+            le = le->Flink;
             continue;
+        }
 
-        for (LIST_ENTRY* le2 = fcb->extents.Flink; le2 != &fcb->extents; le2 = le2->Flink) {
+        le2 = fcb->extents.Flink;
+        while (le2 != &fcb->extents) {
             extent* ext = CONTAINING_RECORD(le2, extent, list_entry);
 
             if (!ext->ignore && ext->extent_data.type != BTRFS_FILE_EXTENT_INLINE && addr >= ext->extent_data.disk_bytenr &&
@@ -1763,7 +1770,11 @@ static bool is_in_page_file(device_extension* Vcb, uint64_t addr) {
                 found = true;
                 break;
             }
+
+            le2 = le2->Flink;
         }
+
+        le = le->Flink;
     }
 
     release_fcb_lock(Vcb);
@@ -1780,6 +1791,7 @@ static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_
     uint16_t copies = 1; // number of adjacent stripes with the same data
     uint8_t* buf;
     NTSTATUS Status = STATUS_SUCCESS;
+    LIST_ENTRY* le;
 
     if (type == BTRFS_BLOCK_GROUP_DUP)
         copies = c->chunk_item->num_stripes;
@@ -1792,14 +1804,17 @@ static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    for (LIST_ENTRY* le = unread->Flink; le != unread; le = le->Flink) {
+    le = unread->Flink;
+    while (le != unread) {
         unread_part* up = CONTAINING_RECORD(le, unread_part, list_entry);
         device* dev = c->devices[up->stripe];
         uint16_t first = up->stripe - (up->stripe % copies);
+        uint64_t pos;
 
-        for (uint64_t pos = up->start; pos < up->start + up->length; pos += sectorsize) {
+        for (pos = up->start; pos < up->start + up->length; pos += sectorsize) {
             uint64_t stripe_len = c->chunk_item->stripe_len, addr;
             bool recovered = false;
+            uint16_t k;
 
             if (Vcb->scrub.stopping)
                 goto end;
@@ -1840,7 +1855,7 @@ static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_
                 continue;
             }
 
-            for (uint16_t k = first; k < first + copies && !recovered; k++) {
+            for (k = first; k < first + copies && !recovered; k++) {
                 if (k == up->stripe || !c->devices[k]->devobj ||
                     !NT_SUCCESS(sync_read_phys(c->devices[k]->devobj, c->devices[k]->fileobj, c->chunk_item->stripe[k].offset + pos, sectorsize, buf, false)))
                     continue;
@@ -1863,6 +1878,8 @@ static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_
 
             ExReleaseResourceLite(&Vcb->tree_lock);
         }
+
+        le = le->Flink;
     }
 
 end:
@@ -3147,11 +3164,12 @@ end4:
 
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
             ULONG sectors = (ULONG)((read_stripes * c->chunk_item->stripe_len) >> Vcb->sector_shift);
+            ULONG j;
 
             if (!c->devices[i]->devobj || c->devices[i]->readonly)
                 continue;
 
-            for (ULONG j = 0; j < sectors; j++) {
+            for (j = 0; j < sectors; j++) {
                 ULONG n = 0;
                 NTSTATUS Status2;
 

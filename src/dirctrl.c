@@ -658,14 +658,18 @@ static dir_child* find_dir_position(fcb* fcb, uint64_t offset, uint32_t hash) {
 
     if (offset > 2 && fcb->dir_hash) {
         LIST_ENTRY* list = &fcb->dir_hash[hash & (fcb->dir_hash_size - 1)];
+        LIST_ENTRY* le2;
 
-        for (LIST_ENTRY* le2 = list->Flink; le2 != list; le2 = le2->Flink) {
+        le2 = list->Flink;
+        while (le2 != list) {
             dir_child* dc = CONTAINING_RECORD(le2, dir_child, list_entry_hash);
 
             if (dc->index == offset - 1) {
                 le = &dc->list_entry_index;
                 break;
             }
+
+            le2 = le2->Flink;
         }
     }
 
