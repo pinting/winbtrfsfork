@@ -142,6 +142,10 @@ image after the test.
 | `cae81d5d` | On a nearly full volume without a free space tree, space in use could be taken for free. | If there was no room for one chunk's cache, none was written, and it was forgotten which ones were outdated. The next commit declared all of them valid. | Code review |
 | `29151293` | After a hibernation, and after a shutdown with fast startup, Windows could go on with what it remembered of a volume that Linux had changed meanwhile, and write over it. | Volumes stayed mounted. They are mounted read-only now as long as Windows can hibernate, and dismounted before it does. | B34 |
 | `2cc0a115` | A write, read, lock or change of size that waited for the holder of an oplock went ahead when it was cancelled or its program was killed, though the holder could still have changes to write. | The wait said that it was cancelled, but nobody looked. | Code review, F37 |
+| `b1b642da` | Data that had been cut off a file could be there again when the file grew. | A flush of the cache chose its pages before it took the file's lock. Pages behind a cut made meanwhile stayed in the cache. Whoever flushes holds the lock now. | F19 (`fsx-cuts`), F2 |
+| `b30e0808` | A power cut while the superblock was written could leave a volume that didn't mount. | Only the first superblock was read. Now a torn one is replaced by its copy. On disks with small sectors the copies are written before it. | F5, B40 |
+| `6f72e4db`, `155ef309` | A file couldn't be read any more ("wrong checksum") if a program had changed its buffer while it was written. | The checksum was calculated before the data went to the disk, from memory that the program could change. Such data is copied first. | B41 |
+| `2319babd` | A direct read could blame the disk for a wrong checksum if the program changed its buffer meanwhile. | The checksum was calculated in the program's memory. The read is repeated into the driver's own before that. | Code review |
 
 ## Crashes and hangs
 
@@ -352,3 +356,7 @@ image after the test.
 | `7a2e0d20` | Any program could crash Windows: a rename onto a file whose holder answered an oplock's break and asked for another oplock at once. | FsRtl did the waiting, and goes on without its own lock after it (a fault of Windows). The driver waits by itself now, as for opens. | F45 (on ext4), F37 |
 | `01f758de` | A program that put a reparse point on a file with data (as storage and backup programs do) lost the data. | The reparse point of a file is stored as its data. If the file has data, it's in the xattr now that folders have it in. | F37 |
 | `8d17dd47` | Windows couldn't start from a Btrfs volume while hibernation is on, as it is by default: its own volume was read-only. | The rule that protects volumes from hibernation had no exception for that one. | Code review (not tested: the test VM starts from NTFS) |
+| `03cfc724` | Files with names that Windows doesn't allow couldn't always be opened by their ID. | The name was checked against Windows' rules before it was looked up. | Code review |
+| `7d3d19f8` | The space of a file deleted while it was mapped came back only at the next mount. | It was freed after the dismount's last commit. | F45 |
+| `bb531943` | A failed write into preallocated space leaked memory. | An error path. | Code review |
+| `2cb1c466` | Turning a stream into its file's data leaked the file's old name. | The reference to it was never released. | Code review |

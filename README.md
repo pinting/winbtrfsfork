@@ -46,7 +46,9 @@ which holds the tests and the other drivers:
 * A full disk is reported when a program writes. Accepted data isn't lost later.
 * `FlushFileBuffers` and write-through handles put data and metadata on the disk before they return.
 * If a commit fails, the disk keeps its last good state and the volume stays readable.
-* A volume with changes that only Linux can replay (a log tree) is mounted read-only to keep them.
+* Data that a program forces to the disk goes into a small log (Btrfs' log tree), not into a whole
+  commit. After a crash the next mount takes it in. Linux can take it in, too.
+* A volume with changes that only Linux can replay is mounted read-only to keep them.
 * Volumes are read-only while hibernation or Fast Startup is on. Windows no longer writes over what
   Linux has changed in the meantime.
 * "Safely remove" works. A disk that was pulled out can be plugged in again.
@@ -88,9 +90,9 @@ which holds the tests and the other drivers:
   down. They come back read-only.
 * Volumes on USB and other removable disks aren't mounted unless you allow them with
   `--allow-removable` when installing. If such a disk is pulled out, what isn't written yet is lost.
-* The log tree isn't replayed. If Linux crashed or lost power, the volume is mounted read-only without
-  the last changes that programs had saved with `fsync`. Mount it in Linux once and it mounts
-  read-write again.
+* A log that Linux left after a crash is taken in if it has changes of files' data or plain new files.
+  With anything else in it, the volume is mounted read-only without the last changes that programs had
+  saved with `fsync`. Mount it in Linux once and it mounts read-write again.
 * If a commit fails because the disk refuses writes or Windows is out of memory, the volume is
   read-only until it is mounted again.
 * Locking or dismounting a volume can fail while files are open, for example while an antivirus scans
@@ -189,6 +191,7 @@ changing them. To change a setting for a single volume, use the subkey named aft
 | `FlushInterval` | Seconds between commits | 30 |
 | `MaxInline` | The size up to which a file is stored in the metadata | 2048 |
 | `NoDataCOW` | 1: no copy-on-write for new files | 0 |
+| `NoLogTree` | 1: no log, each forced write is a whole commit | 0 |
 | `NoTrim` | 1: no TRIM | 0 |
 | `SubvolId` (QWORD) | The subvolume to mount as the root (for a single volume only) | the volume's default |
 | `NoRootDir` | 1: no hidden folder `$Root` if another subvolume is mounted as the root | 0 |
