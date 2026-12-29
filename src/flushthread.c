@@ -5544,7 +5544,10 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
         }
 
 #ifdef DEBUG_PARANOID
-        if (!extents_changed && fcb->type != BTRFS_FT_DIR && old_size != fcb->inode_item.size) {
+        // (a cached write can make the file longer within the space it has)
+        if (!extents_changed && fcb->type != BTRFS_FT_DIR &&
+            sector_align(old_size, fcb->Vcb->superblock.sectorsize) != sector_align(fcb->inode_item.size, fcb->Vcb->superblock.sectorsize) &&
+            fcb->inode_item.size > fcb_extents_end(fcb)) {
             ERR("error - size has changed but extents not marked as changed\n");
             int3;
         }
