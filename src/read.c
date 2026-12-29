@@ -1604,7 +1604,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
     uint8_t* dummypage = NULL;
     PMDL dummy_mdl = NULL, master_mdl = NULL;
     read_data_stripe** raid10_stripes = NULL;
-    bool need_to_wait;
+    bool need_to_wait, straight, again = false;
     uint64_t lockaddr, locklen;
 
     if (Vcb->log_to_phys_loaded) {
@@ -2600,6 +2600,9 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
     context.address = addr;
 
+    // whether the data goes straight into a program's buffer
+    straight = Irp && !(Irp->Flags & IRP_PAGING_IO) && !file_read && !is_tree && csum;
+
     if (type != BTRFS_BLOCK_GROUP_DUP) {
         for (i = 0; i < ci->num_stripes; i++) {
             if (context.stripes[i].mdl)
@@ -2725,6 +2728,17 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             goto exit;
     }
 
+    /* The program may have changed it meanwhile, or read something else into it at the same time: a wrong checksum says
+     * nothing about the disk then. So before that is blamed (and repaired), the data is read again into a buffer of ours. */
+    if (straight) {
+        Status = check_csum(Vcb, buf, length >> Vcb->sector_shift, csum);
+
+        if (Status == STATUS_CRC_ERROR)
+            again = true;
+
+        goto exit;
+    }
+
     if (type == BTRFS_BLOCK_GROUP_RAID0) {
         Status = read_data_raid0(Vcb, file_read ? context.va : buf, addr, length, &context, ci, devices, generation, offset);
         if (!NT_SUCCESS(Status)) {
@@ -2815,6 +2829,9 @@ exit:
 
     if (!Vcb->log_to_phys_loaded)
         ExFreePool(devices);
+
+    if (again)
+        return read_data(Vcb, addr, length, csum, false, buf, c, pc, NULL, generation, true, priority);
 
     return Status;
 }
