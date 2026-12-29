@@ -3348,7 +3348,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         if (uninitialize_cache_map) {
             LARGE_INTEGER zero;
 
-            // there's nothing left to write for a deleted file, see forget_cached_file
+            // there's nothing left to write for a deleted file, so the cache doesn't need to keep the file
             zero.QuadPart = 0;
             CcUninitializeCacheMap(FileObject, fcb->deleted && fcb->open_count == 0 ? &zero : NULL, NULL);
         }

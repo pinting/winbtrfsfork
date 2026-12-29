@@ -38,7 +38,6 @@
 #define SEF_SACL_AUTO_INHERIT 0x02
 
 extern PDRIVER_OBJECT drvobj;
-extern tCcGetFileObjectFromSectionPtrsRef fCcGetFileObjectFromSectionPtrsRef;
 extern tFsRtlCheckLockForOplockRequest fFsRtlCheckLockForOplockRequest;
 extern tFsRtlAreThereCurrentOrInProgressFileLocks fFsRtlAreThereCurrentOrInProgressFileLocks;
 
@@ -2486,24 +2485,18 @@ void write_unwritten(device_extension* Vcb) {
 }
 
 // The cache manager still counts pages as dirty after CcPurgeCacheSection has discarded them, and keeps the file
-// object until the lazy writer has gone through them all. With thousands of files this can take minutes. Setting
-// the size to 0 makes it let go of the file immediately. Called without holding any locks, for files that nobody
-// has open and whose data is no longer needed.
-static void forget_cached_file(fcb* fcb) {
-    PFILE_OBJECT cached;
-    LARGE_INTEGER zero;
+// object until the lazy writer has gone through every file. With thousands of files this can take minutes. So flush
+// the pages first, without writing anything to the disk. For files that nobody has open and whose data is no longer
+// needed. Called with the file's lock held exclusively.
+static void forget_cached_data(fcb* fcb) {
+    IO_STATUS_BLOCK iosb;
 
-    if (!fCcGetFileObjectFromSectionPtrsRef || !fcb->nonpaged->segment_object.SharedCacheMap)
-        return;
+    fcb->discard_writes = true;
 
-    cached = fCcGetFileObjectFromSectionPtrsRef(&fcb->nonpaged->segment_object);
-    if (!cached)
-        return;
+    CcFlushCache(&fcb->nonpaged->segment_object, NULL, 0, &iosb);
 
-    zero.QuadPart = 0;
-    CcUninitializeCacheMap(cached, &zero, NULL);
-
-    ObDereferenceObject(cached);
+    if (!NT_SUCCESS(iosb.Status))
+        WARN("inode %I64x: CcFlushCache returned %08lx\n", fcb->inode, iosb.Status);
 }
 
 // Closes all files of a volume that's going away. When the last handle to a file is closed, the memory
@@ -2562,13 +2555,14 @@ void purge_fcb_caches(device_extension* Vcb) {
     for (i = 0; i < count; i++) {
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
         ExAcquireResourceExclusiveLite(fcbs[i]->Header.Resource, true);
+
+        if (fcbs[i]->open_count == 0 && (fcbs[i]->deleted || Vcb->removing))
+            forget_cached_data(fcbs[i]);
+
         CcPurgeCacheSection(&fcbs[i]->nonpaged->segment_object, NULL, 0, true);
         MmForceSectionClosed(&fcbs[i]->nonpaged->segment_object, true);
         ExReleaseResourceLite(fcbs[i]->Header.Resource);
         ExReleaseResourceLite(&Vcb->tree_lock);
-
-        if (fcbs[i]->open_count == 0 && (fcbs[i]->deleted || Vcb->removing))
-            forget_cached_file(fcbs[i]);
 
         free_fcb(fcbs[i]);
     }

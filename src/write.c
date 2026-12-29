@@ -6945,6 +6945,12 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto exit;
     }
 
+    if (fcb->discard_writes && Irp->Flags & IRP_PAGING_IO) {
+        Irp->IoStatus.Information = IrpSp->Parameters.Write.Length;
+        Status = STATUS_SUCCESS;
+        goto end;
+    }
+
     // The volume was dismounted, or lost its disk, while this file was open. We still get paging writes from
     // the flush during a dismount (invalidate_volumes). But if the device has a different VPB, the same disk
     // might have been mounted again, and we'd be writing to it at the same time as the new mount.

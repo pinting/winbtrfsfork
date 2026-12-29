@@ -344,6 +344,7 @@ typedef struct _fcb {
     LIST_ENTRY xattrs;
     bool marked_as_orphan;
     bool mapped_orphan; // see keep_while_mapped
+    bool discard_writes; // paging writes succeed without writing anything, see forget_cached_data
     bool unused; // in Vcb->unused_fcbs, protected by unused_mutex
     LONG open_count; // handles through any of the file's names, whereas file_ref only counts its own
     bool replaced; // the inode has a new fcb, so don't write this one
