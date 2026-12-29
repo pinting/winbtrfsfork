@@ -31,6 +31,10 @@
 // file. So if there's a name we can't log, i.e. that of a directory or one that was deleted or renamed, we
 // need a commit.
 //
+// When Linux replays a log, it makes the xattrs of every file and directory with an INODE_ITEM in there the
+// same as in the log. So we always have to log all of them, even if they haven't changed. They contain the
+// permissions, the DOS attributes and the streams.
+//
 // The log's blocks aren't in the extent tree. They come out of the chunks' free space, and the next commit
 // returns them the same way as anything else that it frees, meaning they become usable once its superblock
 // (without a log) has been written. For the same reason nothing that the log refers to can get overwritten
@@ -1360,6 +1364,40 @@ static NTSTATUS log_names(device_extension* Vcb, bool* changed) {
     return STATUS_SUCCESS;
 }
 
+// Copies the INODE_ITEM and all xattrs that a file or directory has in the last commit.
+static NTSTATUS log_committed_inode(device_extension* Vcb, log_tree* lt, root* subvol, uint64_t inode) {
+    struct btrfs_key key;
+    traverse_ptr tp;
+    NTSTATUS Status;
+    bool found = false, end = false;
+
+    key.objectid = inode;
+    key.type = BTRFS_INODE_ITEM_KEY;
+    key.offset = 0;
+
+    Status = find_item(Vcb, subvol, &tp, &key, false, NULL);
+
+    while (NT_SUCCESS(Status) && !end) {
+        const struct btrfs_key* at = &tp.item->key;
+
+        if (at->objectid > inode || (at->objectid == inode && at->type > BTRFS_XATTR_ITEM_KEY))
+            break;
+
+        if (at->objectid == inode && (at->type == BTRFS_INODE_ITEM_KEY || at->type == BTRFS_XATTR_ITEM_KEY)) {
+            found |= at->type == BTRFS_INODE_ITEM_KEY;
+            Status = add_log_item(Vcb, lt, at, tp.item->data, tp.item->size);
+        }
+
+        if (NT_SUCCESS(Status))
+            Status = advance_item(Vcb, &tp, &end, NULL);
+    }
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    return found ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
 static NTSTATUS log_file(device_extension* Vcb, fcb* fcb) {
     struct btrfs_key key;
     log_tree* lt = get_log_tree(Vcb, fcb->subvol->id);
@@ -1372,6 +1410,14 @@ static NTSTATUS log_file(device_extension* Vcb, fcb* fcb) {
 
     if (!lt)
         return STATUS_INSUFFICIENT_RESOURCES;
+
+    if (!fcb->logged) {
+        Status = log_committed_inode(Vcb, lt, fcb->subvol, fcb->inode);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        fcb->logged = true;
+    }
 
     Status = add_log_item(Vcb, lt, &key, &fcb->inode_item, sizeof(struct btrfs_inode_item));
 
@@ -1950,10 +1996,49 @@ static bool is_whole_inline_file(const replay_item* ri, const struct btrfs_inode
            (ed->compression != BTRFS_COMPRESS_NONE || ri->size - offsetof(struct btrfs_file_extent_item, disk_bytenr) == ed->ram_bytes);
 }
 
+// Counts the xattrs of a file or directory in the last commit.
+static NTSTATUS count_xattr_items(device_extension* Vcb, root* subvol, uint64_t inode, unsigned int* num, PIRP Irp) {
+    struct btrfs_key key = { inode, BTRFS_XATTR_ITEM_KEY, 0 };
+    traverse_ptr tp;
+    bool end = false;
+    NTSTATUS Status;
+
+    *num = 0;
+
+    Status = find_item(Vcb, subvol, &tp, &key, false, Irp);
+
+    while (NT_SUCCESS(Status) && !end) {
+        if (tp.item->key.objectid == inode && tp.item->key.type == BTRFS_XATTR_ITEM_KEY)
+            (*num)++;
+        else if (keycmp(tp.item->key, key) == 1)
+            break;
+
+        Status = advance_item(Vcb, &tp, &end, Irp);
+    }
+
+    return Status;
+}
+
+// Called after the last item of an inode.
+static NTSTATUS check_whole_inode(device_extension* Vcb, const replay_item* inode, unsigned int names, unsigned int xattrs, PIRP Irp) {
+    unsigned int num;
+    NTSTATUS Status;
+
+    if (inode->new_file)
+        return names == 1 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+
+    // the log always has all xattrs, so if there are fewer now some have been removed
+    Status = count_xattr_items(Vcb, inode->subvol, inode->key.objectid, &num, Irp);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    return num == xattrs ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
 static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
     replay_item* inode = NULL;
     uint64_t from = 0;
-    unsigned int names = 0;
+    unsigned int names = 0, xattrs = 0;
     LIST_ENTRY* le;
 
     le = rp->items.Flink;
@@ -1962,13 +2047,14 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
         NTSTATUS Status;
 
         if (ri->key.type == BTRFS_INODE_ITEM_KEY) {
-            if (inode && inode->new_file && names != 1)
-                return STATUS_NOT_SUPPORTED;
+            Status = inode ? check_whole_inode(Vcb, inode, names, xattrs, Irp) : STATUS_SUCCESS;
 
-            Status = check_logged_inode(Vcb, ri, Irp);
+            if (NT_SUCCESS(Status))
+                Status = check_logged_inode(Vcb, ri, Irp);
+
             inode = ri;
             from = 0;
-            names = 0;
+            names = xattrs = 0;
         } else if (!inode || inode->subvol != ri->subvol || inode->key.objectid != ri->key.objectid)
             Status = STATUS_NOT_SUPPORTED;
         else if (inode->new_file && ri->key.type == BTRFS_INODE_REF_KEY) {
@@ -1980,14 +2066,17 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
                  is_whole_inline_file(ri, (struct btrfs_inode_item*)inode->data)) {
             Status = STATUS_SUCCESS;
             from = UINT64_MAX;
-        } else if (!inode->new_file && (ri->key.type == BTRFS_INODE_REF_KEY || ri->key.type == BTRFS_INODE_EXTREF_KEY)) {
+        } else if (!inode->new_file && (ri->key.type == BTRFS_INODE_REF_KEY || ri->key.type == BTRFS_INODE_EXTREF_KEY || ri->key.type == BTRFS_XATTR_ITEM_KEY)) {
             tree_data* td;
 
-            // Linux logs the file's names as well. These are fine if the last commit has the same ones.
+            // These are always logged along with the inode. They are fine if the last commit has the same ones.
             Status = find_exact(Vcb, ri->subvol, &ri->key, &td, Irp);
 
             if (NT_SUCCESS(Status) && (!td || td->size != ri->size || RtlCompareMemory(td->data, ri->data, ri->size) != ri->size))
                 Status = STATUS_NOT_SUPPORTED;
+
+            if (ri->key.type == BTRFS_XATTR_ITEM_KEY)
+                xattrs++;
         } else if (ri->key.type == BTRFS_EXTENT_DATA_KEY) {
             Status = check_logged_extent(Vcb, rp, ri, (struct btrfs_inode_item*)inode->data, from);
 
@@ -2005,7 +2094,7 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
         le = le->Flink;
     }
 
-    return inode && inode->new_file && names != 1 ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+    return inode ? check_whole_inode(Vcb, inode, names, xattrs, Irp) : STATUS_SUCCESS;
 }
 
 // Allocates the space used by the log, and checks that there are checksums for all new data.
