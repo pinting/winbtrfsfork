@@ -6774,7 +6774,10 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto end;
     }
 
-    if (is_subvol_readonly(fcb->subvol, Irp)) {
+    // (what was written to the cache before the subvolume became read-only still has to reach the disk)
+    if (is_subvol_readonly(fcb->subvol, Irp) &&
+        !(Irp->Flags & IRP_PAGING_IO && written_through_cache(fcb, IrpSp->Parameters.Write.ByteOffset.QuadPart,
+                                                              IrpSp->Parameters.Write.ByteOffset.QuadPart + IrpSp->Parameters.Write.Length))) {
         Status = STATUS_ACCESS_DENIED;
         goto end;
     }

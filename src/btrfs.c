@@ -3271,10 +3271,12 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         if (fcb->Vcb && fcb != fcb->Vcb->volume_fcb)
             uninitialize_cache_map = true;
 
-        // Nobody else has the file open, also by another name, and with its lock nobody can: what has been written goes
-        // to the disk. What's cached stays, for whoever opens the file next, until Windows needs the memory (or the
-        // volume goes: see purge_fcb_caches). The file object that the cache was set up with is closed only then.
-        if (flush_cache && fcb->share_access.OpenCount == 0) {
+        // Nobody else has the file open, also by another name, and with its lock nobody can. What's cached stays, for whoever
+        // opens the file next, until Windows needs the memory (or the volume goes: see purge_fcb_caches). The file object
+        // that the cache was set up with is closed only then. What has been written stays there, too, until the lazy writer
+        // takes it to the disk in the background, as with other file systems: whoever closes a file doesn't wait for that,
+        // and a temporary file is mostly gone before. (Its space is reserved, see reserve_data_space.)
+        if (flush_cache && fcb->share_access.OpenCount == 0 && (fcb->Vcb->quick_removal || !worth_keeping(fcb))) {
             IO_STATUS_BLOCK iosb;
 
             CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);

@@ -3048,6 +3048,18 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         }
     }
 
+    // A new version of a file that takes the old one's place: many programs save that way, and trust that one of the two is
+    // there after a crash. So the new one's data doesn't stay in the cache, as it would after a plain write.
+    if (flags & FILE_RENAME_REPLACE_IF_EXISTS && !fcb->ads && fcb->type == BTRFS_FT_REG_FILE && !IsListEmpty(&fcb->reserved.list) &&
+        fcb->nonpaged->segment_object.DataSectionObject) {
+        IO_STATUS_BLOCK iosb;
+
+        CcFlushCache(&fcb->nonpaged->segment_object, NULL, 0, &iosb);
+
+        if (!NT_SUCCESS(iosb.Status))
+            WARN("CcFlushCache returned %08lx\n", iosb.Status); // (it stays in the cache)
+    }
+
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
