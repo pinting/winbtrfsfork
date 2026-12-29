@@ -726,14 +726,13 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
     Irp->IoStatus.Status = Status;
 
     if (fcb->type != BTRFS_FT_DIR) {
-        CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &Irp->IoStatus);
+        Status = flush_cached_data(fcb, 0, 0);
+        Irp->IoStatus.Status = Status;
 
         if (fcb->Header.PagingIoResource) {
             ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
             ExReleaseResourceLite(fcb->Header.PagingIoResource);
         }
-
-        Status = Irp->IoStatus.Status;
     }
 
     if (NT_SUCCESS(Status)) {

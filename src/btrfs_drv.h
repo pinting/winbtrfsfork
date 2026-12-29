@@ -321,6 +321,7 @@ typedef struct _fcb {
     bool deleted;
     PKTHREAD lazy_writer_thread;
     space_list reserved; // ranges of cached data that space has been reserved for, see reserve_data_space
+    uint64_t stale_from; // from here on, the cache may have what was there before the file was cut (UINT64_MAX: nowhere)
     uint64_t grown_from; // from here on, SetEndOfFile made the file longer, see alloc_grown_part (UINT64_MAX: nowhere)
     struct {
         uint64_t length, start, end;
@@ -1620,6 +1621,8 @@ NTSTATUS insert_extent_chunk(_In_ device_extension* Vcb, _In_ fcb* fcb, _In_ chu
                              _In_ bool file_write, _In_ uint64_t irp_offset, _In_opt_ write_batch* batch) __attribute__((nonnull(1,2,3)));
 
 void free_copy_buffers(device_extension* Vcb);
+NTSTATUS flush_cached_data(fcb* fcb, uint64_t start, uint64_t length) __attribute__((nonnull(1)));
+void drop_stale_pages(fcb* fcb, uint64_t new_size) __attribute__((nonnull(1)));
 NTSTATUS do_write_file(fcb* fcb, uint64_t start_data, uint64_t end_data, void* data, PIRP Irp, bool file_write, uint32_t irp_offset, LIST_ENTRY* rollback) __attribute__((nonnull(1, 4)));
 bool find_data_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t length, uint64_t* address) __attribute__((nonnull(1, 2, 4)));
 void get_raid56_lock_range(chunk* c, uint64_t address, uint64_t length, uint64_t* lockaddr, uint64_t* locklen) __attribute__((nonnull(1,4,5)));

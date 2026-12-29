@@ -243,10 +243,9 @@ void flush_subvol_fcbs(root* subvol) {
 
     while (le != &subvol->fcbs) {
         struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry);
-        IO_STATUS_BLOCK iosb;
 
         if (fcb->type != BTRFS_FT_DIR && !fcb->deleted)
-            CcFlushCache(&fcb->nonpaged->segment_object, NULL, 0, &iosb);
+            flush_cached_data(fcb, 0, 0);
 
         le = le->Flink;
     }
@@ -2398,15 +2397,13 @@ NTSTATUS flush_fcb_caches(device_extension* Vcb) {
         struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
 
         if (fcb->type != BTRFS_FT_DIR && !fcb->deleted) {
-            IO_STATUS_BLOCK iosb = { .Status = STATUS_SUCCESS };
+            NTSTATUS Status2 = flush_cached_data(fcb, 0, 0);
 
-            CcFlushCache(&fcb->nonpaged->segment_object, NULL, 0, &iosb);
-
-            if (!NT_SUCCESS(iosb.Status)) {
-                ERR("inode %I64x: CcFlushCache returned %08lx\n", fcb->inode, iosb.Status);
+            if (!NT_SUCCESS(Status2)) {
+                ERR("inode %I64x: flush_cached_data returned %08lx\n", fcb->inode, Status2);
 
                 if (NT_SUCCESS(Status))
-                    Status = iosb.Status;
+                    Status = Status2;
             }
         }
 
@@ -2459,18 +2456,18 @@ void write_unwritten(device_extension* Vcb) {
         ExReleaseResourceLite(&Vcb->tree_lock);
 
         for (ULONG i = 0; i < num; i++) {
-            IO_STATUS_BLOCK iosb = { .Status = STATUS_SUCCESS };
+            NTSTATUS Status = STATUS_SUCCESS;
 
             ExAcquireFastMutex(fcbs[i]->Header.FastMutex);
             fcbs[i]->unwritten.length = 0;
             ExReleaseFastMutex(fcbs[i]->Header.FastMutex);
 
-            if (!fcbs[i]->deleted && fcbs[i]->nonpaged->segment_object.DataSectionObject)
-                CcFlushCache(&fcbs[i]->nonpaged->segment_object, NULL, 0, &iosb);
+            if (!fcbs[i]->deleted)
+                Status = flush_cached_data(fcbs[i], 0, 0);
 
             // it's still in the cache then, and whoever flushes the file will hear of it
-            if (!NT_SUCCESS(iosb.Status))
-                WARN("inode %I64x: CcFlushCache returned %08lx\n", fcbs[i]->inode, iosb.Status);
+            if (!NT_SUCCESS(Status))
+                WARN("inode %I64x: flush_cached_data returned %08lx\n", fcbs[i]->inode, Status);
 
             free_fcb(fcbs[i]);
         }

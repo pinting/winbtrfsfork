@@ -5553,6 +5553,69 @@ void note_write_time(fcb* fcb, ccb* ccb) {
 
 #define WRITE_AT_ONCE 0x100000 // 1 MB
 
+/* Writes out what the cache has of a file (length 0: of all from start on), and returns the first error.
+ *
+ * CcFlushCache would take the file's lock for that itself (see fast_io_acquire_for_ccflush), but only once it has chosen the
+ * pages. If the file was cut in between, those behind its new end weren't thrown away: they were taken for written, and
+ * were there again when the file grew. So everybody comes here who doesn't hold the lock already. In pieces, for those who
+ * want to read meanwhile. */
+#define FLUSH_PIECE 0x1000000 // 16 MB
+
+NTSTATUS flush_cached_data(fcb* fcb, uint64_t start, uint64_t length) {
+    NTSTATUS Status = STATUS_SUCCESS;
+    uint64_t end = length == 0 || start + length < start ? UINT64_MAX : start + length;
+    bool more = true;
+
+    while (more && start < end && fcb->nonpaged->segment_object.DataSectionObject) {
+        bool lock_tree = !ExIsResourceAcquiredSharedLite(&fcb->Vcb->tree_lock);
+        IO_STATUS_BLOCK iosb = { .Status = STATUS_SUCCESS };
+        uint64_t size;
+
+        if (lock_tree)
+            ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
+
+        ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+        size = min(end, (uint64_t)fcb->Header.FileSize.QuadPart);
+        more = start < size;
+
+        if (more) {
+            uint64_t piece = min(size - start, min(max(FLUSH_PIECE, size / 256), 0x40000000));
+            LARGE_INTEGER offset = { .QuadPart = (LONGLONG)start };
+
+            CcFlushCache(&fcb->nonpaged->segment_object, &offset, (ULONG)piece, &iosb);
+
+            start += piece;
+        }
+
+        ExReleaseResourceLite(fcb->Header.Resource);
+
+        if (lock_tree)
+            ExReleaseResourceLite(&fcb->Vcb->tree_lock);
+
+        if (!NT_SUCCESS(iosb.Status) && NT_SUCCESS(Status))
+            Status = iosb.Status;
+    }
+
+    return Status;
+}
+
+/* Others can have the cache flushed, too, without the file's lock: a filter driver, say. If write_file2 is given pages behind
+ * the end then, they go before the file has something there again. The caller holds the file's lock exclusively. */
+void drop_stale_pages(fcb* fcb, uint64_t new_size) {
+    LARGE_INTEGER offset;
+
+    if (new_size <= fcb->stale_from)
+        return;
+
+    offset.QuadPart = (LONGLONG)fcb->stale_from;
+
+    if (CcPurgeCacheSection(&fcb->nonpaged->segment_object, &offset, 0, false))
+        fcb->stale_from = UINT64_MAX;
+    else
+        WARN("inode %I64x: the cache still has what was behind %I64x\n", fcb->inode, fcb->stale_from);
+}
+
 /* Called after a write to a disk with the "quick removal" policy, without locks. Such a disk may be pulled out without
  * notice, so nothing waits in the cache for long there. Whoever writes much waits for it to be on the disk, megabyte by
  * megabyte, and hears of it if that fails; in smaller pieces each would become an extent of its own. What is less than
@@ -5563,9 +5626,7 @@ void note_write_time(fcb* fcb, ccb* ccb) {
 NTSTATUS write_promptly(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) {
     fcb* fcb = FileObject->FsContext;
     NTSTATUS Status = STATUS_SUCCESS;
-    IO_STATUS_BLOCK iosb;
-    LARGE_INTEGER offset;
-    ULONG length = 0;
+    uint64_t length = 0;
     bool now;
 
     if (fcb->Vcb->readonly || fcb->Vcb->removing || fcb->deleted || start >= end)
@@ -5586,23 +5647,18 @@ NTSTATUS write_promptly(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) {
         now = fcb->unwritten.length >= WRITE_AT_ONCE;
 
         if (now) {
-            offset.QuadPart = fcb->unwritten.start;
-
-            if (fcb->unwritten.end - fcb->unwritten.start <= 0x7fffffff)
-                length = (ULONG)(fcb->unwritten.end - fcb->unwritten.start);
-
+            start = fcb->unwritten.start;
+            length = fcb->unwritten.end - start;
             fcb->unwritten.length = 0;
         }
 
         ExReleaseFastMutex(fcb->Header.FastMutex);
 
-        if (now && FileObject->SectionObjectPointer->DataSectionObject) {
-            CcFlushCache(FileObject->SectionObjectPointer, length != 0 ? &offset : NULL, length, &iosb);
-
-            Status = iosb.Status;
+        if (now) {
+            Status = flush_cached_data(fcb, start, length);
 
             if (!NT_SUCCESS(Status))
-                WARN("CcFlushCache returned %08lx\n", Status);
+                WARN("flush_cached_data returned %08lx\n", Status);
         }
     }
 
@@ -6142,6 +6198,14 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
 
     if (off64 + *length > newlength) {
         if (paging_io) {
+            uint64_t behind = max(off64, newlength);
+
+            // (the page that the end is in was cleaned up when the file was cut)
+            behind = (behind + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+
+            if (!fcb->ads && behind < off64 + *length)
+                fcb->stale_from = min(fcb->stale_from, behind);
+
             if (off64 >= newlength) {
                 TRACE("paging IO tried to write beyond end of file (file size = %I64x, offset = %I64x, length = %lx)\n", newlength, off64, *length);
                 TRACE("FileObject: AllocationSize = %I64x, FileSize = %I64x, ValidDataLength = %I64x\n",
@@ -6196,6 +6260,9 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         old.file_size = fcb->Header.FileSize;
         old.valid_data_length = fcb->Header.ValidDataLength;
         grown = true;
+
+        if (!fcb->ads)
+            drop_stale_pages(fcb, newlength);
 
         if (newlength > (uint64_t)fcb->Header.AllocationSize.QuadPart) {
             Status = extend_file(fcb, fileref, newlength, false, Irp, rollback);

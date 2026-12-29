@@ -3903,12 +3903,13 @@ NTSTATUS __stdcall drv_read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         wait = true;
 
     if (!(Irp->Flags & IRP_PAGING_IO) && FileObject->SectionObjectPointer && FileObject->SectionObjectPointer->DataSectionObject) {
-        IO_STATUS_BLOCK iosb;
+        if (IrpSp->Parameters.Read.Length > 0)
+            Status = flush_cached_data(fcb, IrpSp->Parameters.Read.ByteOffset.QuadPart, IrpSp->Parameters.Read.Length);
+        else
+            Status = STATUS_SUCCESS;
 
-        CcFlushCache(FileObject->SectionObjectPointer, &IrpSp->Parameters.Read.ByteOffset, IrpSp->Parameters.Read.Length, &iosb);
-        if (!NT_SUCCESS(iosb.Status)) {
-            ERR("CcFlushCache returned %08lx\n", iosb.Status);
-            Status = iosb.Status;
+        if (!NT_SUCCESS(Status)) {
+            ERR("flush_cached_data returned %08lx\n", Status);
             goto exit;
         }
     }

@@ -3052,12 +3052,10 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
     // there after a crash. So the new one's data doesn't stay in the cache, as it would after a plain write.
     if (flags & FILE_RENAME_REPLACE_IF_EXISTS && !fcb->ads && fcb->type == BTRFS_FT_REG_FILE && !IsListEmpty(&fcb->reserved.list) &&
         fcb->nonpaged->segment_object.DataSectionObject) {
-        IO_STATUS_BLOCK iosb;
+        NTSTATUS Status2 = flush_cached_data(fcb, 0, 0);
 
-        CcFlushCache(&fcb->nonpaged->segment_object, NULL, 0, &iosb);
-
-        if (!NT_SUCCESS(iosb.Status))
-            WARN("CcFlushCache returned %08lx\n", iosb.Status); // (it stays in the cache)
+        if (!NT_SUCCESS(Status2))
+            WARN("flush_cached_data returned %08lx\n", Status2); // (it stays in the cache)
     }
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
@@ -3542,6 +3540,8 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
             fcb->grown_from = UINT64_MAX;
     } else if (new_end_of_file > fcb->inode_item.size) {
         TRACE("extending file to %I64x bytes\n", new_end_of_file);
+
+        drop_stale_pages(fcb, new_end_of_file);
 
         Status = extend_file(fcb, fileref, new_end_of_file, false, NULL, &rollback);
         if (!NT_SUCCESS(Status)) {

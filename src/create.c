@@ -133,6 +133,7 @@ fcb* create_fcb(device_extension* Vcb, POOL_TYPE pool_type) {
     fcb->pool_type = pool_type;
     init_space_list(&fcb->reserved);
     fcb->grown_from = UINT64_MAX;
+    fcb->stale_from = UINT64_MAX;
 
     fcb->Header.NodeTypeCode = BTRFS_NODE_TYPE_FCB;
     fcb->Header.NodeByteSize = sizeof(struct _fcb);
