@@ -17,6 +17,8 @@
 
 #include "btrfs_drv.h"
 
+extern PDEVICE_OBJECT master_devobj;
+
 typedef struct {
     uint64_t start;
     uint64_t end;
@@ -5707,6 +5709,43 @@ NTSTATUS write_promptly(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) {
     return Status;
 }
 
+// Called after a cached write. The lazy writer only looks once a second whether there's anything to write. On a fast
+// disk, somebody writing a large file gets to the limit for dirty pages in a tenth of that, and CcCanIWrite makes them
+// wait for the lazy writer. So have it look every time that this many bytes have been written.
+#define HURRY_INTERVAL 0x4000000 // 64 MiB
+
+static LONG64 cached_since_hurry;
+static LONG hurrying;
+
+_Function_class_(IO_WORKITEM_ROUTINE)
+static void __stdcall hurry_work_item(PDEVICE_OBJECT DeviceObject, PVOID con) {
+    PIO_WORKITEM work_item = con;
+
+    UNUSED(DeviceObject);
+
+    CcWaitForCurrentLazyWriterActivity(); // starts a scan if there isn't one, and waits for it
+    InterlockedExchange(&hurrying, 0);
+
+    IoFreeWorkItem(work_item);
+}
+
+void hurry_lazy_writer(ULONG length) {
+    PIO_WORKITEM work_item;
+
+    if (InterlockedAdd64(&cached_since_hurry, length) < HURRY_INTERVAL || InterlockedExchange(&hurrying, 1))
+        return;
+
+    InterlockedExchange64(&cached_since_hurry, 0);
+
+    work_item = IoAllocateWorkItem(master_devobj);
+    if (!work_item) { // then it takes a second
+        InterlockedExchange(&hurrying, 0);
+        return;
+    }
+
+    IoQueueWorkItem(work_item, hurry_work_item, DelayedWorkQueue, work_item);
+}
+
 // Whether the data of a paging write came only from cached writes. If so, space was reserved for all of it
 // (see reserve_data_space) and note_write_time was called. Neither is true for data from a mapped view.
 static bool written_through_cache(fcb* fcb, uint64_t start, uint64_t end) {
@@ -6391,6 +6430,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                 Irp->IoStatus.Information = *length;
 
                 note_write_time(fcb, ccb);
+                hurry_lazy_writer(*length);
 
                 if (write_out) {
                     IO_STATUS_BLOCK iosb;

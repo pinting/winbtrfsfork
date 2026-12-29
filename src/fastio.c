@@ -477,6 +477,7 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
             fcb->inode_item.size = fcb->Header.FileSize.QuadPart;
 
         note_write_time(fcb, FileObject->FsContext2);
+        hurry_lazy_writer(Length);
     }
 
     ExReleaseResourceLite(fcb->Header.Resource);

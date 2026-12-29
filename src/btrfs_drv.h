@@ -1592,6 +1592,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2,4,5,11)));
 void note_write_time(fcb* fcb, ccb* ccb) __attribute__((nonnull(1)));
 NTSTATUS write_promptly(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) __attribute__((nonnull(1)));
+void hurry_lazy_writer(ULONG length);
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,4)));
 NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_recalc) __attribute__((nonnull(1)));
 bool commit_to_make_room(device_extension* Vcb, fcb* fcb, PIRP Irp) __attribute__((nonnull(1,2)));
