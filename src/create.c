@@ -2626,8 +2626,10 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
         RtlCopyMemory(fpus2.Buffer, fpus->Buffer, fpus2.Length);
 
-        if (!may_create_in(parfileref->fcb, options & FILE_DIRECTORY_FILE ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE, options, Irp, &Status))
+        if (!may_create_in(parfileref->fcb, options & FILE_DIRECTORY_FILE ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE, options, Irp, &Status)) {
+            ExFreePool(fpus2.Buffer);
             return Status;
+        }
 
         Status = file_create2(Irp, Vcb, &fpus2, parfileref, options, NULL, 0, &newpar, case_sensitive, false, rollback);
 
