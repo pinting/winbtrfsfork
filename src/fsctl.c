@@ -3861,7 +3861,8 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         goto end;
     }
 
-    if (!FsRtlFastCheckLockForRead(&sourcefcb->lock, &ded->SourceFileOffset, &ded->ByteCount, 0, FileObject, PsGetCurrentProcess())) {
+    // the caller might have locked this range through its handle for the source
+    if (!FsRtlFastCheckLockForRead(&sourcefcb->lock, &ded->SourceFileOffset, &ded->ByteCount, 0, sourcefo, PsGetCurrentProcess())) {
         Status = STATUS_FILE_LOCK_CONFLICT;
         goto end;
     }
