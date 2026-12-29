@@ -369,3 +369,4 @@ image after the test.
 | `f24597df` | A program could zero a range of a file that another one had locked. | FSCTL_SET_ZERO_DATA didn't look at the locks. | Code review, F37 |
 | `58a1368a` | A program couldn't clone a range that it had locked itself. | The lock was compared with the handle of the target, not with the one of the source. | Code review, F37 |
 | `4e5bcae7` | A clone that failed leaked memory. | An error path. | Code review |
+| `11606681` | btrfs receive and other programs could create files whose names are too long for Linux, or with inode numbers that Btrfs reserves. | FSCTL_BTRFS_MKNOD had its own checks, which left these out. | Code review, B26 |
