@@ -18,6 +18,7 @@
 #include "btrfs_drv.h"
 
 #define SCRUB_UNIT 0x100000 // 1 MB
+#define MAX_SCRUB_ERRORS_SIZE 0x400000 // 4 MB, separately for corrected and uncorrectable errors
 #define MAX_ERROR_PATH 0x7fff // bytes of UTF-8, as the length in UTF-16 has to fit into 16 bits
 
 struct _scrub_context;
@@ -74,6 +75,29 @@ static bool add_path_part(LIST_ENTRY* parts, uint32_t* path_len, char* name, uin
     *path_len += 1 + pp->name.Length;
 
     return fits;
+}
+
+// Counts an error, and adds it to the list if there's still room. A failing disk could otherwise fill the memory
+// with these. err is NULL if we're out of memory.
+static void add_scrub_error(device_extension* Vcb, scrub_error* err, uint32_t size) {
+    ExAcquireResourceExclusiveLite(&Vcb->scrub.stats_lock, true);
+
+    Vcb->scrub.num_errors++;
+
+    if (err) {
+        uint32_t* total = &Vcb->scrub.errors_size[err->recovered ? 1 : 0];
+
+        if (size <= MAX_SCRUB_ERRORS_SIZE - *total) {
+            *total += size;
+            InsertTailList(&Vcb->scrub.errors, &err->list_entry);
+            err = NULL;
+        }
+    }
+
+    ExReleaseResourceLite(&Vcb->scrub.stats_lock);
+
+    if (err)
+        ExFreePool(err);
 }
 
 static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64_t devid, uint64_t subvol, uint64_t inode, uint64_t offset) {
@@ -312,12 +336,7 @@ static void log_file_checksum_error(device_extension* Vcb, uint64_t addr, uint64
         goto end;
     }
 
-    ExAcquireResourceExclusiveLite(&Vcb->scrub.stats_lock, true);
-
-    Vcb->scrub.num_errors++;
-    InsertTailList(&Vcb->scrub.errors, &err->list_entry);
-
-    ExReleaseResourceLite(&Vcb->scrub.stats_lock);
+    add_scrub_error(Vcb, err, (uint32_t)offsetof(scrub_error, data.filename[0]) + utf16len);
 
     ExFreePool(path);
 
@@ -382,7 +401,7 @@ static void log_tree_checksum_error(device_extension* Vcb, uint64_t addr, uint64
 
     err = ExAllocatePoolWithTag(PagedPool, sizeof(scrub_error), ALLOC_TAG);
     if (!err) {
-        ERR("out of memory\n");
+        ERR("out of memory\n"); // log_error still counts it
         return;
     }
 
@@ -406,12 +425,7 @@ static void log_tree_checksum_error(device_extension* Vcb, uint64_t addr, uint64
         RtlZeroMemory(&err->metadata.firstitem, sizeof(struct btrfs_key));
     }
 
-    ExAcquireResourceExclusiveLite(&Vcb->scrub.stats_lock, true);
-
-    Vcb->scrub.num_errors++;
-    InsertTailList(&Vcb->scrub.errors, &err->list_entry);
-
-    ExReleaseResourceLite(&Vcb->scrub.stats_lock);
+    add_scrub_error(Vcb, err, sizeof(scrub_error));
 }
 
 static void log_tree_checksum_error_shared(device_extension* Vcb, uint64_t offset, uint64_t address, uint64_t devid) {
@@ -464,8 +478,6 @@ static void log_unrecoverable_error(device_extension* Vcb, uint64_t address, uin
     uint8_t* ptr;
     ULONG len;
     uint64_t rc;
-
-    // FIXME - still log even if rest of this function fails
 
     searchkey.objectid = address;
     searchkey.type = BTRFS_METADATA_ITEM_KEY;
@@ -625,10 +637,28 @@ static void log_unrecoverable_error(device_extension* Vcb, uint64_t address, uin
     }
 }
 
-static void log_error(device_extension* Vcb, uint64_t addr, uint64_t devid, bool metadata, bool recoverable, bool parity) {
-    if (recoverable) {
-        scrub_error* err;
+// Adds an error without saying which file or tree it's in.
+static void add_plain_error(device_extension* Vcb, uint64_t addr, uint64_t devid, bool metadata, bool recovered, bool parity) {
+    scrub_error* err = ExAllocatePoolWithTag(PagedPool, sizeof(scrub_error), ALLOC_TAG);
 
+    if (!err)
+        ERR("out of memory\n");
+    else {
+        RtlZeroMemory(err, sizeof(scrub_error));
+        err->address = addr;
+        err->device = devid;
+        err->recovered = recovered;
+        err->is_metadata = metadata;
+        err->parity = parity;
+    }
+
+    add_scrub_error(Vcb, err, sizeof(scrub_error));
+}
+
+static void log_error(device_extension* Vcb, uint64_t addr, uint64_t devid, bool metadata, bool recoverable, bool parity) {
+    ULONG num_errors = Vcb->scrub.num_errors;
+
+    if (recoverable) {
         if (parity) {
             ERR("recovering from parity error at %I64x on device %I64x\n", addr, devid);
         } else {
@@ -638,29 +668,7 @@ static void log_error(device_extension* Vcb, uint64_t addr, uint64_t devid, bool
                 ERR("recovering from data checksum error at %I64x on device %I64x\n", addr, devid);
         }
 
-        err = ExAllocatePoolWithTag(PagedPool, sizeof(scrub_error), ALLOC_TAG);
-        if (!err) {
-            ERR("out of memory\n");
-            return;
-        }
-
-        err->address = addr;
-        err->device = devid;
-        err->recovered = true;
-        err->is_metadata = metadata;
-        err->parity = parity;
-
-        if (metadata)
-            RtlZeroMemory(&err->metadata, sizeof(err->metadata));
-        else
-            RtlZeroMemory(&err->data, sizeof(err->data));
-
-        ExAcquireResourceExclusiveLite(&Vcb->scrub.stats_lock, true);
-
-        Vcb->scrub.num_errors++;
-        InsertTailList(&Vcb->scrub.errors, &err->list_entry);
-
-        ExReleaseResourceLite(&Vcb->scrub.stats_lock);
+        add_plain_error(Vcb, addr, devid, metadata, true, parity);
     } else {
         if (metadata)
             ERR("unrecoverable metadata checksum error at %I64x\n", addr);
@@ -668,6 +676,10 @@ static void log_error(device_extension* Vcb, uint64_t addr, uint64_t devid, bool
             ERR("unrecoverable data checksum error at %I64x\n", addr);
 
         log_unrecoverable_error(Vcb, addr, devid);
+
+        // we couldn't find out what's stored there
+        if (Vcb->scrub.num_errors == num_errors)
+            add_plain_error(Vcb, addr, devid, metadata, false, parity);
     }
 }
 
@@ -3598,6 +3610,7 @@ static void __stdcall scrub_thread(void* context) {
     Vcb->scrub.chunks_left = 0;
     Vcb->scrub.data_scrubbed = 0;
     Vcb->scrub.num_errors = 0;
+    RtlZeroMemory(Vcb->scrub.errors_size, sizeof(Vcb->scrub.errors_size));
 
     while (!IsListEmpty(&Vcb->scrub.errors)) {
         scrub_error* err = CONTAINING_RECORD(RemoveHeadList(&Vcb->scrub.errors), scrub_error, list_entry);
@@ -3788,6 +3801,10 @@ NTSTATUS query_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode, void
     bqs->num_errors = Vcb->scrub.num_errors;
 
     len = length - offsetof(btrfs_query_scrub, errors);
+
+    // there was no memory for any of them, so return one that says nothing more than uncorrectable
+    if (bqs->num_errors > 0 && IsListEmpty(&Vcb->scrub.errors))
+        RtlZeroMemory(&bqs->errors, min(len, sizeof(btrfs_scrub_error)));
 
     le = Vcb->scrub.errors.Flink;
     while (le != &Vcb->scrub.errors) {

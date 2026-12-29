@@ -834,6 +834,7 @@ typedef struct {
     uint64_t data_scrubbed;
     NTSTATUS error;
     ULONG num_errors;
+    uint32_t errors_size[2]; // what the list takes up, for uncorrectable and corrected errors
     LIST_ENTRY errors;
 } scrub_info;
 

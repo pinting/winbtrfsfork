@@ -2189,13 +2189,17 @@ static uint32_t print_scrub(HANDLE h, const units& u) {
     }
 
     print(L"Error summary:    %u error%ls\n", bqs->num_errors, bqs->num_errors == 1 ? L"" : L"s");
-    print(L"  Corrected:      %u\n  Uncorrectable:  %u\n", corrected, bqs->num_errors - corrected);
+
+    if (listed < bqs->num_errors) // the driver only keeps so many
+        print(L"Of the %u that were kept:\n", listed);
+
+    print(L"  Corrected:      %u\n  Uncorrectable:  %u\n", corrected, listed - corrected);
 
     for (const auto& s : places) { // Linux puts these in its log
         print(L"  %ls\n", s.c_str());
     }
 
-    return bqs->num_errors - corrected;
+    return listed - corrected;
 }
 
 static int finish_scrub(HANDLE h, const units& u) {
