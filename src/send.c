@@ -345,8 +345,8 @@ static NTSTATUS send_read_symlink(send_context* context, uint64_t inode, char** 
 
     ed = (struct btrfs_file_extent_item*)tp.item->data;
 
-    if (ed->type != BTRFS_FILE_EXTENT_INLINE) {
-        WARN("symlink data was not inline, returning blank string\n");
+    if (ed->type != BTRFS_FILE_EXTENT_INLINE || ed->compression != BTRFS_COMPRESS_NONE) {
+        WARN("symlink data was not inline or was compressed, returning blank string\n");
         *link = NULL;
         *linklen = 0;
         return STATUS_SUCCESS;
