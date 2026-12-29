@@ -4279,16 +4279,195 @@ end:
     return Status;
 }
 
-NTSTATUS open_fileref_by_inode(_Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
-                               root* subvol, uint64_t inode, file_ref** pfr, PIRP Irp) {
+// Converts a name on the disk to UTF-16. The caller has to free name->Buffer.
+static NTSTATUS convert_name(PUNICODE_STRING name, char* utf8, uint16_t utf8len) {
     NTSTATUS Status;
-    fcb* fcb;
-    uint64_t parent = 0;
-    UNICODE_STRING name;
-    bool hl_alloc = false;
-    file_ref *parfr, *fr;
+    ULONG stringlen;
 
-    Status = open_fcb(Vcb, subvol, inode, 0, NULL, true, NULL, &fcb, PagedPool, Irp);
+    Status = utf8_to_utf16(NULL, 0, &stringlen, utf8, utf8len);
+    if (!NT_SUCCESS(Status)) {
+        ERR("utf8_to_utf16 1 returned %08lx\n", Status);
+        return Status;
+    }
+
+    if (stringlen == 0 || stringlen > UINT16_MAX) {
+        ERR("invalid name\n");
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    name->Buffer = ExAllocatePoolWithTag(PagedPool, stringlen, ALLOC_TAG);
+    if (!name->Buffer) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    name->Length = name->MaximumLength = (uint16_t)stringlen;
+
+    Status = utf8_to_utf16(name->Buffer, stringlen, &stringlen, utf8, utf8len);
+    if (!NT_SUCCESS(Status)) {
+        ERR("utf8_to_utf16 2 returned %08lx\n", Status);
+        ExFreePool(name->Buffer);
+        name->Buffer = NULL;
+    }
+
+    return Status;
+}
+
+// Returns the fileref of an fcb that is new or has been moved, and so might not have its name in the tree.
+static file_ref* find_dirty_fileref(device_extension* Vcb, fcb* fcb) {
+    file_ref* found = NULL;
+    LIST_ENTRY* le;
+
+    ExAcquireResourceSharedLite(&Vcb->dirty_filerefs_lock, true);
+
+    le = Vcb->dirty_filerefs.Flink;
+    while (le != &Vcb->dirty_filerefs) {
+        file_ref* fr = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
+
+        if (fr->fcb == fcb && !fr->deleted) { // moving a file leaves a deleted fileref behind
+            increase_fileref_refcount(fr);
+            found = fr;
+            break;
+        }
+
+        le = le->Flink;
+    }
+
+    ExReleaseResourceLite(&Vcb->dirty_filerefs_lock);
+
+    return found;
+}
+
+// Looks for the first of an inode's names in the tree, and the directory that it's in.
+static NTSTATUS find_name_in_tree(device_extension* Vcb, root* subvol, uint64_t inode, PUNICODE_STRING name, uint64_t* parent, PIRP Irp) {
+    struct btrfs_key searchkey;
+    traverse_ptr tp, next_tp;
+    NTSTATUS Status;
+
+    searchkey.objectid = inode;
+    searchkey.type = BTRFS_INODE_REF_KEY;
+    searchkey.offset = 0;
+
+    Status = find_item(Vcb, subvol, &tp, &searchkey, false, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_item returned %08lx\n", Status);
+        return Status;
+    }
+
+    do {
+        if (tp.item->key.objectid > inode || (tp.item->key.objectid == inode && tp.item->key.type > BTRFS_INODE_EXTREF_KEY))
+            break;
+
+        if (tp.item->key.objectid == inode && tp.item->key.type == BTRFS_INODE_REF_KEY) {
+            struct btrfs_inode_ref* ir = (struct btrfs_inode_ref*)tp.item->data;
+
+            if (tp.item->size < sizeof(struct btrfs_inode_ref) || tp.item->size < sizeof(struct btrfs_inode_ref) + ir->name_len) {
+                ERR("INODE_REF was too short\n");
+                return STATUS_INTERNAL_ERROR;
+            }
+
+            *parent = tp.item->key.offset;
+
+            return convert_name(name, (char*)&ir[1], ir->name_len);
+        } else if (tp.item->key.objectid == inode && tp.item->key.type == BTRFS_INODE_EXTREF_KEY) {
+            struct btrfs_inode_extref* ier = (struct btrfs_inode_extref*)tp.item->data;
+
+            if (tp.item->size < offsetof(struct btrfs_inode_extref, name) || tp.item->size < offsetof(struct btrfs_inode_extref, name) + ier->name_len) {
+                ERR("INODE_EXTREF was too short\n");
+                return STATUS_INTERNAL_ERROR;
+            }
+
+            *parent = ier->parent_objectid;
+
+            return convert_name(name, (char*)ier->name, ier->name_len);
+        }
+
+        if (!find_next_item(Vcb, &tp, &next_tp, false, Irp))
+            break;
+
+        tp = next_tp;
+    } while (true);
+
+    WARN("trying to open inode with no references\n");
+
+    return STATUS_INVALID_PARAMETER;
+}
+
+// Returns the name of a subvolume, and changes subvol and inode to the directory that it's in.
+static NTSTATUS find_name_of_subvol(device_extension* Vcb, root** subvol, uint64_t* inode, PUNICODE_STRING name, PIRP Irp) {
+    struct btrfs_key searchkey;
+    traverse_ptr tp;
+    NTSTATUS Status;
+
+    searchkey.objectid = (*subvol)->id;
+    searchkey.type = BTRFS_ROOT_BACKREF_KEY;
+    searchkey.offset = 0xffffffffffffffff;
+
+    Status = find_item(Vcb, Vcb->root_root, &tp, &searchkey, false, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_item returned %08lx\n", Status);
+        return Status;
+    }
+
+    if (tp.item->key.objectid == searchkey.objectid && tp.item->key.type == searchkey.type) {
+        struct btrfs_root_ref* rr = (struct btrfs_root_ref*)tp.item->data;
+        LIST_ENTRY* le;
+
+        if (tp.item->size < sizeof(struct btrfs_root_ref) || tp.item->size < sizeof(struct btrfs_root_ref) + rr->name_len) {
+            ERR("(%I64x,%x,%I64x) was too short, %u bytes\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size);
+            return STATUS_INTERNAL_ERROR;
+        }
+
+        le = Vcb->roots.Flink;
+        while (le != &Vcb->roots) {
+            root* r = CONTAINING_RECORD(le, root, list_entry);
+
+            if (r->id == tp.item->key.offset) {
+                *subvol = r;
+                *inode = rr->dirid;
+
+                return convert_name(name, (char*)&rr[1], rr->name_len);
+            }
+
+            le = le->Flink;
+        }
+
+        ERR("couldn't find subvol %I64x\n", tp.item->key.offset);
+
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    if (Vcb->options.no_root_dir || (*subvol)->id != BTRFS_FS_TREE_OBJECTID || Vcb->root_fileref->fcb->subvol == *subvol) {
+        ERR("couldn't find parent for subvol %I64x\n", (*subvol)->id);
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    name->Buffer = ExAllocatePoolWithTag(PagedPool, sizeof(root_dir_utf16) - sizeof(WCHAR), ALLOC_TAG);
+    if (!name->Buffer) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    name->Length = name->MaximumLength = sizeof(root_dir_utf16) - sizeof(WCHAR);
+    RtlCopyMemory(name->Buffer, root_dir_utf16, name->Length);
+
+    *subvol = Vcb->root_fileref->fcb->subvol;
+    *inode = BTRFS_FIRST_FREE_OBJECTID;
+
+    return STATUS_SUCCESS;
+}
+
+// Returns the fileref of an inode if it has one. Otherwise returns its name, and changes subvol and inode to
+// the directory that it's in.
+static NTSTATUS find_fileref_or_name(device_extension* Vcb, root** subvol, uint64_t* inode, PUNICODE_STRING name, file_ref** pfr, PIRP Irp) {
+    NTSTATUS Status;
+    uint64_t parent;
+    fcb* fcb;
+
+    *pfr = NULL;
+    name->Buffer = NULL;
+
+    Status = open_fcb(Vcb, *subvol, *inode, 0, NULL, true, NULL, &fcb, PagedPool, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("open_fcb returned %08lx\n", Status);
         return Status;
@@ -4298,315 +4477,126 @@ NTSTATUS open_fileref_by_inode(_Requires_exclusive_lock_held_(_Curr_->fcb_lock) 
 
     if (fcb->inode_item.nlink == 0 || fcb->deleted) {
         ExReleaseResourceLite(fcb->Header.Resource);
-        free_fcb(fcb);
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        Status = STATUS_OBJECT_NAME_NOT_FOUND;
+        goto end;
     }
 
     if (fcb->fileref) {
         *pfr = fcb->fileref;
         increase_fileref_refcount(fcb->fileref);
-        free_fcb(fcb);
         ExReleaseResourceLite(fcb->Header.Resource);
-        return STATUS_SUCCESS;
+        goto end;
     }
 
-    if (IsListEmpty(&fcb->hardlinks)) {
-        ExReleaseResourceLite(fcb->Header.Resource);
-
-        ExAcquireResourceSharedLite(&Vcb->dirty_filerefs_lock, true);
-
-        if (!IsListEmpty(&Vcb->dirty_filerefs)) {
-            LIST_ENTRY* le = Vcb->dirty_filerefs.Flink;
-            while (le != &Vcb->dirty_filerefs) {
-                fr = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
-
-                if (fr->fcb == fcb && !fr->deleted) { // moving a file leaves a deleted fileref behind
-                    ExReleaseResourceLite(&Vcb->dirty_filerefs_lock);
-                    increase_fileref_refcount(fr);
-                    free_fcb(fcb);
-                    *pfr = fr;
-                    return STATUS_SUCCESS;
-                }
-
-                le = le->Flink;
-            }
-        }
-
-        ExReleaseResourceLite(&Vcb->dirty_filerefs_lock);
-
-        {
-            struct btrfs_key searchkey;
-            traverse_ptr tp;
-
-            searchkey.objectid = fcb->inode;
-            searchkey.type = BTRFS_INODE_REF_KEY;
-            searchkey.offset = 0;
-
-            Status = find_item(Vcb, subvol, &tp, &searchkey, false, Irp);
-            if (!NT_SUCCESS(Status)) {
-                ERR("find_item returned %08lx\n", Status);
-                free_fcb(fcb);
-                return Status;
-            }
-
-            do {
-                traverse_ptr next_tp;
-
-                if (tp.item->key.objectid > fcb->inode || (tp.item->key.objectid == fcb->inode && tp.item->key.type > BTRFS_INODE_EXTREF_KEY))
-                    break;
-
-                if (tp.item->key.objectid == fcb->inode) {
-                    if (tp.item->key.type == BTRFS_INODE_REF_KEY) {
-                        struct btrfs_inode_ref* ir = (struct btrfs_inode_ref*)tp.item->data;
-
-                        if (tp.item->size < sizeof(struct btrfs_inode_ref) || tp.item->size < sizeof(struct btrfs_inode_ref) + ir->name_len) {
-                            ERR("INODE_REF was too short\n");
-                            free_fcb(fcb);
-                            return STATUS_INTERNAL_ERROR;
-                        }
-
-                        ULONG stringlen;
-
-                        Status = utf8_to_utf16(NULL, 0, &stringlen, (char*)&ir[1], ir->name_len);
-                        if (!NT_SUCCESS(Status)) {
-                            ERR("utf8_to_utf16 1 returned %08lx\n", Status);
-                            free_fcb(fcb);
-                            return Status;
-                        }
-
-                        name.Length = name.MaximumLength = (uint16_t)stringlen;
-
-                        if (stringlen == 0)
-                            name.Buffer = NULL;
-                        else {
-                            name.Buffer = ExAllocatePoolWithTag(PagedPool, name.MaximumLength, ALLOC_TAG);
-
-                            if (!name.Buffer) {
-                                ERR("out of memory\n");
-                                free_fcb(fcb);
-                                return STATUS_INSUFFICIENT_RESOURCES;
-                            }
-
-                            Status = utf8_to_utf16(name.Buffer, stringlen, &stringlen, (char*)&ir[1], ir->name_len);
-                            if (!NT_SUCCESS(Status)) {
-                                ERR("utf8_to_utf16 2 returned %08lx\n", Status);
-                                ExFreePool(name.Buffer);
-                                free_fcb(fcb);
-                                return Status;
-                            }
-
-                            hl_alloc = true;
-                        }
-
-                        parent = tp.item->key.offset;
-
-                        break;
-                    } else if (tp.item->key.type == BTRFS_INODE_EXTREF_KEY) {
-                        struct btrfs_inode_extref* ier = (struct btrfs_inode_extref*)tp.item->data;
-
-                        if (tp.item->size < offsetof(struct btrfs_inode_extref, name) || tp.item->size < offsetof(struct btrfs_inode_extref, name) + ier->name_len) {
-                            ERR("INODE_EXTREF was too short\n");
-                            free_fcb(fcb);
-                            return STATUS_INTERNAL_ERROR;
-                        }
-
-                        ULONG stringlen;
-
-                        Status = utf8_to_utf16(NULL, 0, &stringlen, (char*)ier->name, ier->name_len);
-                        if (!NT_SUCCESS(Status)) {
-                            ERR("utf8_to_utf16 1 returned %08lx\n", Status);
-                            free_fcb(fcb);
-                            return Status;
-                        }
-
-                        name.Length = name.MaximumLength = (uint16_t)stringlen;
-
-                        if (stringlen == 0)
-                            name.Buffer = NULL;
-                        else {
-                            name.Buffer = ExAllocatePoolWithTag(PagedPool, name.MaximumLength, ALLOC_TAG);
-
-                            if (!name.Buffer) {
-                                ERR("out of memory\n");
-                                free_fcb(fcb);
-                                return STATUS_INSUFFICIENT_RESOURCES;
-                            }
-
-                            Status = utf8_to_utf16(name.Buffer, stringlen, &stringlen, (char*)ier->name, ier->name_len);
-                            if (!NT_SUCCESS(Status)) {
-                                ERR("utf8_to_utf16 2 returned %08lx\n", Status);
-                                ExFreePool(name.Buffer);
-                                free_fcb(fcb);
-                                return Status;
-                            }
-
-                            hl_alloc = true;
-                        }
-
-                        parent = ier->parent_objectid;
-
-                        break;
-                    }
-                }
-
-                if (find_next_item(Vcb, &tp, &next_tp, false, Irp))
-                    tp = next_tp;
-                else
-                    break;
-            } while (true);
-        }
-
-        if (parent == 0) {
-            WARN("trying to open inode with no references\n");
-            free_fcb(fcb);
-            return STATUS_INVALID_PARAMETER;
-        }
-    } else {
+    if (!IsListEmpty(&fcb->hardlinks)) {
         hardlink* hl = CONTAINING_RECORD(fcb->hardlinks.Flink, hardlink, list_entry);
 
-        name = hl->name;
         parent = hl->parent;
 
-        ExReleaseResourceLite(fcb->Header.Resource);
-    }
-
-    if (parent == inode) { // subvolume root
-        struct btrfs_key searchkey;
-        traverse_ptr tp;
-
-        searchkey.objectid = subvol->id;
-        searchkey.type = BTRFS_ROOT_BACKREF_KEY;
-        searchkey.offset = 0xffffffffffffffff;
-
-        Status = find_item(Vcb, Vcb->root_root, &tp, &searchkey, false, Irp);
-        if (!NT_SUCCESS(Status)) {
-            ERR("find_item returned %08lx\n", Status);
-            free_fcb(fcb);
-            return Status;
-        }
-
-        if (tp.item->key.objectid == searchkey.objectid && tp.item->key.type == searchkey.type) {
-            struct btrfs_root_ref* rr = (struct btrfs_root_ref*)tp.item->data;
-            LIST_ENTRY* le;
-            root* r = NULL;
-            ULONG stringlen;
-
-            if (tp.item->size < sizeof(struct btrfs_root_ref)) {
-                ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_root_ref));
-                free_fcb(fcb);
-                return STATUS_INTERNAL_ERROR;
-            }
-
-            if (tp.item->size < sizeof(struct btrfs_root_ref) + rr->name_len) {
-                ERR("(%I64x,%x,%I64x) was %u bytes, expected %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_root_ref) + rr->name_len);
-                free_fcb(fcb);
-                return STATUS_INTERNAL_ERROR;
-            }
-
-            le = Vcb->roots.Flink;
-            while (le != &Vcb->roots) {
-                root* r2 = CONTAINING_RECORD(le, root, list_entry);
-
-                if (r2->id == tp.item->key.offset) {
-                    r = r2;
-                    break;
-                }
-
-                le = le->Flink;
-            }
-
-            if (!r) {
-                ERR("couldn't find subvol %I64x\n", tp.item->key.offset);
-                free_fcb(fcb);
-                return STATUS_INTERNAL_ERROR;
-            }
-
-            Status = open_fileref_by_inode(Vcb, r, rr->dirid, &parfr, Irp);
-            if (!NT_SUCCESS(Status)) {
-                ERR("open_fileref_by_inode returned %08lx\n", Status);
-                free_fcb(fcb);
-                return Status;
-            }
-
-            Status = utf8_to_utf16(NULL, 0, &stringlen, (char*)&rr[1], rr->name_len);
-            if (!NT_SUCCESS(Status)) {
-                ERR("utf8_to_utf16 1 returned %08lx\n", Status);
-                free_fcb(fcb);
-                return Status;
-            }
-
-            name.Length = name.MaximumLength = (uint16_t)stringlen;
-
-            if (stringlen == 0)
-                name.Buffer = NULL;
-            else {
-                if (hl_alloc)
-                    ExFreePool(name.Buffer);
-
-                name.Buffer = ExAllocatePoolWithTag(PagedPool, name.MaximumLength, ALLOC_TAG);
-
-                if (!name.Buffer) {
-                    ERR("out of memory\n");
-                    free_fcb(fcb);
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-
-                Status = utf8_to_utf16(name.Buffer, stringlen, &stringlen, (char*)&rr[1], rr->name_len);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("utf8_to_utf16 2 returned %08lx\n", Status);
-                    ExFreePool(name.Buffer);
-                    free_fcb(fcb);
-                    return Status;
-                }
-
-                hl_alloc = true;
-            }
+        name->Buffer = ExAllocatePoolWithTag(PagedPool, max(hl->name.Length, sizeof(WCHAR)), ALLOC_TAG);
+        if (name->Buffer) {
+            name->Length = name->MaximumLength = hl->name.Length;
+            RtlCopyMemory(name->Buffer, hl->name.Buffer, name->Length);
         } else {
-            if (!Vcb->options.no_root_dir && subvol->id == BTRFS_FS_TREE_OBJECTID && Vcb->root_fileref->fcb->subvol != subvol) {
-                Status = open_fileref_by_inode(Vcb, Vcb->root_fileref->fcb->subvol, BTRFS_FIRST_FREE_OBJECTID, &parfr, Irp);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("open_fileref_by_inode returned %08lx\n", Status);
-                    free_fcb(fcb);
-                    return Status;
-                }
+            ERR("out of memory\n");
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+        }
 
-                name.Length = name.MaximumLength = sizeof(root_dir_utf16) - sizeof(WCHAR);
-                name.Buffer = (WCHAR*)root_dir_utf16;
-            } else {
-                ERR("couldn't find parent for subvol %I64x\n", subvol->id);
-                free_fcb(fcb);
-                return STATUS_INTERNAL_ERROR;
-            }
-        }
+        ExReleaseResourceLite(fcb->Header.Resource);
     } else {
-        Status = open_fileref_by_inode(Vcb, subvol, parent, &parfr, Irp);
-        if (!NT_SUCCESS(Status)) {
-            ERR("open_fileref_by_inode returned %08lx\n", Status);
-            free_fcb(fcb);
-            return Status;
-        }
+        ExReleaseResourceLite(fcb->Header.Resource);
+
+        *pfr = find_dirty_fileref(Vcb, fcb);
+        if (*pfr)
+            goto end;
+
+        Status = find_name_in_tree(Vcb, *subvol, *inode, name, &parent, Irp);
     }
 
-    Status = open_fileref_child(Vcb, parfr, &name, true, true, false, PagedPool, &fr, Irp);
+    if (!NT_SUCCESS(Status))
+        goto end;
 
-    if (hl_alloc)
-        ExFreePool(name.Buffer);
+    if (parent == *inode) { // subvolume root
+        ExFreePool(name->Buffer);
+        name->Buffer = NULL;
 
-    if (!NT_SUCCESS(Status)) {
-        ERR("open_fileref_child returned %08lx\n", Status);
+        Status = find_name_of_subvol(Vcb, subvol, inode, name, Irp);
+    } else
+        *inode = parent;
 
-        free_fcb(fcb);
-        free_fileref(parfr);
+end:
+    free_fcb(fcb);
 
-        return Status;
+    return Status;
+}
+
+// There can be any number of directories above the inode, too many to call ourselves for each of them. So go
+// up to the first one that is open, remembering the names, and then open them from there.
+NTSTATUS open_fileref_by_inode(_Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
+                               root* subvol, uint64_t inode, file_ref** pfr, PIRP Irp) {
+    NTSTATUS Status;
+    LIST_ENTRY names;
+    unsigned int depth = 0;
+    file_ref* fr = NULL;
+
+    InitializeListHead(&names);
+
+    while (!fr) {
+        name_bit* nb;
+
+        if (++depth > MAX_DIR_DEPTH) {
+            ERR("inode %I64x of subvol %I64x is its own parent\n", inode, subvol->id);
+            Status = STATUS_FILE_CORRUPT_ERROR;
+            goto end;
+        }
+
+        nb = ExAllocateFromPagedLookasideList(&Vcb->name_bit_lookaside);
+        if (!nb) {
+            ERR("out of memory\n");
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto end;
+        }
+
+        Status = find_fileref_or_name(Vcb, &subvol, &inode, &nb->us, &fr, Irp);
+
+        if (!NT_SUCCESS(Status) || fr) {
+            ExFreeToPagedLookasideList(&Vcb->name_bit_lookaside, nb);
+
+            if (!NT_SUCCESS(Status))
+                goto end;
+        } else
+            InsertHeadList(&names, &nb->list_entry);
+    }
+
+    while (!IsListEmpty(&names)) {
+        name_bit* nb = CONTAINING_RECORD(RemoveHeadList(&names), name_bit, list_entry);
+        file_ref* child;
+
+        Status = open_fileref_child(Vcb, fr, &nb->us, true, true, false, PagedPool, &child, Irp);
+
+        free_fileref(fr);
+        ExFreePool(nb->us.Buffer);
+        ExFreeToPagedLookasideList(&Vcb->name_bit_lookaside, nb);
+
+        if (!NT_SUCCESS(Status)) {
+            ERR("open_fileref_child returned %08lx\n", Status);
+            goto end;
+        }
+
+        fr = child;
     }
 
     *pfr = fr;
 
-    free_fcb(fcb);
-    free_fileref(parfr);
+end:
+    while (!IsListEmpty(&names)) {
+        name_bit* nb = CONTAINING_RECORD(RemoveHeadList(&names), name_bit, list_entry);
 
-    return STATUS_SUCCESS;
+        ExFreePool(nb->us.Buffer);
+        ExFreeToPagedLookasideList(&Vcb->name_bit_lookaside, nb);
+    }
+
+    return Status;
 }
 
 static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, PIRP Irp,

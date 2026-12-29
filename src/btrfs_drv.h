@@ -1830,6 +1830,8 @@ void delete_unused_orphan(_In_ file_ref* fileref, _In_opt_ PIRP Irp);
 // affected too.
 #define MAX_FILE_SIZE (1ull << 46)
 
+#define MAX_DIR_DEPTH 0x10000 // more than this can only be a loop
+
 // in bytes of UTF-16, as a REPARSE_DATA_BUFFER contains the target of a symlink twice and has 16-bit lengths
 #define MAX_LINK_LENGTH ((UINT16_MAX - offsetof(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer)) / 2)
 unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached);
