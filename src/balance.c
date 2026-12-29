@@ -3808,8 +3808,10 @@ end:
                         Vcb->superblock.total_bytes -= old_size - dev->devitem.total_bytes;
 
                         Status = do_write(Vcb, NULL);
-                        if (!NT_SUCCESS(Status))
+                        if (!NT_SUCCESS(Status)) {
                             ERR("do_write returned %08lx\n", Status);
+                            Vcb->balance.status = Status;
+                        }
 
                         free_trees(Vcb);
                     }
