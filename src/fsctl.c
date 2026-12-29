@@ -4288,7 +4288,7 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     LARGE_INTEGER time;
     struct btrfs_timespec now;
     ANSI_STRING utf8;
-    ULONG len, i;
+    ULONG len;
     SECURITY_SUBJECT_CONTEXT subjcont;
     PSID owner;
     BOOLEAN defaulted;
@@ -4337,16 +4337,18 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     if (bmn->inode != 0) {
         if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), Irp->RequestorMode))
             return STATUS_PRIVILEGE_NOT_HELD;
+
+        // the first of these is the root directory of the subvolume
+        if (bmn->inode <= BTRFS_FIRST_FREE_OBJECTID || bmn->inode > BTRFS_LAST_FREE_OBJECTID)
+            return STATUS_INVALID_PARAMETER;
     }
 
-    for (i = 0; i < bmn->namelen / sizeof(WCHAR); i++) {
-        if (bmn->name[i] == 0 || bmn->name[i] == '/')
-            return STATUS_OBJECT_NAME_INVALID;
-    }
+    name.Length = name.MaximumLength = bmn->namelen;
+    name.Buffer = bmn->name;
 
-    // don't allow files called . or ..
-    if (bmn->name[0] == '.' && (bmn->namelen == sizeof(WCHAR) || (bmn->namelen == 2 * sizeof(WCHAR) && bmn->name[1] == '.')))
-        return STATUS_OBJECT_NAME_INVALID;
+    Status = check_file_name_valid(&name, true, false);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     Status = utf16_to_utf8(NULL, 0, &len, bmn->name, bmn->namelen);
     if (!NT_SUCCESS(Status)) {
@@ -4378,9 +4380,6 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
         ExFreePool(utf8.Buffer);
         return Status;
     }
-
-    name.Length = name.MaximumLength = bmn->namelen;
-    name.Buffer = bmn->name;
 
     // so that no commit happens in between
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
