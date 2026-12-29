@@ -8601,6 +8601,7 @@ static void do_flush(device_extension* Vcb) {
     ExReleaseResourceLite(&Vcb->tree_lock);
 
     purge_mapped_orphans(cached, num_cached);
+    free_copy_buffers(Vcb);
 }
 
 /* Files that were deleted while programs had them mapped, and that nobody has mapped any more, are freed by the flush

@@ -5727,6 +5727,40 @@ static chunk* take_data_space(device_extension* Vcb, uint64_t length, uint64_t* 
     return found;
 }
 
+/* Getting a megabyte of memory from Windows and giving it back takes longer than copying one. So those of bigger writes are
+ * kept for the next ones, until the flush thread comes by. */
+#define COPY_BUFFER_SIZE 0x100000
+#define MIN_COPY_BUFFERED 0x10000 // smaller ones the pool has at hand
+#define MAX_COPY_BUFFERS 4
+
+static uint8_t* take_copy_buffer(device_extension* Vcb, ULONG length) {
+    if (length >= MIN_COPY_BUFFERED && length <= COPY_BUFFER_SIZE) {
+        PSLIST_ENTRY kept = InterlockedPopEntrySList(&Vcb->copy_buffers);
+
+        if (kept)
+            return (uint8_t*)kept;
+
+        length = COPY_BUFFER_SIZE;
+    }
+
+    return ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+}
+
+static void free_copy_buffer(device_extension* Vcb, uint8_t* data, ULONG length) {
+    if (length >= MIN_COPY_BUFFERED && length <= COPY_BUFFER_SIZE && QueryDepthSList(&Vcb->copy_buffers) < MAX_COPY_BUFFERS)
+        InterlockedPushEntrySList(&Vcb->copy_buffers, (PSLIST_ENTRY)data);
+    else
+        ExFreePool(data);
+}
+
+void free_copy_buffers(device_extension* Vcb) {
+    PSLIST_ENTRY kept;
+
+    while ((kept = InterlockedPopEntrySList(&Vcb->copy_buffers))) {
+        ExFreePool(kept);
+    }
+}
+
 /* A program can change its buffer while it's written, and so can whoever writes to the file through the cache or a mapped
  * view. What reached the disk wouldn't fit its checksum then, and couldn't be read any more; or the copies on several
  * disks would differ. So a copy is written. If there's no memory for one, NULL: the data is written as it is, which is
@@ -5739,14 +5773,14 @@ static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool
     if (pagefile || (fcb->inode_item.flags & BTRFS_INODE_NODATASUM && !(fcb->Vcb->data_flags & copies)))
         return NULL;
 
-    data = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+    data = take_copy_buffer(fcb->Vcb, length);
     if (!data)
         return NULL;
 
     try {
         RtlCopyMemory(data, buf, length);
     } except (EXCEPTION_EXECUTE_HANDLER) { // do_write_file will find that, too
-        ExFreePool(data);
+        free_copy_buffer(fcb->Vcb, data, length);
         data = NULL;
     }
 
@@ -5892,7 +5926,7 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
         ExFreePool(csum);
 
     if (copy)
-        ExFreePool(copy);
+        free_copy_buffer(Vcb, copy, length);
 
     return Status;
 
@@ -5904,7 +5938,7 @@ fail:
         ExFreePool(csum);
 
     if (copy)
-        ExFreePool(copy);
+        free_copy_buffer(Vcb, copy, length);
 
     return Status;
 }
@@ -6289,7 +6323,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         if (fileref)
             mark_fileref_dirty(fileref);
     } else {
-        bool compress = write_fcb_compressed(fcb), no_buf = false;
+        bool compress = write_fcb_compressed(fcb), no_buf = false, copied = false;
         uint8_t* data;
         uint8_t compress_type;
         unsigned int inline_len;
@@ -6327,7 +6361,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
 
         if (!make_inline && !compress && off64 == start_data && off64 + *length == end_data) {
             data = copy_changing_data(fcb, buf, *length, pagefile);
-            no_buf = !data;
+            copied = data != NULL;
+            no_buf = !copied;
 
             if (no_buf)
                 data = buf;
@@ -6449,12 +6484,19 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
 
             if (!NT_SUCCESS(Status)) {
                 ERR("do_write_file returned %08lx\n", Status);
-                if (!no_buf) ExFreePool(data);
+
+                if (copied)
+                    free_copy_buffer(Vcb, data, *length);
+                else if (!no_buf)
+                    ExFreePool(data);
+
                 goto end;
             }
         }
 
-        if (!no_buf)
+        if (copied)
+            free_copy_buffer(Vcb, data, *length);
+        else if (!no_buf)
             ExFreePool(data);
     }
 

@@ -2499,6 +2499,7 @@ static void init_volume(_Out_ device_extension* Vcb) {
     InitializeListHead(&Vcb->dirty_subvols);
     InitializeListHead(&Vcb->send_ops);
     InitializeListHead(&Vcb->DirNotifyList);
+    InitializeSListHead(&Vcb->copy_buffers);
     InitializeListHead(&Vcb->scrub.errors);
 
     ExInitializePagedLookasideList(&Vcb->tree_data_lookaside, NULL, NULL, 0, sizeof(tree_data), ALLOC_TAG, 0);
@@ -2617,6 +2618,7 @@ static void free_volume(_In_ device_extension* Vcb) {
     ExDeletePagedLookasideList(&Vcb->traverse_ptr_lookaside);
     ExDeletePagedLookasideList(&Vcb->batch_item_lookaside);
     ExDeletePagedLookasideList(&Vcb->fileref_lookaside);
+    free_copy_buffers(Vcb);
     ExDeletePagedLookasideList(&Vcb->fcb_lookaside);
     ExDeletePagedLookasideList(&Vcb->name_bit_lookaside);
     ExDeleteNPagedLookasideList(&Vcb->range_lock_lookaside);
@@ -7128,7 +7130,12 @@ static void check_cpu() {
 
     if (have_sse42) {
         TRACE("SSE4.2 is supported\n");
+#ifdef _AMD64_
+        init_crc32c_parallel();
+        calc_crc32c = calc_crc32c_parallel;
+#else
         calc_crc32c = calc_crc32c_hw;
+#endif
     } else
         TRACE("SSE4.2 not supported\n");
 

@@ -876,6 +876,7 @@ typedef struct _device_extension {
     _Has_lock_level_(tree_lock) ERESOURCE tree_lock;
     PNOTIFY_SYNC NotifySync;
     LIST_ENTRY DirNotifyList;
+    SLIST_HEADER copy_buffers; // see copy_changing_data
     bool need_write;
     bool stats_changed;
     uint64_t data_flags;
@@ -1616,6 +1617,7 @@ NTSTATUS insert_extent_chunk(_In_ device_extension* Vcb, _In_ fcb* fcb, _In_ chu
                              _In_ uint8_t compression, _In_ uint64_t ram_bytes,
                              _In_ bool file_write, _In_ uint64_t irp_offset, _In_opt_ write_batch* batch) __attribute__((nonnull(1,2,3)));
 
+void free_copy_buffers(device_extension* Vcb);
 NTSTATUS do_write_file(fcb* fcb, uint64_t start_data, uint64_t end_data, void* data, PIRP Irp, bool file_write, uint32_t irp_offset, LIST_ENTRY* rollback) __attribute__((nonnull(1, 4)));
 bool find_data_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t length, uint64_t* address) __attribute__((nonnull(1, 2, 4)));
 void get_raid56_lock_range(chunk* c, uint64_t address, uint64_t length, uint64_t* lockaddr, uint64_t* locklen) __attribute__((nonnull(1,4,5)));
