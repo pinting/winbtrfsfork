@@ -486,6 +486,8 @@ static NTSTATUS pdo_device_usage_notification(pdo_device_extension* pdode, PIRP 
             if (context.Status == STATUS_PENDING)
                 KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);
 
+            IoFreeIrp(Irp2);
+
             if (!NT_SUCCESS(context.Status)) {
                 ERR("IoCallDriver returned %08lx\n", context.Status);
                 ExReleaseResourceLite(&pdode->child_lock);
@@ -561,17 +563,15 @@ static NTSTATUS pnp_device_usage_notification(PDEVICE_OBJECT DeviceObject, PIRP 
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     device_extension* Vcb = DeviceObject->DeviceExtension;
 
-    if (IrpSp->Parameters.UsageNotification.InPath) {
-        switch (IrpSp->Parameters.UsageNotification.Type) {
-            case DeviceUsageTypePaging:
-            case DeviceUsageTypeHibernation:
-            case DeviceUsageTypeDumpFile:
-                IoAdjustPagingPathCount(&Vcb->page_file_count, IrpSp->Parameters.UsageNotification.InPath);
-                break;
+    switch (IrpSp->Parameters.UsageNotification.Type) {
+        case DeviceUsageTypePaging:
+        case DeviceUsageTypeHibernation:
+        case DeviceUsageTypeDumpFile:
+            IoAdjustPagingPathCount(&Vcb->page_file_count, IrpSp->Parameters.UsageNotification.InPath);
+            break;
 
-            default:
-                break;
-        }
+        default:
+            break;
     }
 
     IoSkipCurrentIrpStackLocation(Irp);
