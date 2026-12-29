@@ -4142,12 +4142,6 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         Status = excise_extents(Vcb, fcb, ded->TargetFileOffset.QuadPart, ded->TargetFileOffset.QuadPart + ded->ByteCount.QuadPart, Irp, &rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("excise_extents returned %08lx\n", Status);
-
-            while (!IsListEmpty(&newexts)) {
-                extent* ext = CONTAINING_RECORD(RemoveHeadList(&newexts), extent, list_entry);
-                ExFreePool(ext);
-            }
-
             goto end;
         }
 
@@ -4224,8 +4218,18 @@ end:
 
     if (NT_SUCCESS(Status))
         clear_rollback(&rollback);
-    else
+    else {
         do_rollback(Vcb, &rollback);
+
+        while (!IsListEmpty(&newexts)) { // those that we didn't get to add to the file
+            extent* ext = CONTAINING_RECORD(RemoveHeadList(&newexts), extent, list_entry);
+
+            if (ext->csum)
+                ExFreePool(ext->csum);
+
+            ExFreePool(ext);
+        }
+    }
 
     if (fcb != sourcefcb)
         ExReleaseResourceLite(sourcefcb->Header.Resource);
