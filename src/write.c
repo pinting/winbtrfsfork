@@ -5540,8 +5540,13 @@ void note_write_time(fcb* fcb, ccb* ccb) {
     if (!ccb->user_set_change_time)
         fcb->inode_item.ctime = now;
 
-    if (!ccb->user_set_write_time)
+    if (!ccb->user_set_write_time) {
         fcb->inode_item.mtime = now;
+
+        // when the data goes to the disk, or a handle is closed: whichever is first
+        if (ccb->fileref)
+            InterlockedExchange(&ccb->fileref->write_to_tell, 1);
+    }
 
     fcb->inode_item_changed = true;
 }
@@ -6544,7 +6549,9 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             if (set_times)
                 origii->mtime = now;
 
-            filter |= FILE_NOTIFY_CHANGE_LAST_WRITE;
+            // (a cached write is told about once: perhaps that was when its handle was closed)
+            if (set_times || fcb->ads || !fileref || InterlockedExchange(&fileref->write_to_tell, 0))
+                filter |= FILE_NOTIFY_CHANGE_LAST_WRITE;
         }
 
         mark_fcb_dirty(fcb->ads ? fileref->parent->fcb : fcb);

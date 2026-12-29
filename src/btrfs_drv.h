@@ -397,6 +397,7 @@ typedef struct _file_ref {
     dir_child* dead_dc; // what dc was, see retire_dir_child
     char* dead_utf8;
 
+    LONG write_to_tell; // a program wrote through the cache, and those who watch the folder haven't been told yet
     LONG changes_to_tell; // FILE_NOTIFY_CHANGE_ flags: a work item is about to report them (see queue_notification_fcb)
 
     bool dirty;
