@@ -34,6 +34,11 @@ typedef struct send_dir {
 } send_dir;
 
 typedef struct {
+    uint64_t inode;
+    LIST_ENTRY list_entry;
+} dir_above;
+
+typedef struct {
     LIST_ENTRY list_entry;
     uint64_t inode;
     uint64_t gen;
@@ -734,6 +739,106 @@ static NTSTATUS get_inode_gen(send_context* context, root* r, uint64_t inode, ui
     return STATUS_SUCCESS;
 }
 
+static bool is_dir_known(send_context* context, uint64_t inode, uint64_t gen) {
+    LIST_ENTRY* le;
+
+    le = context->dirs.Flink;
+    while (le != &context->dirs) {
+        send_dir* sd = CONTAINING_RECORD(le, send_dir, list_entry);
+
+        if (sd->inode > inode)
+            break;
+        else if (sd->inode == inode && sd->gen == gen)
+            return true;
+
+        le = le->Flink;
+    }
+
+    return false;
+}
+
+// Finds a directory of the parent snapshot, and adds all that are above it first, beginning with the topmost.
+// If find_send_dir did this by calling itself, a deep enough directory would overflow the stack.
+static NTSTATUS add_dirs_above(send_context* context, uint64_t dir, send_dir** psd) {
+    NTSTATUS Status;
+    LIST_ENTRY dirs;
+    unsigned int depth = 0;
+
+    InitializeListHead(&dirs);
+
+    while (true) {
+        dir_above* da;
+        struct btrfs_key searchkey;
+        traverse_ptr tp;
+        uint64_t gen;
+
+        if (++depth > MAX_DIR_DEPTH) {
+            ERR("inode %I64x is its own parent\n", dir);
+            Status = STATUS_FILE_CORRUPT_ERROR;
+            goto end;
+        }
+
+        da = ExAllocatePoolWithTag(PagedPool, sizeof(dir_above), ALLOC_TAG);
+        if (!da) {
+            ERR("out of memory\n");
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto end;
+        }
+
+        da->inode = dir;
+        InsertHeadList(&dirs, &da->list_entry);
+
+        if (dir == BTRFS_FIRST_FREE_OBJECTID)
+            break;
+
+        Status = get_inode_gen(context, context->parent, dir, &gen);
+        if (!NT_SUCCESS(Status)) {
+            ERR("get_inode_gen returned %08lx\n", Status);
+            goto end;
+        }
+
+        if (gen == NO_GENERATION || is_dir_known(context, dir, gen))
+            break;
+
+        searchkey.objectid = dir;
+        searchkey.type = BTRFS_INODE_REF_KEY;
+        searchkey.offset = 0xffffffffffffffff;
+
+        Status = find_item(context->Vcb, context->parent, &tp, &searchkey, false, NULL);
+        if (!NT_SUCCESS(Status)) {
+            ERR("find_item returned %08lx\n", Status);
+            goto end;
+        }
+
+        if (tp.item->key.objectid != searchkey.objectid || tp.item->key.type != searchkey.type)
+            break;
+
+        dir = tp.item->key.offset;
+    }
+
+    while (!IsListEmpty(&dirs)) {
+        dir_above* da = CONTAINING_RECORD(RemoveHeadList(&dirs), dir_above, list_entry);
+
+        Status = find_send_dir(context, da->inode, true, psd, NULL);
+
+        ExFreePool(da);
+
+        if (!NT_SUCCESS(Status)) {
+            ERR("find_send_dir returned %08lx\n", Status);
+            goto end;
+        }
+    }
+
+    Status = STATUS_SUCCESS;
+
+end:
+    while (!IsListEmpty(&dirs)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&dirs), dir_above, list_entry));
+    }
+
+    return Status;
+}
+
 static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, send_dir** psd, bool* added_dummy) {
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -823,9 +928,9 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, s
             if (tp.item->key.offset == BTRFS_FIRST_FREE_OBJECTID)
                 parent = context->root_dir;
             else {
-                Status = find_send_dir(context, tp.item->key.offset, true, &parent, NULL);
+                Status = add_dirs_above(context, tp.item->key.offset, &parent);
                 if (!NT_SUCCESS(Status)) {
-                    ERR("find_send_dir returned %08lx\n", Status);
+                    ERR("add_dirs_above returned %08lx\n", Status);
                     return Status;
                 }
             }
