@@ -559,12 +559,12 @@ NTSTATUS load_dir_children(_Requires_lock_held_(_Curr_->tree_lock) device_extens
         }
 
         Status = RtlUpcaseUnicodeString(&dc->name_uc, &dc->name, true);
-        if (!NT_SUCCESS(Status)) {
+        if (!NT_SUCCESS(Status)) { // out of memory, so again don't leave the name out
             ERR("RtlUpcaseUnicodeString returned %08lx\n", Status);
             ExFreePool(dc->utf8.Buffer);
             ExFreePool(dc->name.Buffer);
             ExFreePool(dc);
-            goto cont;
+            return Status;
         }
 
         dc->hash = calc_crc32c(0xffffffff, (uint8_t*)dc->name.Buffer, dc->name.Length);
@@ -633,7 +633,7 @@ cont:
                 ExFreePool(dc->utf8.Buffer);
                 ExFreePool(dc->name.Buffer);
                 ExFreePool(dc);
-                goto cont;
+                return Status;
             }
 
             dc->hash = calc_crc32c(0xffffffff, (uint8_t*)dc->name.Buffer, dc->name.Length);
