@@ -221,10 +221,6 @@ NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uin
     } else
         fnus = *filename;
 
-    Status = check_file_name_valid(filename, false, false);
-    if (!NT_SUCCESS(Status))
-        goto end;
-
     hash = calc_crc32c(0xffffffff, (uint8_t*)fnus.Buffer, fnus.Length);
 
     if (!ExIsResourceAcquiredSharedLite(&fcb->nonpaged->dir_children_lock)) {
@@ -259,7 +255,11 @@ NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uin
         goto end;
     }
 
-    Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    // (only now: Linux makes files with names that Windows doesn't allow, and an ID leads to them)
+    Status = check_file_name_valid(filename, false, false);
+
+    if (NT_SUCCESS(Status))
+        Status = STATUS_OBJECT_NAME_NOT_FOUND;
 
 end:
     if (locked)
