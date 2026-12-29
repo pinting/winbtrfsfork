@@ -1568,6 +1568,30 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
     return STATUS_SUCCESS;
 }
 
+/* The part of a request's buffer that buf points to, if it does. Only for one that nobody else uses meanwhile: when it reads
+ * pages, the memory manager can give a dummy page several times, for those that it has already, and to several requests. */
+static PMDL get_part_of_request(PIRP Irp, uint8_t* buf, uint32_t length) {
+    uint8_t* start;
+    uint8_t* va;
+    PMDL mdl;
+
+    if (!Irp || !Irp->MdlAddress || Irp->Flags & IRP_PAGING_IO)
+        return NULL;
+
+    start = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+
+    if (!start || buf < start || (size_t)(buf - start) + length > MmGetMdlByteCount(Irp->MdlAddress))
+        return NULL;
+
+    va = (uint8_t*)MmGetMdlVirtualAddress(Irp->MdlAddress) + (buf - start);
+
+    mdl = alloc_mdl_patiently(va, length);
+    if (mdl)
+        IoBuildPartialMdl(Irp->MdlAddress, mdl, va, length);
+
+    return mdl;
+}
+
 NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t length, _In_reads_bytes_opt_(length*sizeof(uint32_t)/Vcb->superblock.sectorsize) void* csum,
                    _In_ bool is_tree, _Out_writes_bytes_(length) uint8_t* buf, _In_opt_ chunk* c, _Out_opt_ chunk** pc, _In_opt_ PIRP Irp, _In_ uint64_t generation, _In_ bool file_read,
                    _In_ ULONG priority) {
@@ -1669,6 +1693,10 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         type = BTRFS_BLOCK_GROUP_DUP;
         allowed_missing = 0;
     }
+
+    // Stripes are put together from whole pages (as in prepare_raid0_write).
+    if (type != BTRFS_BLOCK_GROUP_DUP && (ULONG_PTR)buf % PAGE_SIZE != 0)
+        file_read = true;
 
     RtlZeroMemory(&context, sizeof(read_data_context));
     KeInitializeEvent(&context.Event, NotificationEvent, false);
@@ -2020,6 +2048,15 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         context.stripes[i].stripeend = context.stripes[i].stripestart + length;
 
         if (file_read) {
+            context.stripes[i].mdl = get_part_of_request(Irp, buf, length);
+
+            if (context.stripes[i].mdl)
+                file_read = false;
+        }
+
+        if (context.stripes[i].mdl)
+            TRACE("reading into the request's own pages\n");
+        else if (file_read) {
             context.va = alloc_patiently(NonPagedPool, length);
 
             if (!context.va) {
@@ -3655,7 +3692,7 @@ NTSTATUS do_read(PIRP Irp, bool wait, ULONG* bytes_read) {
     }
 
     if (start >= (uint64_t)fcb->Header.ValidDataLength.QuadPart) {
-        length = (ULONG)min(length, min(start + length, (uint64_t)fcb->Header.FileSize.QuadPart) - fcb->Header.ValidDataLength.QuadPart);
+        length = (ULONG)min(length, (uint64_t)fcb->Header.FileSize.QuadPart - start);
         RtlZeroMemory(data, length);
         Irp->IoStatus.Information = *bytes_read = length;
         return STATUS_SUCCESS;
