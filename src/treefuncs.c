@@ -387,6 +387,11 @@ NTSTATUS skip_to_difference(device_extension* Vcb, traverse_ptr* tp, traverse_pt
         t2 = t2->parent;
     } while (t1 && t2 && t1->header.bytenr == t2->header.bytenr);
 
+    if (!t1 || !t2) {
+        ERR("the top of subvol %I64x is also in subvol %I64x\n", t1 ? tp2->tree->root->id : tp->tree->root->id, t1 ? tp->tree->root->id : tp2->tree->root->id);
+        return STATUS_FILE_CORRUPT_ERROR;
+    }
+
     while (true) {
         traverse_ptr tp3, tp4;
 
