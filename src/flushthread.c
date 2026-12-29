@@ -7756,6 +7756,27 @@ static NTSTATUS flush_subvol(device_extension* Vcb, root* r, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+// The log only changes fields in the first 512 bytes of a superblock, which can't be torn. But if the volume
+// is encrypted with larger sectors than this, a changed byte can change everything after it on the disk. In
+// that case the copies also have to refer to the log. There's no need to flush them, as this happens before
+// the main superblock gets written again.
+static NTSTATUS update_superblock_copies(device_extension* Vcb) {
+    LIST_ENTRY* le;
+
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices) {
+        device* dev = CONTAINING_RECORD(le, device, list_entry);
+
+        // 0 means that it's unknown
+        if (has_superblock_copy(dev) && dev->devobj->SectorSize != 512)
+            return send_superblocks2(Vcb, &Vcb->log.superblock, true, true);
+
+        le = le->Flink;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 // Everything written so far has to be on disk before the superblock is, and that before we return.
 NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t level) {
     NTSTATUS Status;
@@ -7773,7 +7794,13 @@ NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t
     if (!NT_SUCCESS(Status))
         return Status;
 
-    return Vcb->options.no_barrier ? STATUS_SUCCESS : flush_disk_caches(Vcb);
+    if (!Vcb->options.no_barrier) {
+        Status = flush_disk_caches(Vcb);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    return update_superblock_copies(Vcb);
 }
 
 // Keep a copy of the last commit's superblock for the log, as from now on Vcb->superblock belongs to the next
