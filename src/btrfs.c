@@ -3345,8 +3345,13 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
         /* In rare instances CcUninitializeCacheMap can block - we need to make
            sure we're not holding tree_lock if it does. */
-        if (uninitialize_cache_map)
-            CcUninitializeCacheMap(FileObject, NULL, NULL);
+        if (uninitialize_cache_map) {
+            LARGE_INTEGER zero;
+
+            // there's nothing left to write for a deleted file, see forget_cached_file
+            zero.QuadPart = 0;
+            CcUninitializeCacheMap(FileObject, fcb->deleted && fcb->open_count == 0 ? &zero : NULL, NULL);
+        }
 
         // if a file is deleted through a write-through handle, it has to be gone from the disk when
         // CloseHandle returns

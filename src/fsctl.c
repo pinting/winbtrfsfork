@@ -38,6 +38,7 @@
 #define SEF_SACL_AUTO_INHERIT 0x02
 
 extern PDRIVER_OBJECT drvobj;
+extern tCcGetFileObjectFromSectionPtrsRef fCcGetFileObjectFromSectionPtrsRef;
 extern tFsRtlCheckLockForOplockRequest fFsRtlCheckLockForOplockRequest;
 extern tFsRtlAreThereCurrentOrInProgressFileLocks fFsRtlAreThereCurrentOrInProgressFileLocks;
 
@@ -2484,6 +2485,27 @@ void write_unwritten(device_extension* Vcb) {
     } while (num == 1024);
 }
 
+// The cache manager still counts pages as dirty after CcPurgeCacheSection has discarded them, and keeps the file
+// object until the lazy writer has gone through them all. With thousands of files this can take minutes. Setting
+// the size to 0 makes it let go of the file immediately. Called without holding any locks, for files that nobody
+// has open and whose data is no longer needed.
+static void forget_cached_file(fcb* fcb) {
+    PFILE_OBJECT cached;
+    LARGE_INTEGER zero;
+
+    if (!fCcGetFileObjectFromSectionPtrsRef || !fcb->nonpaged->segment_object.SharedCacheMap)
+        return;
+
+    cached = fCcGetFileObjectFromSectionPtrsRef(&fcb->nonpaged->segment_object);
+    if (!cached)
+        return;
+
+    zero.QuadPart = 0;
+    CcUninitializeCacheMap(cached, &zero, NULL);
+
+    ObDereferenceObject(cached);
+}
+
 // Closes all files of a volume that's going away. When the last handle to a file is closed, the memory
 // manager keeps its data section for as long as it wants, along with the file object that the cache was set
 // up with. This keeps the volume, its device and the device it was mounted on alive, so that for instance a
@@ -2544,6 +2566,10 @@ void purge_fcb_caches(device_extension* Vcb) {
         MmForceSectionClosed(&fcbs[i]->nonpaged->segment_object, true);
         ExReleaseResourceLite(fcbs[i]->Header.Resource);
         ExReleaseResourceLite(&Vcb->tree_lock);
+
+        if (fcbs[i]->open_count == 0 && (fcbs[i]->deleted || Vcb->removing))
+            forget_cached_file(fcbs[i]);
+
         free_fcb(fcbs[i]);
     }
 
