@@ -79,6 +79,7 @@ typedef struct {
     root* parent;
     uint8_t* data;
     ULONG datalen;
+    bool overflow; // something didn't fit
     ULONG num_clones;
     root** clones;
     LIST_ENTRY orphans;
@@ -123,35 +124,77 @@ typedef struct {
 #define MAX_SEND_WRITE 0xc000 // 48 KB
 #define SEND_BUFFER_LENGTH 0x100000 // 1 MB
 
+// We wait for the reader whenever there's more in the buffer than SEND_BUFFER_LENGTH. This is how much can
+// get added until the next time that we look.
+#define SEND_BUFFER_EXTRA 0x40000 // 256 KB
+
 static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, send_dir** psd, bool* added_dummy);
 static NTSTATUS wait_for_flush(send_context* context);
 
+// Returns NULL if there's no room for it. This happens if the paths are extremely long, and makes the whole
+// send fail.
+static uint8_t* send_reserve(send_context* context, ULONG length) {
+    uint8_t* ptr = &context->data[context->datalen];
+
+    if (context->overflow || length > SEND_BUFFER_LENGTH + SEND_BUFFER_EXTRA - context->datalen) {
+        context->overflow = true;
+        return NULL;
+    }
+
+    context->datalen += length;
+
+    return ptr;
+}
+
+static NTSTATUS check_overflow(send_context* context) {
+    if (!context->overflow)
+        return STATUS_SUCCESS;
+
+    ERR("paths of inode %I64x are too long\n", context->lastinode.inode);
+
+    return STATUS_NAME_TOO_LONG;
+}
+
 static void send_command(send_context* context, uint16_t cmd) {
-    struct btrfs_cmd_header* bsc = (struct btrfs_cmd_header*)&context->data[context->datalen];
+    struct btrfs_cmd_header* bsc = (struct btrfs_cmd_header*)send_reserve(context, sizeof(struct btrfs_cmd_header));
+
+    if (!bsc)
+        return;
 
     bsc->cmd = cmd;
     bsc->crc = 0;
-
-    context->datalen += sizeof(struct btrfs_cmd_header);
 }
 
 static void send_command_finish(send_context* context, ULONG pos) {
     struct btrfs_cmd_header* bsc = (struct btrfs_cmd_header*)&context->data[pos];
 
+    if (context->overflow) // it's incomplete
+        return;
+
     bsc->len = context->datalen - pos - sizeof(struct btrfs_cmd_header);
     bsc->crc = calc_crc32c(0, (uint8_t*)bsc, context->datalen - pos);
 }
 
-static void send_add_tlv(send_context* context, uint16_t type, void* data, uint16_t length) {
-    struct btrfs_tlv_header* tlv = (struct btrfs_tlv_header*)&context->data[context->datalen];
+// If data is NULL, the caller has to fill in the part that's returned, unless that's NULL too.
+static uint8_t* send_add_tlv(send_context* context, uint16_t type, void* data, ULONG length) {
+    struct btrfs_tlv_header* tlv;
+
+    if (length > UINT16_MAX) {
+        context->overflow = true;
+        return NULL;
+    }
+
+    tlv = (struct btrfs_tlv_header*)send_reserve(context, sizeof(struct btrfs_tlv_header) + length);
+    if (!tlv)
+        return NULL;
 
     tlv->tlv_type = type;
-    tlv->tlv_len = length;
+    tlv->tlv_len = (uint16_t)length;
 
     if (length > 0 && data)
         RtlCopyMemory(&tlv[1], data, length);
 
-    context->datalen += sizeof(struct btrfs_tlv_header) + length;
+    return (uint8_t*)&tlv[1];
 }
 
 static char* uint64_to_char(uint64_t num, char* buf) {
@@ -582,10 +625,11 @@ static NTSTATUS send_add_dir(send_context* context, uint64_t inode, uint64_t gen
     return STATUS_SUCCESS;
 }
 
-static __inline uint16_t find_path_len(send_dir* parent, uint16_t namelen) {
-    uint16_t len = namelen;
+// Anything over UINT16_MAX is too long to be sent, so it stops there.
+static __inline ULONG find_path_len(send_dir* parent, uint16_t namelen) {
+    ULONG len = namelen;
 
-    while (parent && parent->namelen > 0) {
+    while (parent && parent->namelen > 0 && len <= UINT16_MAX) {
         len += parent->namelen + 1;
         parent = parent->parent;
     }
@@ -609,18 +653,22 @@ static void find_path(char* path, send_dir* parent, char* name, ULONG namelen) {
 }
 
 static void send_add_tlv_path(send_context* context, uint16_t type, send_dir* parent, char* name, uint16_t namelen) {
-    uint16_t len = find_path_len(parent, namelen);
+    char* path = (char*)send_add_tlv(context, type, NULL, find_path_len(parent, namelen));
 
-    send_add_tlv(context, type, NULL, len);
-
-    if (len > 0)
-        find_path((char*)&context->data[context->datalen - len], parent, name, namelen);
+    if (path)
+        find_path(path, parent, name, namelen);
 }
 
 static NTSTATUS set_path(send_context* context, send_dir* parent, char* name, uint16_t namelen) {
-    uint16_t len = find_path_len(parent, namelen);
-    char* path = ExAllocatePoolWithTag(PagedPool, len + 1, ALLOC_TAG);
+    ULONG len = find_path_len(parent, namelen);
+    char* path;
 
+    if (len > UINT16_MAX) {
+        ERR("path of inode %I64x is too long\n", context->lastinode.inode);
+        return STATUS_NAME_TOO_LONG;
+    }
+
+    path = ExAllocatePoolWithTag(PagedPool, len + 1, ALLOC_TAG);
     if (!path) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -659,7 +707,7 @@ static NTSTATUS found_path(send_context* context, send_dir* parent, char* name, 
     }
 
     if (context->lastinode.o) {
-        uint16_t pathlen;
+        NTSTATUS Status;
 
         if (context->lastinode.o->sd) {
             if (context->lastinode.o->sd->name)
@@ -676,18 +724,11 @@ static NTSTATUS found_path(send_context* context, send_dir* parent, char* name, 
             context->lastinode.o->sd->parent = parent;
         }
 
-        if (context->lastinode.path)
-            ExFreePool(context->lastinode.path);
-
-        pathlen = find_path_len(parent, namelen);
-        context->lastinode.path = ExAllocatePoolWithTag(PagedPool, pathlen + 1, ALLOC_TAG);
-        if (!context->lastinode.path) {
-            ERR("out of memory\n");
-            return STATUS_INSUFFICIENT_RESOURCES;
+        Status = set_path(context, parent, name, namelen);
+        if (!NT_SUCCESS(Status)) {
+            ERR("set_path returned %08lx\n", Status);
+            return Status;
         }
-
-        find_path(context->lastinode.path, parent, name, namelen);
-        context->lastinode.path[pathlen] = 0;
 
         RemoveEntryList(&context->lastinode.o->list_entry);
         ExFreePool(context->lastinode.o);
@@ -1205,14 +1246,10 @@ static void send_truncate_command(send_context* context, char* path, uint64_t si
 
 static NTSTATUS send_unlink_command(send_context* context, send_dir* parent, uint16_t namelen, char* name) {
     ULONG pos = context->datalen;
-    uint16_t pathlen;
 
     send_command(context, BTRFS_SEND_C_UNLINK);
 
-    pathlen = find_path_len(parent, namelen);
-    send_add_tlv(context, BTRFS_SEND_A_PATH, NULL, pathlen);
-
-    find_path((char*)&context->data[context->datalen - pathlen], parent, name, namelen);
+    send_add_tlv_path(context, BTRFS_SEND_A_PATH, parent, name, namelen);
 
     send_command_finish(context, pos);
 
@@ -1484,6 +1521,17 @@ static NTSTATUS break_cycle(send_context* context, send_dir* target) {
         send_dir *sd = target, *moving = NULL;
         ref* r;
 
+        if (context->datalen > SEND_BUFFER_LENGTH) {
+            Status = wait_for_flush(context);
+            if (!NT_SUCCESS(Status)) {
+                ERR("wait_for_flush returned %08lx\n", Status);
+                return Status;
+            }
+
+            if (context->send->cancelling)
+                return STATUS_SUCCESS;
+        }
+
         while (sd && sd != context->lastinode.sd) {
             if (!moving && sd->parent && sd->inode != BTRFS_FIRST_FREE_OBJECTID) {
                 struct btrfs_key searchkey;
@@ -1597,6 +1645,9 @@ static NTSTATUS flush_refs(send_context* context) {
                 ERR("break_cycle returned %08lx\n", Status);
                 return Status;
             }
+
+            if (context->send->cancelling)
+                return STATUS_SUCCESS;
 
             // the above might have changed this directory's path
             if (!context->lastinode.o) {
@@ -2013,6 +2064,10 @@ static NTSTATUS wait_for_flush(send_context* context) {
     NTSTATUS Status;
     struct btrfs_key key1, key2;
 
+    Status = check_overflow(context);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
     if (!context->ended1)
         key1 = context->tp.item->key;
 
@@ -2238,13 +2293,18 @@ static bool send_add_tlv_clone_path(send_context* context, root* r, uint64_t ino
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
-    uint16_t len = 0;
+    ULONG len = 0;
     uint64_t num;
     uint8_t* ptr;
 
     num = inode;
 
     while (num != BTRFS_FIRST_FREE_OBJECTID) {
+        if (len > UINT16_MAX) { // or it's its own parent
+            ERR("path of inode %I64x is too long\n", inode);
+            return false;
+        }
+
         searchkey.objectid = num;
         searchkey.type = BTRFS_INODE_EXTREF_KEY;
         searchkey.offset = 0xffffffffffffffff;
@@ -2286,8 +2346,14 @@ static bool send_add_tlv_clone_path(send_context* context, root* r, uint64_t ino
         }
     }
 
-    send_add_tlv(context, BTRFS_SEND_A_CLONE_PATH, NULL, len);
-    ptr = &context->data[context->datalen];
+    if (len > UINT16_MAX)
+        return false;
+
+    ptr = send_add_tlv(context, BTRFS_SEND_A_CLONE_PATH, NULL, len);
+    if (!ptr)
+        return false;
+
+    ptr += len;
 
     num = inode;
 
@@ -2589,9 +2655,26 @@ static NTSTATUS flush_extents(send_context* context) {
     }
 
     while (!IsListEmpty(&context->lastinode.exts)) {
-        send_ext* se = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.exts), send_ext, list_entry);
-        send_ext* se2 = context->parent ? CONTAINING_RECORD(RemoveHeadList(&context->lastinode.oldexts), send_ext, list_entry) : NULL;
+        send_ext *se, *se2;
         ULONG pos;
+
+        if (context->datalen > SEND_BUFFER_LENGTH) {
+            Status = wait_for_flush(context);
+            if (!NT_SUCCESS(Status)) {
+                ERR("wait_for_flush returned %08lx\n", Status);
+                return Status;
+            }
+
+            if (context->send->cancelling)
+                return STATUS_SUCCESS;
+        }
+
+        se = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.exts), send_ext, list_entry);
+
+        if (IsListEmpty(&context->lastinode.oldexts))
+            se2 = NULL;
+        else
+            se2 = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.oldexts), send_ext, list_entry);
 
         if (se2) {
             if (se->data.type == BTRFS_FILE_EXTENT_INLINE && se2->data.type == BTRFS_FILE_EXTENT_INLINE &&
@@ -2637,6 +2720,7 @@ static NTSTATUS flush_extents(send_context* context) {
 
         if (se->data.disk_num_bytes == 0) { // write sparse
             uint64_t off, offset;
+            uint8_t* zeros;
 
             for (off = se->data.offset; off < se->data.offset + se->data.num_bytes; off += MAX_SEND_WRITE) {
                 uint16_t length = (uint16_t)min(min(se->data.offset + se->data.num_bytes - off, MAX_SEND_WRITE), context->lastinode.size - (se->offset + off - se->data.offset));
@@ -2666,8 +2750,9 @@ static NTSTATUS flush_extents(send_context* context) {
                 offset = se->offset + off - se->data.offset;
                 send_add_tlv(context, BTRFS_SEND_A_FILE_OFFSET, &offset, sizeof(uint64_t));
 
-                send_add_tlv(context, BTRFS_SEND_A_DATA, NULL, length);
-                RtlZeroMemory(&context->data[context->datalen - length], length);
+                zeros = send_add_tlv(context, BTRFS_SEND_A_DATA, NULL, length);
+                if (zeros)
+                    RtlZeroMemory(zeros, length);
 
                 send_command_finish(context, pos);
             }
@@ -2970,6 +3055,18 @@ static NTSTATUS finish_inode(send_context* context) {
             pending_rmdir* pr = CONTAINING_RECORD(le, pending_rmdir, list_entry);
 
             if (pr->last_child_inode <= context->lastinode.inode) {
+                // a file can have had names in any number of directories
+                if (context->datalen > SEND_BUFFER_LENGTH) {
+                    Status = wait_for_flush(context);
+                    if (!NT_SUCCESS(Status)) {
+                        ERR("wait_for_flush returned %08lx\n", Status);
+                        return Status;
+                    }
+
+                    if (context->send->cancelling)
+                        return STATUS_SUCCESS;
+                }
+
                 le = le->Flink;
 
                 send_rmdir_command(context, pr->sd->namelen, pr->sd->name);
@@ -2992,6 +3089,10 @@ static NTSTATUS finish_inode(send_context* context) {
                 break;
         }
     }
+
+    Status = check_overflow(context);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     context->lastinode.inode = 0;
     context->lastinode.o = NULL;
@@ -3848,10 +3949,12 @@ static void __stdcall send_thread(void* ctx) {
 
     ExReleaseResourceLite(&context->Vcb->tree_lock);
 
+    Status = check_overflow(context);
+    if (!NT_SUCCESS(Status))
+        goto end;
+
     KeSetEvent(&context->buffer_event, 0, true);
     KeWaitForSingleObject(&context->send->cleared_event, Executive, KernelMode, false, NULL);
-
-    Status = STATUS_SUCCESS;
 
 end:
     if (!NT_SUCCESS(Status) && context->send->ccb)
@@ -4157,7 +4260,7 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
     InitializeListHead(&context->lastinode.exts);
     InitializeListHead(&context->lastinode.oldexts);
 
-    context->data = ExAllocatePoolWithTag(PagedPool, SEND_BUFFER_LENGTH + (2 * MAX_SEND_WRITE), ALLOC_TAG); // give ourselves some wiggle room
+    context->data = ExAllocatePoolWithTag(PagedPool, SEND_BUFFER_LENGTH + SEND_BUFFER_EXTRA, ALLOC_TAG);
     if (!context->data) {
         ERR("out of memory\n");
         ExFreePool(context);
