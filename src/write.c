@@ -36,19 +36,20 @@ extern tCcCopyWriteEx fCcCopyWriteEx;
 extern tFsRtlUpdateDiskCounters fFsRtlUpdateDiskCounters;
 extern bool diskacc;
 
-/* Space for cached writes.
- *
- * A cached write only copies its data into the cache: the extents are allocated when the pages are
- * written out, which can be many seconds later. If there's no room left by then, that paging write
- * fails, and the dirty pages can be neither written nor dropped - while the program has been told that
- * its data was written. The cache manager then holds back every writer of the volume in CcCanIWrite,
- * for good. So the space is reserved when the data enters the cache, and a write that doesn't fit
- * fails there with STATUS_DISK_FULL.
- *
- * Each FCB keeps a sorted list of the ranges of its cached data that space has been reserved for, and
- * Vcb->data_reserved is their total. A range is released when it's been written out, or when the file is
- * truncated or freed. As Btrfs copies on write, an overwrite needs space as much as an extension does,
- * except where the data is written in place (see reserve_except_in_place). */
+// Space reservation for cached writes.
+//
+// A cached write only copies data into the cache. The extents get allocated when the pages are written out,
+// possibly many seconds later. If the disk is full by then the paging write fails, and the pages can neither
+// be written nor dropped, although the program was told that the write succeeded. The cache manager then
+// blocks every writer on the volume in CcCanIWrite, permanently.
+//
+// So we reserve the space when the data enters the cache, and fail the write with STATUS_DISK_FULL if it
+// doesn't fit.
+//
+// Each FCB has a sorted list of the ranges which have space reserved, and Vcb->data_reserved is the total. A
+// range is released when it is written out, or when the file is truncated or freed. Because of copy-on-write,
+// overwriting needs as much space as extending, except for data written in place (see
+// reserve_except_in_place).
 
 #define DATA_AVAIL_MAX_AGE 10000000 // 1 second, in units of 100 ns
 #define META_MARGIN 0x800000 // 8 MB
@@ -78,11 +79,10 @@ static void profile_factor(device_extension* Vcb, uint64_t flags, uint64_t* nfac
     }
 }
 
-/* How much data could be written now: what's free in the data chunks, and the unallocated space,
- * except for what metadata needs. A commit fails, and the volume drops into readonly mode, if the
- * metadata left free and the metadata chunks that could still be allocated are less than the reserve
- * test_not_full works out - so data has to leave that much, and some more for the metadata that's
- * written in the meantime. */
+// Returns how much data could be written now: the free space in the data chunks plus the unallocated space,
+// minus what metadata needs. If metadata drops below the reserve calculated in test_not_full, the commit
+// fails and the volume goes readonly. So data has to leave that much, plus a margin for metadata written in
+// the meantime.
 static uint64_t data_space_available(device_extension* Vcb) {
     uint64_t data_free = 0, meta_free = 0, unalloc = 0, meta_need, keep, nfactor, dfactor;
     bool mixed = Vcb->data_flags & BTRFS_BLOCK_GROUP_METADATA;
@@ -125,7 +125,7 @@ static uint64_t data_space_available(device_extension* Vcb) {
 
     ExReleaseResourceLite(&Vcb->chunk_lock);
 
-    // the same reserve as in test_not_full
+    // same reserve as in test_not_full
     meta_need = Vcb->extent_root->root_item.bytes_used + Vcb->root_root->root_item.bytes_used;
     if (Vcb->checksum_root)
         meta_need += Vcb->checksum_root->root_item.bytes_used;
@@ -144,7 +144,7 @@ static uint64_t data_space_available(device_extension* Vcb) {
     if (meta_free >= meta_need)
         keep = 0;
     else {
-        // the unallocated space that metadata chunks need
+        // unallocated space needed for metadata chunks
         profile_factor(Vcb, Vcb->metadata_flags, &nfactor, &dfactor);
 
         if (meta_free + (unalloc * nfactor / dfactor) < meta_need)
@@ -169,9 +169,8 @@ static uint64_t reserved_overlap(fcb* fcb, uint64_t start, uint64_t end) {
     return overlap;
 }
 
-/* Reserves space for the data that's about to be cached in [start, end) of the file. With may_recalc
- * false (fast I/O), it relies on the figure worked out last time, and never waits for a lock but
- * the reservations' own. */
+// Reserves space for data about to be cached in [start, end). If may_recalc is false (fast I/O), use the
+// figure calculated last time, and don't wait for any lock other than that of the reservations.
 NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_recalc) {
     device_extension* Vcb = fcb->Vcb;
     uint64_t sector = Vcb->superblock.sectorsize, uncovered, avail = 0;
@@ -228,9 +227,8 @@ NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_rec
     return STATUS_DISK_FULL;
 }
 
-/* Releases the reservations in [start, end) of the file. written says whether the data has been
- * written out: it's taken up about as much space as was reserved for it then. Returns how much
- * of the range was reserved. */
+// Releases the reservations in [start, end), and returns how much of the range was reserved. If written is
+// true the data has gone to disk, and so has used up about as much space as was reserved for it.
 static uint64_t release_data_space2(fcb* fcb, uint64_t start, uint64_t end, bool written) {
     device_extension* Vcb = fcb->Vcb;
     uint64_t sector, freed;
@@ -248,7 +246,7 @@ static uint64_t release_data_space2(fcb* fcb, uint64_t start, uint64_t end, bool
     freed = reserved_overlap(fcb, start, end);
 
     if (freed > 0) {
-        // if there's no memory for a second piece, it all stays reserved, which is merely too careful
+        // if we can't allocate the second piece, all of it stays reserved, which is harmless
         (void)space_list_subtract2(&fcb->reserved, start, end - start, NULL, NULL);
         freed -= reserved_overlap(fcb, start, end);
     }
@@ -267,8 +265,8 @@ void release_data_space(fcb* fcb, uint64_t start, uint64_t end) {
     release_data_space2(fcb, start, end, false);
 }
 
-/* Space that's allocated here and now, for a file's preallocated extents: only what hasn't been reserved for
- * cached data, which couldn't be written out any more. It counts as reserved until end_taking_space. */
+// Takes space for preallocated extents. This can only use space not reserved for cached data, as otherwise
+// that data couldn't be written out. It counts as reserved until end_taking_space is called.
 static NTSTATUS start_taking_space(device_extension* Vcb, uint64_t length) {
     uint64_t avail = data_space_available(Vcb);
     NTSTATUS Status = STATUS_DISK_FULL;
@@ -299,9 +297,9 @@ static void end_taking_space(device_extension* Vcb, uint64_t length, bool taken)
     ExReleaseFastMutex(&Vcb->reserve_mutex);
 }
 
-/* Data written into an extent that's preallocated, or of a nodatacow file, goes where the extent
- * is - as do_write_file decides - and needs no new space. So when there's not enough space, try again
- * without such extents. Takes the FCB's lock, so the caller mustn't hold any of its locks. */
+// Data written into a preallocated extent or a nodatacow file goes where the extent already is (see
+// do_write_file), and needs no new space. If there isn't enough space, try again without counting such
+// extents. Takes the FCB lock, so the caller can't be holding any of the FCB's locks.
 static NTSTATUS reserve_except_in_place(fcb* fcb, uint64_t start, uint64_t end) {
     NTSTATUS Status = STATUS_SUCCESS;
     uint64_t pos = start;
@@ -344,16 +342,18 @@ static NTSTATUS reserve_except_in_place(fcb* fcb, uint64_t start, uint64_t end) 
     return Status;
 }
 
-/* Copy on write: data written now takes new space, and the extents it replaces are freed only by the
- * next commit. Cached and non-cached writes reserve their space first, and commit to make room when
- * that fails (commit_for_space). Data written through a mapped view reserves nothing: it reaches the
- * disk as paging writes, which can't commit - they hold locks a commit needs - and fail with
- * STATUS_DISK_FULL once the space that only a commit frees has run out, although a commit would free
- * plenty. So, once such a write has been seen since the last commit, the flush thread is woken to
- * commit early when the data allocated since the last commit reaches a quarter of what data could use
- * then (not of the volume's free space: what's free in metadata chunks, and kept for metadata, isn't
- * for data). Without mapped writes, nothing changes: committing every second or so under HLK DiskIO,
- * which writes through the cache, had it run out of space on a 1.5 GB volume where it hadn't before. */
+// With copy-on-write, new data always takes new space, and the old extents are only freed by the next commit.
+// Cached and non-cached writes reserve space first, and commit if that fails (see commit_for_space). Writes
+// through a mapped view don't reserve anything. They arrive as paging writes, which can't commit because they
+// hold locks that a commit needs, and would fail with STATUS_DISK_FULL even if a commit would free plenty of
+// space.
+//
+// So once we've seen such a write, the flush thread is woken early when the data allocated since the last
+// commit reaches a quarter of what was available for data at that point. This isn't a quarter of the volume's
+// free space, as metadata chunks and the metadata reserve don't count.
+//
+// Don't do this without mapped writes. HLK DiskIO writes through the cache, and committing every second or so
+// made it run out of space on a 1.5 GB volume where it otherwise didn't.
 static void wake_flush_thread(device_extension* Vcb) {
     if (!InterlockedExchange(&Vcb->commit_wanted, 1)) {
         LARGE_INTEGER due;
@@ -370,7 +370,7 @@ void note_data_allocation(device_extension* Vcb, uint64_t length) {
         wake_flush_thread(Vcb);
 }
 
-// A paging write has written data that no reservation covered - or failed for want of space.
+// A paging write has written data without a reservation, or has failed because the disk is full.
 void note_unreserved_write(device_extension* Vcb, bool failed) {
     InterlockedExchange(&Vcb->unreserved_since_commit, 1);
 
@@ -378,7 +378,7 @@ void note_unreserved_write(device_extension* Vcb, bool failed) {
         wake_flush_thread(Vcb);
 }
 
-// After a commit: what it freed can be used now (see note_data_allocation).
+// Called after a commit, as the space it freed is now usable. See note_data_allocation.
 void note_commit(device_extension* Vcb) {
     Vcb->data_free_at_commit = data_space_available(Vcb);
     InterlockedExchange64(&Vcb->data_since_commit, 0);
@@ -387,7 +387,7 @@ void note_commit(device_extension* Vcb) {
     InterlockedExchange(&Vcb->commit_wanted, 0);
 }
 
-// Space that's been freed only becomes usable once the transaction that freed it has been written.
+// Freed space only becomes usable once the transaction that freed it has been written.
 static void commit_for_space(device_extension* Vcb, PIRP Irp) {
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
@@ -403,13 +403,13 @@ static void commit_for_space(device_extension* Vcb, PIRP Irp) {
     ExReleaseResourceLite(&Vcb->tree_lock);
 }
 
-/* How much more data can be written, for programs that ask: what's free or will be with the next commit (which a
- * writer who finds the disk full waits for), less what's been promised to cached data. */
+// Free space as reported to programs: what is free now or will be after the next commit, minus what is
+// reserved for cached data. A writer that finds the disk full waits for that commit.
 uint64_t data_space_to_use(device_extension* Vcb) {
     uint64_t avail;
     LONG64 to_free = Vcb->data_to_free;
 
-    // (not to wait for a commit, which holds the lock)
+    // don't wait for a commit, which holds this lock
     if (ExAcquireResourceSharedLite(&Vcb->chunk_lock, false)) {
         avail = data_space_available(Vcb);
         ExReleaseResourceLite(&Vcb->chunk_lock);
@@ -422,8 +422,8 @@ uint64_t data_space_to_use(device_extension* Vcb) {
     return avail > Vcb->data_reserved ? avail - Vcb->data_reserved : 0;
 }
 
-/* A request found the disk full: commits, if this thread may do that, as what's been deleted since the last commit
- * can be used only then. Returns whether it's worth another try. */
+// Called when a request finds the disk full. Commits if this thread is allowed to, as space deleted since the
+// last commit only becomes usable then. Returns whether it's worth trying again.
 bool commit_to_make_room(device_extension* Vcb, fcb* fcb, PIRP Irp) {
     if (Vcb->readonly || !Vcb->need_write || (IoGetTopLevelIrp() && IoGetTopLevelIrp() != Irp) ||
         ExIsResourceAcquiredSharedLite(&Vcb->tree_lock) || ExIsResourceAcquiredSharedLite(fcb->Header.Resource) ||
@@ -435,8 +435,8 @@ bool commit_to_make_room(device_extension* Vcb, fcb* fcb, PIRP Irp) {
     return true;
 }
 
-/* The file is about to be mapped for writing, and may be made longer for that, with locks held that a commit needs:
- * if there's little space left, what's been deleted is committed before. */
+// Mapping a file for writing might extend it, while holding locks that a commit needs. If space is low,
+// commit beforehand so that deleted space can be used.
 void make_room_for_mapping(fcb* fcb) {
     device_extension* Vcb = fcb->Vcb;
 
@@ -471,8 +471,8 @@ bool find_data_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t length
     return true;
 }
 
-/* Every address that's looked at needs its chunk, of which a disk has one for each gigabyte: this makes the array that
- * get_chunk_from_address searches. Has to be called, holding chunk_lock exclusively, whenever Vcb->chunks has changed. */
+// Builds the array that get_chunk_from_address searches. There's one chunk per gigabyte, and every address
+// lookup needs one. Call this with chunk_lock held exclusively whenever Vcb->chunks has changed.
 void index_chunks(device_extension* Vcb) {
     ULONG num = 0;
 
@@ -486,7 +486,7 @@ void index_chunks(device_extension* Vcb) {
         ULONG size = num + 64;
         chunk_place* index = alloc_patiently(NonPagedPool, size * sizeof(chunk_place));
 
-        if (!index) // the list will do
+        if (!index) // fall back to the list
             return;
 
         if (Vcb->chunk_index)
@@ -506,7 +506,7 @@ void index_chunks(device_extension* Vcb) {
         p->end = c->offset + c->chunk_item->length;
         p->c = c;
 
-        if (num > 0 && p->start < Vcb->chunk_index[num - 1].end) // (only if the volume is damaged)
+        if (num > 0 && p->start < Vcb->chunk_index[num - 1].end) // only happens if volume is damaged
             return;
 
         num++;
@@ -516,8 +516,8 @@ void index_chunks(device_extension* Vcb) {
     Vcb->chunk_index_ok = true;
 }
 
-/* Whether it's worth to lock the chunk and to look for so much space in it. On a disk that's nearly full, most of the
- * chunks that an allocation passes aren't. Without the lock, this is only a hint: who gets true has to look again. */
+// Whether it's worth locking the chunk to look for this much space. On a nearly full disk, most chunks
+// aren't. We don't hold the lock, so if this returns true the caller has to check again.
 bool chunk_may_have_room(const chunk* c, uint64_t type, uint64_t length) {
     return !c->readonly && !c->reloc && c->chunk_item->type == type && c->chunk_item->length - c->used >= length;
 }
@@ -526,16 +526,15 @@ __attribute__((nonnull(1)))
 chunk* get_chunk_from_address(device_extension* Vcb, uint64_t address) {
     LIST_ENTRY* le2;
 
-    // Ahead of a thread waiting for chunk_lock exclusively (balance, alloc_chunk), unless one holds it:
-    // this is called holding other locks. update_changed_extent_ref reads the extent tree (read_data,
-    // here) holding a chunk's changed_extents_lock, while insert_extent holds chunk_lock shared and waits
-    // for that changed_extents_lock: with an exclusive waiter queued between them, a plain shared acquire
-    // here waited behind it, and the writers, the balance and the flush thread hung for good. We hold
-    // chunk_lock only for the search, so the waiter is held up for no longer than that.
+    // Get in ahead of threads waiting for chunk_lock exclusively (balance, alloc_chunk), as we get called
+    // with other locks held. update_changed_extent_ref reads the extent tree while holding a chunk's
+    // changed_extents_lock, and insert_extent waits for that lock while holding chunk_lock shared. With an
+    // exclusive waiter queued between the two, a normal shared acquire deadlocked the writers, the balance
+    // and the flush thread. We only hold chunk_lock for the search, so the waiter isn't delayed for long.
     ExAcquireSharedStarveExclusive(&Vcb->chunk_lock, true);
 
     if (Vcb->chunk_index_ok) {
-        ULONG first = 0, behind = Vcb->chunk_index_num; // it's one of those from first on, before behind
+        ULONG first = 0, behind = Vcb->chunk_index_num; // it's in the range [first, behind)
         chunk* c = NULL;
 
         while (first < behind) {
@@ -590,7 +589,7 @@ static uint64_t find_new_chunk_address(device_extension* Vcb, uint64_t size) {
         if (!c || c->offset >= lastaddr + size) {
             uint64_t start = lastaddr;
 
-            // if this commit fails, the chunks that it has dropped are used again, at their addresses
+            // if this commit fails, the chunks it dropped get used again at the same addresses
             for (LIST_ENTRY* le2 = Vcb->dropped_chunks.Flink; le2 != &Vcb->dropped_chunks; le2 = le2->Flink) {
                 chunk* c2 = CONTAINING_RECORD(le2, chunk, list_entry);
 
@@ -1141,11 +1140,11 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
 
 end:
     if (!NT_SUCCESS(Status)) {
-        /* What a chunk that couldn't be made had taken back: the devices' bytes_used, which a later commit
-         * writes to their device items, and their free space (which can only be left out until the next mount
-         * if memory is too short for it); its locks, which Windows keeps a list of until they're deleted (Driver
-         * Verifier: bugcheck C4/0xD2 under its low-resources simulation); and all of its free space entries,
-         * which protect_superblocks may have split - or freed: s isn't freed on its own. */
+        // Undo everything for a chunk that couldn't be created: the devices' bytes_used, which a later commit
+        // would write to the device items; the devices' free space, which stays missing until the next mount
+        // if we're out of memory; the locks, as Windows keeps them in a list until they're deleted (Driver
+        // Verifier: bugcheck C4/0xD2 under low resources simulation); and the free space entries.
+        // protect_superblocks may have split or freed those, so s can't be freed on its own.
         for (i = 0; i < stripes_used; i++) {
             stripes[i].device->devitem.bytes_used -= stripe_size;
 
@@ -2545,7 +2544,7 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
     if (c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6)) {
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
             if (stripes[i].mdl)
-                stripes[i].mdl->MdlFlags |= MDL_PARTIAL; // IoFreeMdl unmaps it, if the device mapped it
+                stripes[i].mdl->MdlFlags |= MDL_PARTIAL; // if the device mapped it, IoFreeMdl unmaps it
         }
     }
 
@@ -2576,7 +2575,7 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
             stripe->status = WriteDataStatus_Ignore;
             stripe->Irp = NULL;
             stripe->buf = stripes[i].data;
-            stripe->mdl = stripes[i].mdl; // to be freed, if there is one
+            stripe->mdl = stripes[i].mdl; // gets freed later if not NULL
         } else {
             stripe->context = (struct _write_data_context*)wtc;
             stripe->buf = stripes[i].data;
@@ -2658,9 +2657,9 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
 end:
 
     if (!NT_SUCCESS(Status)) {
-        /* free_write_data_stripes frees the MDLs of the stripes on wtc->stripes; those from stripe i on
-         * aren't there yet. Left locked, the buffer they describe was freed with its pages still locked
-         * (bugcheck 4E, PFN_LIST_CORRUPT, under Driver Verifier's low-resources simulation). */
+        // free_write_data_stripes only frees the MDLs of stripes in wtc->stripes, and those from i onwards
+        // haven't been added yet. If they aren't unlocked here, the buffer gets freed with its pages still
+        // locked (bugcheck 4E, PFN_LIST_CORRUPT, under Driver Verifier's low resources simulation).
         for (uint32_t j = i; j < c->chunk_item->num_stripes; j++) {
             if (stripes[j].mdl && (j == 0 || stripes[j].mdl != stripes[j - 1].mdl)) {
                 if (stripes[j].mdl->MdlFlags & MDL_PAGES_LOCKED)
@@ -2756,7 +2755,7 @@ static void init_write_context(write_data_context* wtc) {
     wtc->mdl = wtc->parity1_mdl = wtc->parity2_mdl = NULL;
 }
 
-/* Sends a write to the devices. If that succeeds, finish_write has to follow. */
+// Sends a write to the devices. If this succeeds, finish_write has to be called.
 static NTSTATUS start_write(device_extension* Vcb, uint64_t address, void* data, uint32_t length, write_data_context* wtc, PIRP Irp,
                             chunk* c, bool file_write, uint64_t irp_offset, ULONG priority) {
     NTSTATUS Status;
@@ -2797,7 +2796,8 @@ static NTSTATUS finish_write(device_extension* Vcb, chunk* c, write_data_context
 
     KeWaitForSingleObject(&wtc->Event, Executive, KernelMode, false, NULL);
 
-    // A paging write that fails loses the cached data: not because of one copy, if there's another one.
+    // If a paging write fails, the cached data is lost. So don't fail it if another copy was written
+    // successfully.
     Status = check_write(Vcb, c, wtc);
 
     free_write_data_stripes(wtc);
@@ -2843,8 +2843,8 @@ NTSTATUS write_data_complete(device_extension* Vcb, uint64_t address, void* data
     return Status;
 }
 
-/* The parts of a write that go to different places on the disk are written at the same time. Each of them is started as soon
- * as its place is known, and all are waited for at the end, before anybody hears that the write is done. */
+// Parts of a write that go to different places on disk are written in parallel. Each one is started as soon
+// as its address is known, and we wait for all of them before completing the write.
 
 #define MAX_BATCHED_WRITES 64
 
@@ -2873,7 +2873,7 @@ static void finish_first_write(device_extension* Vcb, write_batch* batch) {
     batch->num--;
 }
 
-/* Waits for all of a batch's writes, and returns whether one failed. */
+// Waits for all writes in the batch, and returns an error if any of them failed.
 NTSTATUS finish_write_batch(device_extension* Vcb, write_batch* batch) {
     while (!IsListEmpty(&batch->writes)) {
         finish_first_write(Vcb, batch);
@@ -2882,7 +2882,8 @@ NTSTATUS finish_write_batch(device_extension* Vcb, write_batch* batch) {
     return batch->Status;
 }
 
-/* write_data_complete for a part of a write. The data has to stay where it is until finish_write_batch. */
+// Like write_data_complete, but for one part of a write. The data has to remain valid until
+// finish_write_batch.
 __attribute__((nonnull(1,3,9)))
 NTSTATUS write_part(device_extension* Vcb, uint64_t address, void* data, uint32_t length, PIRP Irp, bool file_write, uint64_t irp_offset,
                     ULONG priority, write_batch* batch) {
@@ -2895,11 +2896,11 @@ NTSTATUS write_part(device_extension* Vcb, uint64_t address, void* data, uint32_
         return STATUS_INTERNAL_ERROR;
     }
 
-    // two parts may be in the same stripe, whose parity both change
+    // two parts might be in the same stripe, and both would change its parity
     if (!(c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6)))
         bw = ExAllocatePoolWithTag(NonPagedPool, sizeof(batched_write), ALLOC_TAG);
 
-    if (!bw) // (or there's no memory)
+    if (!bw) // or if we're out of memory
         return write_data_complete(Vcb, address, data, length, Irp, c, file_write, irp_offset, priority);
 
     if (batch->num == MAX_BATCHED_WRITES)
@@ -2913,7 +2914,7 @@ NTSTATUS write_part(device_extension* Vcb, uint64_t address, void* data, uint32_
     if (!NT_SUCCESS(Status)) {
         ExFreePool(bw);
 
-        // The others may have what it lacked.
+        // finishing the other writes may free the memory we need
         if (Status == STATUS_INSUFFICIENT_RESOURCES && batch->num > 0) {
             Status = finish_write_batch(Vcb, batch);
 
@@ -2938,7 +2939,7 @@ static NTSTATUS __stdcall write_data_completion(PDEVICE_OBJECT DeviceObject, PIR
 
     UNUSED(DeviceObject);
 
-    // The other stripes go on if this one failed: a mirror's good copy has to be written all the same.
+    // Don't stop the other stripes if this one failed, as the good copy of a mirror still has to be written.
     stripe->iosb = Irp->IoStatus;
     stripe->status = NT_SUCCESS(Irp->IoStatus.Status) ? WriteDataStatus_Success : WriteDataStatus_Error;
 
@@ -2953,7 +2954,7 @@ void free_write_data_stripes(write_data_context* wtc) {
     LIST_ENTRY* le;
     PMDL last_mdl = NULL;
 
-    // the stripes' first: they describe pages of the others
+    // free the MDLs of the stripes first, as they describe pages belonging to the others
     le = wtc->stripes.Flink;
     while (le != &wtc->stripes) {
         write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
@@ -2997,7 +2998,7 @@ void free_write_data_stripes(write_data_context* wtc) {
         wtc->mdl = NULL;
     }
 
-    // NULLs: write_data frees a context it failed to fill, and its caller frees it again
+    // set to NULL, as write_data frees the context on failure and then its caller does the same
     if (wtc->parity1) {
         ExFreePool(wtc->parity1);
         wtc->parity1 = NULL;
@@ -3024,7 +3025,7 @@ void free_write_data_stripes(write_data_context* wtc) {
 #define EXTENT_INDEX_MIN 1024
 #define EXTENT_INDEX_MAX 65536
 
-/* Called before extents are taken out of the list and freed, which only happens with nobody else looking at it. */
+// Has to be called before extents are removed from the list and freed. Nobody else may be using the list.
 void drop_extent_index(fcb* fcb) {
     if (fcb->extent_index) {
         ExFreePool(fcb->extent_index);
@@ -3067,7 +3068,7 @@ static void make_extent_index(fcb* fcb) {
     size = offsetof(extent_index, ext) + (num * sizeof(extent*));
 
     idx = alloc_patiently(PagedPool, size);
-    if (!idx) // then it's slower
+    if (!idx) // works without the index, only slower
         return;
 
     RtlZeroMemory(idx, size);
@@ -3081,16 +3082,18 @@ static void make_extent_index(fcb* fcb) {
             idx->ext[extent_index_slot(idx, ext->offset)] = ext;
     }
 
-    // readers of the file, who only share the lock, may get here at the same time
+    // readers only hold the lock shared, so two of them might get here at once
     if (InterlockedCompareExchangePointer((void**)&fcb->extent_index, idx, NULL))
         ExFreePool(idx);
 }
 
-/* Where to begin looking for the extents at offset and after it: at the last one that begins there or before. As
- * extents that count (ignore isn't set) don't overlap, no earlier one can reach that far. A fragmented file has a
- * hundred thousand extents and more, and going through them for each read and write made those slower and slower.
- * The index is only a hint, that gets better with the walks: extents that have been inserted since aren't in it. The
- * extents in it are in the list, as they're only freed after drop_extent_index. */
+// Returns where to start looking for extents at or after offset, which is the last extent beginning at or
+// before it. Extents without ignore set don't overlap, so no earlier one can reach that far.
+//
+// A fragmented file can have more than a hundred thousand extents, and searching all of them for every read
+// and write is slow. The index is only a hint, and improves as the list is searched. Extents inserted since
+// it was built aren't in it, but everything that is in it is still in the list, as drop_extent_index gets
+// called before anything is freed.
 LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) {
     extent_index* idx = fcb->extent_index;
     LIST_ENTRY *le = fcb->extents.Flink, *found = le;
@@ -3121,7 +3124,7 @@ LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) {
             if (idx) {
                 uint32_t slot = extent_index_slot(idx, ext->offset);
 
-                // (past the end that the index was made for, the last one is of most use)
+                // for offsets past what the index covers, the last extent is the most useful
                 if (slot != last_slot || slot == idx->num - 1) {
                     idx->ext[slot] = ext;
                     last_slot = slot;
@@ -3140,7 +3143,8 @@ LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) {
         extent* ext = CONTAINING_RECORD(found, extent, list_entry);
         uint32_t slot = extent_index_slot(idx, offset);
 
-        // nothing begins there (a hole, or a long extent): the next one needn't go back through empty slots either
+        // nothing begins in this slot, i.e. a hole or a long extent. Fill it in so the next search doesn't
+        // have to go through empty slots.
         if (!idx->ext[slot] && !ext->ignore && ext->offset <= offset)
             idx->ext[slot] = ext;
     }
@@ -3166,7 +3170,7 @@ void add_extent(_In_ fcb* fcb, _In_ LIST_ENTRY* prevextle, _In_ __drv_aliasesMem
     InsertTailList(&fcb->extents, &newext->list_entry);
 }
 
-// (its checksums only)
+// frees the checksums only, not the extent
 void free_csum(extent* ext) {
     if (ext->csum_owner) {
         if (InterlockedDecrement(&ext->csum_owner->refcount) == 0) {
@@ -3182,9 +3186,10 @@ void free_csum(extent* ext) {
 
 #define COPIED_CSUM 256
 
-/* Gives newext, a part of ext, its checksums: length bytes from start on. Not a copy, unless it's short. An extent has up
- * to 128 KB of them. With thousands of holes punched in it, or blocks overwritten, all in one transaction, each of its
- * remainders had a copy, and memory ran out. Called with the file's lock held exclusively. */
+// Gives newext, which is a part of ext, its checksums: those for length bytes beginning at start. They are
+// shared unless short. An extent can have up to 128 KB of checksums, and punching thousands of holes in one
+// transaction ran out of memory when each remainder had its own copy. Called with the file's lock held
+// exclusively.
 static NTSTATUS share_csum(extent* ext, extent* newext, ULONG start, ULONG length) {
     newext->csum = NULL;
     newext->csum_owner = NULL;
@@ -3230,11 +3235,9 @@ static void free_extent(extent* ext) {
     ExFreePool(ext);
 }
 
-/* excise_extents changes the inode's nbytes only as the rollback will undo it: by the bytes of an extent
- * whose removal or insertion is recorded, once it's recorded. It used to take off the bytes it cut out
- * first, and to put in the pieces of a split extent unrecorded, so that a failure - an allocation, under
- * memory pressure - left nbytes wrong (btrfs check: "nbytes wrong", harness F17), or a rollback left the
- * old extent and its pieces both in the file. */
+// excise_extents only changes nbytes in ways that the rollback can undo, i.e. by the size of an extent whose
+// removal or insertion has been recorded. Changing it before that left nbytes wrong if an allocation failed,
+// or left both the old extent and its pieces in the file after a rollback.
 static void count_removed_extent(fcb* fcb, extent* ext) {
     if (ext->extent_data.disk_num_bytes != 0) {
         fcb->inode_item.nbytes -= ext->extent_data.num_bytes;
@@ -3242,7 +3245,8 @@ static void count_removed_extent(fcb* fcb, extent* ext) {
     }
 }
 
-// newext, a piece of a split extent, is in fcb->extents: if it can't be recorded, it's taken out and freed
+// Records newext, a piece of a split extent which is already in fcb->extents. If that fails, removes and
+// frees it.
 static NTSTATUS record_split_extent(fcb* fcb, extent* newext, LIST_ENTRY* rollback) {
     if (rollback) {
         NTSTATUS Status = add_insert_extent_rollback(rollback, fcb, newext);
@@ -3269,7 +3273,7 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
     NTSTATUS Status;
     LIST_ENTRY* le;
 
-    if (fcb->subvol->dropped) // drop_root has given up its extents already
+    if (fcb->subvol->dropped) // drop_root has already freed its extents
         return STATUS_SUCCESS;
 
     le = first_extent_for(fcb, start_data);
@@ -3735,7 +3739,7 @@ NTSTATUS insert_extent_chunk(_In_ device_extension* Vcb, _In_ fcb* fcb, _In_ chu
 
     ExFreePool(ed);
 
-    // counted with its rollback item, which takes it off again (before, a failure below took off what wasn't counted)
+    // matches the rollback item, which subtracts this again
     fcb->inode_item.nbytes += ram_bytes;
 
     Status = space_list_subtract(c, address, length, rollback);
@@ -3890,7 +3894,7 @@ static NTSTATUS insert_chunk_fragmented(fcb* fcb, uint64_t start, uint64_t lengt
             if (!c->readonly && !c->reloc) {
                 acquire_chunk_lock(c, fcb->Vcb);
 
-                // (one that was too small as a whole for the write hasn't been looked into yet)
+                // chunks that were too small for the whole write haven't been loaded yet
                 if (c->chunk_item->type == flags && !c->cache_loaded) {
                     Status = load_cache_chunk(fcb->Vcb, c, NULL);
 
@@ -3919,7 +3923,7 @@ static NTSTATUS insert_chunk_fragmented(fcb* fcb, uint64_t start, uint64_t lengt
                             ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
                             return Status;
                         } else
-                            break; // the same piece would be tried again and again: on to the next chunk
+                            break; // otherwise we'd keep trying the same piece, so go to the next chunk
                     }
                 }
 
@@ -3937,7 +3941,8 @@ static NTSTATUS insert_chunk_fragmented(fcb* fcb, uint64_t start, uint64_t lengt
         if (length == 0)
             return STATUS_SUCCESS;
 
-        // One more chunk, if there's room, only when it's needed: what's left of the disk may have to become metadata.
+        // Allocate one more chunk if there's room, but only if we need it, as the rest of the disk might be
+        // needed for metadata.
         ExAcquireResourceExclusiveLite(&fcb->Vcb->chunk_lock, true);
 
         Status = alloc_chunk(fcb->Vcb, flags, &c, false);
@@ -4004,7 +4009,8 @@ static NTSTATUS insert_prealloc_extent2(fcb* fcb, uint64_t start, uint64_t lengt
 
         ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
 
-        // With no room left for another chunk, what's free in the existing ones may still be enough, in pieces.
+        // There's no room for another chunk, but there might be enough free space in pieces in the existing
+        // ones.
         if (Status == STATUS_DISK_FULL)
             c = NULL;
         else if (!NT_SUCCESS(Status)) {
@@ -4058,11 +4064,12 @@ static NTSTATUS insert_prealloc_extent(fcb* fcb, uint64_t start, uint64_t length
     return Status;
 }
 
-/* A program writes into a mapped view without being told of a full disk: once the pages are to be written out, there's
- * nobody left to tell, and the data is lost. NTFS gives a file its clusters when it's made longer. Here, space for
- * cached writes is reserved as they come, and what a program has made longer gets preallocated extents when it's
- * mapped for writing, which are then written in place. (Holes from before, as in a disk image that Linux made, stay.)
- * tree_lock is held, and the FCB's lock exclusively. */
+// A program writing to a mapped view can't be told that the disk is full. By the time the pages are written
+// out it's too late, and the data is lost. NTFS avoids this by allocating clusters when the file is extended.
+// We reserve space for cached writes as they come in, and give any part by which the file was extended
+// preallocated extents when it's mapped for writing. Existing holes are left as they are.
+//
+// Called with tree_lock held, and the FCB lock held exclusively.
 NTSTATUS alloc_grown_part(fcb* fcb, PIRP Irp) {
     device_extension* Vcb = fcb->Vcb;
     uint64_t sector = Vcb->superblock.sectorsize, pos, end;
@@ -4116,7 +4123,7 @@ NTSTATUS alloc_grown_part(fcb* fcb, PIRP Irp) {
             le = le->Flink;
         }
 
-        if (hole_end == 0) // there's an extent
+        if (hole_end == 0) // there's already an extent
             continue;
 
         if (written_hole) {
@@ -4244,9 +4251,9 @@ static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_da
 
         ExReleaseResourceLite(&Vcb->chunk_lock);
 
-        /* With no room left for another chunk, what's free in the existing ones may still be enough,
-         * in pieces: see insert_chunk_fragmented below. Failing here instead, a paging write would lose
-         * the cached data that the program was told had been written. */
+        // There's no room for another chunk, but there might be enough free space in pieces in the existing
+        // ones: see insert_chunk_fragmented. If this were a paging write, failing here would lose cached
+        // data.
         if (Status == STATUS_DISK_FULL)
             c = NULL;
         else if (!NT_SUCCESS(Status)) {
@@ -4294,8 +4301,8 @@ static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_da
     return STATUS_DISK_FULL;
 }
 
-// Zeroes the rest of the sector that a file will end in. Otherwise what was there would be back
-// if the file got longer again.
+// Zeroes the rest of the sector that the file will end in, as otherwise the old data would reappear if the
+// file were extended again.
 static NTSTATUS zero_end_of_sector(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     uint32_t sectorsize = fcb->Vcb->superblock.sectorsize;
@@ -4314,7 +4321,7 @@ static NTSTATUS zero_end_of_sector(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY*
         if (ext->offset > start)
             break;
 
-        // sparse and preallocated extents read as zeroes anyway
+        // sparse and preallocated extents already read as zeroes
         if (ed->type == BTRFS_FILE_EXTENT_REG && ed->disk_bytenr != 0 && start < ext->offset + ed->num_bytes) {
             found = true;
             break;
@@ -4348,7 +4355,7 @@ static NTSTATUS zero_end_of_sector(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY*
     return Status;
 }
 
-// The file's first extent, NULL if it has none.
+// Returns the first extent, or NULL if there isn't one.
 static extent* first_live_extent(fcb* fcb) {
     for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
@@ -4360,9 +4367,9 @@ static extent* first_live_extent(fcb* fcb) {
     return NULL;
 }
 
-/* Whether the data of a file of that size is to be in an inline extent. That has to be the file's only one: with space
- * preallocated behind it, the file could grow to any size, and all of it was taken for the small file that an inline
- * extent stands for, and read into one buffer. */
+// Whether a file of this size can be inline. An inline extent has to be the file's only extent. If there's
+// space preallocated after it, the file could grow to any size, and would still be treated as a small inline
+// file and read into a single buffer.
 bool may_be_inline(fcb* fcb, uint64_t size) {
     if (size > fcb->Vcb->options.max_inline)
         return false;
@@ -4379,8 +4386,9 @@ bool may_be_inline(fcb* fcb, uint64_t size) {
     return true;
 }
 
-/* Moves what a file has in an inline extent to one of its own. To be called before a file is changed whose data is
- * inline, and may not be (see may_be_inline): it's to grow, or it's one that earlier versions have written. */
+// Converts an inline extent to a regular one. Called before changing a file which is inline but shouldn't be
+// (see may_be_inline), either because it's about to grow or because an earlier version of the driver wrote it
+// that way.
 NTSTATUS give_proper_extents(fcb* fcb, PIRP Irp, LIST_ENTRY* rollback) {
     extent* ext = first_live_extent(fcb);
     uint64_t origlength, length;
@@ -4425,7 +4433,8 @@ end:
     return Status;
 }
 
-// The file's only extent is inline, and becomes one of `end` bytes: inline again, or if that's too much a sector of its own.
+// The file's only extent is inline. Resize it to end bytes, converting it to a regular extent if that's too
+// much.
 __attribute__((nonnull(1,3,4)))
 static NTSTATUS cut_inline_extent(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
@@ -4496,12 +4505,12 @@ __attribute__((nonnull(1,4)))
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
 
-    // cached data beyond the end won't be written now
+    // cached data past the end won't be written any more
     release_data_space(fcb, sector_align(end, fcb->Vcb->superblock.sectorsize), UINT64_MAX);
 
     // FIXME - convert into inline extent if short enough
 
-    // (it's the only extent, or the others are cut off with the rest: see may_be_inline)
+    // it's either the only extent, or the others get cut off as well. See may_be_inline.
     if (end > 0 && fcb_is_inline(fcb) &&
         end <= sector_align(first_live_extent(fcb)->extent_data.ram_bytes, fcb->Vcb->superblock.sectorsize)) {
         Status = cut_inline_extent(fcb, end, Irp, rollback);
@@ -4516,7 +4525,7 @@ NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
             }
         }
 
-        // also what's allocated beyond the file's size
+        // include anything allocated past the end of the file
         Status = excise_extents(fcb->Vcb, fcb, sector_align(end, fcb->Vcb->superblock.sectorsize),
                                 fcb_extents_end(fcb), Irp, rollback);
         if (!NT_SUCCESS(Status)) {
@@ -4525,7 +4534,7 @@ NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
         }
     }
 
-    // however it was done: the file ends here now
+    // the file ends here regardless of how we did it
     fcb->inode_item.size = end;
     fcb->inode_item_changed = true;
     TRACE("setting size to %I64x\n", end);
@@ -4552,7 +4561,7 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
         if (end > 0xffff || end > fcb->adsmaxlen)
             return STATUS_DISK_FULL;
 
-        if (prealloc) // space can't be kept for an xattr, and it's no longer for having some
+        if (prealloc) // we can't preallocate for an xattr, and it can't be extended if there's no space
             return STATUS_SUCCESS;
 
         return stream_set_end_of_file_information(fcb->Vcb, (uint16_t)end, fcb, fileref);
@@ -4561,7 +4570,7 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
         LIST_ENTRY* le;
 
         if (end > MAX_FILE_SIZE && end > fcb->inode_item.size)
-            return STATUS_DISK_FULL; // (as NTFS says)
+            return STATUS_DISK_FULL; // same as NTFS
 
         le = fcb->extents.Blink;
         while (le != &fcb->extents) {
@@ -4582,7 +4591,7 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
             oldalloc = ext->offset + (ed->type == BTRFS_FILE_EXTENT_INLINE ? ed->ram_bytes : ed->num_bytes);
             cur_inline = ed->type == BTRFS_FILE_EXTENT_INLINE;
 
-            // so little needs no space of its own (and the file's size stays what it is)
+            // no need to preallocate for something this small. The file size doesn't change.
             if (cur_inline && prealloc && end <= fcb->Vcb->options.max_inline)
                 return STATUS_SUCCESS;
 
@@ -4727,7 +4736,7 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
                 }
 
                 fcb->Header.AllocationSize.QuadPart = newalloc;
-            } else if (!prealloc) { // (as above)
+            } else if (!prealloc) { // as above
                 uint8_t compress_type;
                 unsigned int inline_len;
                 struct btrfs_file_extent_item* ed;
@@ -5305,7 +5314,7 @@ static NTSTATUS write_file_parts(fcb* fcb, uint64_t start, uint64_t end_data, vo
 
                 if (ed->type == BTRFS_FILE_EXTENT_REG) {
                     uint64_t writeaddr = ed->disk_bytenr + ed->offset + start + written - ext->offset;
-                    // the write can start inside the extent
+                    // the write might begin partway through the extent
                     uint64_t write_len = min(ext->offset + len - start - written, length);
                     chunk* c;
 
@@ -5420,7 +5429,7 @@ NTSTATUS do_write_file(fcb* fcb, uint64_t start, uint64_t end_data, void* data, 
 
     Status = write_file_parts(fcb, start, end_data, data, Irp, file_write, irp_offset, &batch, rollback);
 
-    // in any case: the data and the places on the disk are the caller's again afterwards
+    // always wait, as the caller owns the data and the space again after this
     Status2 = finish_write_batch(fcb->Vcb, &batch);
 
     return NT_SUCCESS(Status) ? Status2 : Status;
@@ -5518,8 +5527,9 @@ NTSTATUS compress_inline(fcb* fcb, uint8_t* buf, unsigned int length,
     return Status;
 }
 
-// The file was written through this handle now: that's what its times say, unless the handle's user looks after them.
-// Not when the cache's data reaches the disk, which can be long after, and after somebody else has set the times.
+// Sets the file times when it's written through a handle, unless the program manages them itself. We don't do
+// this when cached data is written to disk, as that can be long afterwards, when somebody else has already
+// set the times.
 void note_write_time(fcb* fcb, ccb* ccb) {
     struct btrfs_timespec now;
     LARGE_INTEGER time;
@@ -5543,7 +5553,8 @@ void note_write_time(fcb* fcb, ccb* ccb) {
     if (!ccb->user_set_write_time) {
         fcb->inode_item.mtime = now;
 
-        // when the data goes to the disk, or a handle is closed: whichever is first
+        // the notification is sent when the data is written to disk or a handle is closed, whichever comes
+        // first
         if (ccb->fileref)
             InterlockedExchange(&ccb->fileref->write_to_tell, 1);
     }
@@ -5553,12 +5564,13 @@ void note_write_time(fcb* fcb, ccb* ccb) {
 
 #define WRITE_AT_ONCE 0x100000 // 1 MB
 
-/* Writes out what the cache has of a file (length 0: of all from start on), and returns the first error.
- *
- * CcFlushCache would take the file's lock for that itself (see fast_io_acquire_for_ccflush), but only once it has chosen the
- * pages. If the file was cut in between, those behind its new end weren't thrown away: they were taken for written, and
- * were there again when the file grew. So everybody comes here who doesn't hold the lock already. In pieces, for those who
- * want to read meanwhile. */
+// Flushes a file's cached data from start onwards, or all of it if length is 0. Returns the first error.
+//
+// CcFlushCache would take the file's lock by itself (see fast_io_acquire_for_ccflush), but only after
+// choosing the pages. If the file was truncated in between, the pages past the new end were treated as
+// written rather than discarded, and the old data reappeared when the file was extended. So this has to be
+// used by anybody not already holding the lock. We flush in pieces so that readers aren't blocked for too
+// long.
 #define FLUSH_PIECE 0x1000000 // 16 MB
 
 NTSTATUS flush_cached_data(fcb* fcb, uint64_t start, uint64_t length) {
@@ -5600,8 +5612,9 @@ NTSTATUS flush_cached_data(fcb* fcb, uint64_t start, uint64_t length) {
     return Status;
 }
 
-/* Others can have the cache flushed, too, without the file's lock: a filter driver, say. If write_file2 is given pages behind
- * the end then, they go before the file has something there again. The caller holds the file's lock exclusively. */
+// Something else, such as a filter driver, might flush the cache without holding the lock. If write_file2 is
+// given pages past the end of the file, we purge them before the file is extended over them. Called with the
+// file's lock held exclusively.
 void drop_stale_pages(fcb* fcb, uint64_t new_size) {
     LARGE_INTEGER offset;
 
@@ -5616,13 +5629,13 @@ void drop_stale_pages(fcb* fcb, uint64_t new_size) {
         WARN("inode %I64x: the cache still has what was behind %I64x\n", fcb->inode, fcb->stale_from);
 }
 
-/* Called after a write to a disk with the "quick removal" policy, without locks. Such a disk may be pulled out without
- * notice, so nothing waits in the cache for long there. Whoever writes much waits for it to be on the disk, megabyte by
- * megabyte, and hears of it if that fails; in smaller pieces each would become an extent of its own. What is less than
- * that is written by the flush thread, which also commits, within a second (see commit_soon and write_unwritten).
- *
- * That costs speed, which is what the policy asks for: other disks, and those set to "better performance", are written
- * to by the cache manager as it sees fit. */
+// Called without locks after a write to a disk with the "quick removal" policy. The disk might be pulled out
+// at any time, so data shouldn't stay in the cache for long. Large writes are flushed a megabyte at a time,
+// and any error is returned. Flushing in smaller pieces would create too many extents. The flush thread
+// writes the rest within a second, and also commits: see commit_soon and write_unwritten.
+//
+// This is slow, but it's what the policy is for. Other disks, including those set to "better performance",
+// are left to the cache manager.
 NTSTATUS write_promptly(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) {
     fcb* fcb = FileObject->FsContext;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -5667,14 +5680,15 @@ NTSTATUS write_promptly(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) {
     return Status;
 }
 
-// Whether a paging write's data came through the cache only: then space was reserved for all of it (see
-// reserve_data_space), and note_write_time was called. Data from a mapped view has neither.
+// Whether the data of a paging write came only from cached writes. If so, space was reserved for all of it
+// (see reserve_data_space) and note_write_time was called. Neither is true for data from a mapped view.
 static bool written_through_cache(fcb* fcb, uint64_t start, uint64_t end) {
     uint64_t sector = fcb->Vcb->superblock.sectorsize;
     bool ret;
 
-    // The memory manager writes some pages twice, if they were still mapped by the cache the first time. The space for
-    // them isn't reserved any more then, but if no program has ever mapped the file, it's the same data again.
+    // The memory manager sometimes writes a page twice, if the cache still had it mapped the first time.
+    // There's no longer a reservation for it then, but it's the same data as before if nobody has mapped the
+    // file.
     if (fcb->ads || !fcb->mapped_for_writing)
         return true;
 
@@ -5699,8 +5713,8 @@ typedef struct {
     LARGE_INTEGER allocation_size, file_size, valid_data_length;
 } old_sizes;
 
-/* A write that was to make the file longer failed, and its extents have been rolled back: the file gets its old
- * size back, or it would end in zeros or in part of the data. The file is still locked exclusively. */
+// A write that would have extended the file failed, and its extents have been rolled back. Restore the old
+// size as well, or the file would end in zeroes or partial data. The file is still locked exclusively.
 static void undo_growth(PFILE_OBJECT FileObject, const old_sizes* old) {
     fcb* fcb = FileObject->FsContext;
     CC_FILE_SIZES ccfs;
@@ -5711,7 +5725,7 @@ static void undo_growth(PFILE_OBJECT FileObject, const old_sizes* old) {
         fcb->inode_item.size = old->size;
         fcb->inode_item_changed = true;
 
-        // cached data beyond the end won't be written now
+        // cached data past the end won't be written any more
         release_data_space(fcb, sector_align(old->size, fcb->Vcb->superblock.sectorsize), UINT64_MAX);
     }
 
@@ -5732,14 +5746,14 @@ static void undo_growth(PFILE_OBJECT FileObject, const old_sizes* old) {
     }
 }
 
-/* Whether data for [start, end) of the file can be written before the file's lock is taken (see write_beside): it's whole
- * sectors within the file, which get a new place on the disk. The caller holds the file's lock. */
+// Whether we can write the data before locking the file (see write_beside). It has to be whole sectors within
+// the file which get allocated new space. The caller holds the file's lock.
 static bool goes_elsewhere(PFILE_OBJECT FileObject, fcb* fcb, uint64_t start, uint64_t end) {
     if (fcb->deleted || fcb->subvol->dropped || end > fcb->inode_item.size || fcb->inode_item.flags & BTRFS_INODE_NODATACOW ||
         may_be_inline(fcb, fcb->inode_item.size) || fcb_is_inline(fcb) || write_fcb_compressed(fcb))
         return false;
 
-    // the cache would have to be flushed and purged first, with the file locked
+    // we'd have to flush and purge the cache first, with the file locked
     if (FileObject->SectionObjectPointer->DataSectionObject)
         return false;
 
@@ -5752,7 +5766,7 @@ static bool goes_elsewhere(PFILE_OBJECT FileObject, fcb* fcb, uint64_t start, ui
         if (ext->offset >= end)
             break;
 
-        // preallocated space is there to be written to
+        // preallocated extents get written in place
         if (ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC && ext->offset + ext->extent_data.num_bytes > start)
             return false;
     }
@@ -5760,7 +5774,7 @@ static bool goes_elsewhere(PFILE_OBJECT FileObject, fcb* fcb, uint64_t start, ui
     return true;
 }
 
-/* Takes space for data in one piece out of a chunk that's there already. */
+// Allocates contiguous data space from an existing chunk.
 static chunk* take_data_space(device_extension* Vcb, uint64_t length, uint64_t* address, LIST_ENTRY* rollback) {
     chunk* found = NULL;
 
@@ -5788,10 +5802,10 @@ static chunk* take_data_space(device_extension* Vcb, uint64_t length, uint64_t* 
     return found;
 }
 
-/* Getting a megabyte of memory from Windows and giving it back takes longer than copying one. So those of bigger writes are
- * kept for the next ones, until the flush thread comes by. */
+// Allocating and freeing a megabyte takes longer than copying one, so keep the buffers of larger writes until
+// the flush thread next runs.
 #define COPY_BUFFER_SIZE 0x100000
-#define MIN_COPY_BUFFERED 0x10000 // smaller ones the pool has at hand
+#define MIN_COPY_BUFFERED 0x10000 // for anything smaller, the pool is fast enough
 #define MAX_COPY_BUFFERS 4
 
 static uint8_t* take_copy_buffer(device_extension* Vcb, ULONG length) {
@@ -5822,13 +5836,13 @@ void free_copy_buffers(device_extension* Vcb) {
     }
 }
 
-/* A program can change its buffer while it's written, and so can whoever writes to the file through the cache or a mapped
- * view. What reached the disk wouldn't fit its checksum then, and couldn't be read any more; or the copies on several
- * disks would differ. So a copy is written. If there's no memory for one, NULL: the data is written as it is, which is
- * how memory gets free again.
- *
- * What the cache writes (paging_io) nobody changes meanwhile, as long as only the cache manager writes into it: that takes
- * the file's lock, which the caller holds exclusively. */
+// Programs can change their buffer while it's being written, as can anybody writing to the file through the
+// cache or a mapped view. The data on disk then wouldn't match its checksum and would become unreadable, or
+// the copies on different disks would differ. So we write a copy instead. Returns NULL if out of memory, in
+// which case the original is written, as writing is what frees memory.
+//
+// For paging writes no copy is needed if only the cache manager writes to the cache, as it has to take the
+// file's lock, which the caller holds exclusively.
 static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool paging_io, bool pagefile) {
     uint64_t copies = BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_DUP | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 |
                       BTRFS_BLOCK_GROUP_RAID6 | BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4;
@@ -5846,7 +5860,7 @@ static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool
 
     try {
         RtlCopyMemory(data, buf, length);
-    } except (EXCEPTION_EXECUTE_HANDLER) { // do_write_file will find that, too
+    } except (EXCEPTION_EXECUTE_HANDLER) { // do_write_file will hit the same exception
         free_copy_buffer(fcb->Vcb, data, length);
         data = NULL;
     }
@@ -5854,12 +5868,12 @@ static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool
     return data;
 }
 
-/* Non-cached writes into a file, as databases and virtual machines send many of at a time: they get new places on the disk,
- * so the data can be written there without the file being locked. Only then the file is locked, for as long as it takes to
- * have it refer to them. Until that, readers find the old data. tree_lock is held all the time: a commit has either all of
- * it or nothing.
- *
- * STATUS_NOT_SUPPORTED: nothing has been changed, and the write has to be done in the ordinary way. */
+// Allows databases and virtual machines to have several non-cached writes to a file in progress. The data
+// gets newly allocated space, so it can be written without locking the file. We then lock it only to change
+// its extents. Until then readers see the old data. tree_lock is held throughout, so that a commit includes
+// either all of the write or none of it.
+//
+// STATUS_NOT_SUPPORTED means that nothing was changed, and that the write has to be done the normal way.
 static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP Irp, uint64_t start, ULONG length, void* buf,
                              LIST_ENTRY* rollback) {
     fcb* fcb = FileObject->FsContext;
@@ -5919,7 +5933,7 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
 
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    // it may have been cut off, deleted or cached meanwhile
+    // the file might have been truncated, deleted or cached in the meantime
     if (!goes_elsewhere(FileObject, fcb, start, end) || !csum != !!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
         ExReleaseResourceLite(fcb->Header.Resource);
         Status = STATUS_NOT_SUPPORTED;
@@ -5927,7 +5941,7 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
     }
 
     outer_writer = fcb->plain_writer;
-    fcb->plain_writer = KeGetCurrentThread(); // (see write_file2)
+    fcb->plain_writer = KeGetCurrentThread(); // see write_file2
     add_log_range(fcb, start, end);
 
     Status = excise_extents(Vcb, fcb, start, end, Irp, rollback);
@@ -5944,7 +5958,7 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
     }
 
     if (NT_SUCCESS(Status)) {
-        csum = NULL; // the extent's
+        csum = NULL; // belongs to the extent now
         fcb->inode_item.nbytes += length;
 
         ExAcquireResourceExclusiveLite(&c->changed_extents_lock, true);
@@ -6056,11 +6070,11 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
     }
 
     if (append)
-        offset = fcb->Header.FileSize; // for now: see below, where the file is locked
+        offset = fcb->Header.FileSize; // only provisional, we check again below with the file locked
 
     off64 = offset.QuadPart;
 
-    // before the cache or the reservation reckon with it (extend_file refuses it, too)
+    // check this before the cache or the reservation use it. extend_file refuses it too.
     if (offset.QuadPart < 0)
         return STATUS_INVALID_PARAMETER;
     else if (!paging_io && off64 + *length > MAX_FILE_SIZE && off64 + *length > (uint64_t)fcb->Header.FileSize.QuadPart)
@@ -6138,28 +6152,28 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             acquired_fcb_lock = true;
     }
 
-    /* The end of the file as it is now that nobody else can move it. Taken before the lock only, two
-     * appending writers could get the same offset, and the second one's data replaced the first one's. */
+    // Get the end of the file again, now that nobody else can change it. Otherwise two threads appending
+    // could get the same offset, and one would overwrite the other's data.
     if (append && offset.QuadPart != fcb->Header.FileSize.QuadPart) {
         offset = fcb->Header.FileSize;
         off64 = offset.QuadPart;
 
-        // what was reserved for the old place is what the writers who got there first have cached there
+        // the reservation for the old offset belongs to the data that others have since cached there
         if (reserved) {
             Status = reserve_data_space(fcb, off64, off64 + *length, true);
 
             if (!NT_SUCCESS(Status)) {
                 TRACE("no space for %lx bytes at %I64x\n", *length, off64);
-                reserved = false; // (nothing of ours to release)
+                reserved = false; // nothing to release
                 goto end;
             }
         }
     }
 
-    // Only now, after tree_lock and the main resource: the lazy writer takes those two first
-    // (acquire_for_lazy_write) and PagingIoResource after them (in its paging write), so taking
-    // PagingIoResource first deadlocked a non-cached write against a lazy write of the same file.
-    // The flush's paging writes come back on this thread, which already owns all three.
+    // This has to come after tree_lock and the main resource. The lazy writer takes those two first (see
+    // acquire_for_lazy_write), and then PagingIoResource in its paging write, so taking PagingIoResource
+    // first caused a deadlock. The paging writes caused by the flush are on this thread, which already owns
+    // all three.
     if (no_cache && !paging_io && FileObject->SectionObjectPointer->DataSectionObject) {
         IO_STATUS_BLOCK iosb;
 
@@ -6174,10 +6188,11 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             goto end;
         }
 
-        // Somebody has mapped this part: its pages stay in memory with the old data, also for whoever maps the file
-        // later. So it's written into them, and from there to the disk.
+        // The purge failed because somebody has this part mapped. The pages stay in memory with the old data,
+        // even for anybody mapping the file later. So write to the pages, and flush them to disk.
         if (!CcPurgeCacheSection(FileObject->SectionObjectPointer, &offset, *length, false)) {
-            // (not while pages are read in: another thread's read of the same page would wait for it, and we for that)
+            // don't hold this while pages are read in, as another thread reading the same page would wait for
+            // it, and we'd wait for that thread
             ExReleaseResourceLite(fcb->Header.PagingIoResource);
             paging_lock = false;
 
@@ -6200,7 +6215,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         if (paging_io) {
             uint64_t behind = max(off64, newlength);
 
-            // (the page that the end is in was cleaned up when the file was cut)
+            // the page containing the end of the file was already dealt with when it was truncated
             behind = (behind + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 
             if (!fcb->ads && behind < off64 + *length)
@@ -6229,10 +6244,10 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
     else
         make_inline = may_be_inline(fcb, newlength);
 
-    /* From here to the end, what this thread changes in the file is noted for the log: see logtree.c. Data within the inode
-     * isn't logged. (A page file's writes hold the file's lock shared, and change nothing but the data.) */
+    // From here on, the changes this thread makes to the file are recorded for the log (see logtree.c).
+    // Inline data isn't logged. Writes to a pagefile only hold the lock shared, and change nothing but data.
     if (!fcb->ads && !pagefile && !make_inline && !fcb_is_inline(fcb) && ExIsResourceAcquiredExclusiveLite(fcb->Header.Resource)) {
-        outer_writer = fcb->plain_writer; // (the copy to the cache can bring a paging write of its own)
+        outer_writer = fcb->plain_writer; // copying to the cache can trigger a paging write on the same thread
         fcb->plain_writer = KeGetCurrentThread();
         logging = true;
 
@@ -6276,7 +6291,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         fcb->Header.FileSize.QuadPart = newlength;
         fcb->Header.ValidDataLength.QuadPart = newlength;
 
-        // this place is ours now: should the request be run again (see write_file), it mustn't append once more
+        // we've got our offset now, and mustn't append again if the request is retried (see write_file)
         if (append && write_irp)
             IrpSp->Parameters.Write.ByteOffset = offset;
 
@@ -6528,7 +6543,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             }
         } else {
             if (write_irp && Irp->MdlAddress && no_buf) {
-                // nonpaged pool, which a kernel driver may write from (e.g. a virtual disk's), can't be locked
+                // nonpaged pool can't be locked. Kernel drivers might write from it, e.g. those for virtual
+                // disks.
                 bool locked = Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL);
 
                 if (!locked) {
@@ -6624,7 +6640,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             if (set_times)
                 origii->mtime = now;
 
-            // (a cached write is told about once: perhaps that was when its handle was closed)
+            // only notify once for a cached write, which might already have happened when the handle was
+            // closed
             if (set_times || fcb->ads || !fileref || InterlockedExchange(&fileref->write_to_tell, 0))
                 filter |= FILE_NOTIFY_CHANGE_LAST_WRITE;
         }
@@ -6658,12 +6675,12 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                                fcb->ads && fileref->dc ? &fileref->dc->name : NULL);
 
 end:
-    // A non-cached write has allocated its space by now (or failed), and a paging write has written
-    // out the data that space was reserved for.
+    // A non-cached write has allocated its space by now, or has failed. A paging write has written the data
+    // that the space was reserved for.
     if ((reserved && no_cache) || (paging_io && NT_SUCCESS(Status) && !fcb->ads)) {
         uint64_t covered = release_data_space2(fcb, off64, off64 + orig_length, NT_SUCCESS(Status));
 
-        // data from a mapped view: nothing reserved space for it (see note_data_allocation)
+        // this data is from a mapped view, so has no reservation. See note_data_allocation.
         if (paging_io && NT_SUCCESS(Status) && !fcb->ads && !(fcb->inode_item.flags & BTRFS_INODE_NODATACOW) &&
             covered < sector_align(orig_length, Vcb->superblock.sectorsize))
             note_unreserved_write(Vcb, false);
@@ -6672,21 +6689,22 @@ end:
     if (paging_io && Status == STATUS_DISK_FULL)
         note_unreserved_write(Vcb, true);
 
-    // only a write request moves the file pointer: not the data of a reparse point that an FSCTL writes
+    // only a write request moves the file pointer, not an FSCTL writing a reparse point
     if (NT_SUCCESS(Status) && FileObject->Flags & FO_SYNCHRONOUS_IO && !paging_io && write_irp) {
         TRACE("CurrentByteOffset was: %I64x\n", FileObject->CurrentByteOffset.QuadPart);
         FileObject->CurrentByteOffset.QuadPart = offset.QuadPart + (NT_SUCCESS(Status) ? *length : 0);
         TRACE("CurrentByteOffset now: %I64x\n", FileObject->CurrentByteOffset.QuadPart);
     }
 
-    // While the file is still locked: a commit would free the extents that are to be brought back.
+    // Do this while the file is still locked, as a commit would free the extents that we need to restore.
     if (!NT_SUCCESS(Status)) {
         do_rollback(Vcb, rollback);
 
         if (grown) {
             undo_growth(FileObject, &old);
 
-            // somebody else may append before the request is run again (see write_file): then it's a new place
+            // another thread might append before the request is retried (see write_file), so get the offset
+            // again
             if (append && write_irp) {
                 IrpSp->Parameters.Write.ByteOffset.LowPart = FILE_WRITE_TO_END_OF_FILE;
                 IrpSp->Parameters.Write.ByteOffset.HighPart = -1;
@@ -6710,7 +6728,7 @@ end:
     if (paging_lock)
         ExReleaseResourceLite(fcb->Header.PagingIoResource);
 
-    // (STATUS_PENDING: nothing has been written yet, the request will be run again)
+    // STATUS_PENDING means nothing has been written yet, and the request will be retried
     if (Vcb->quick_removal && NT_SUCCESS(Status) && Status != STATUS_PENDING && !paging_io && write_irp && IoGetTopLevelIrp() == Irp) {
         if (no_cache)
             commit_soon(Vcb, false);
@@ -6801,9 +6819,9 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status = write_file_once(Vcb, Irp, wait, deferred_write);
 
-    // The cache and memory managers can raise STATUS_CANT_WAIT out of a copy that was allowed to
-    // wait (a write-through write's flush, say). write_file2 catches it and lets go of every lock:
-    // run the request again, as it would run if it had been posted, rather than fail it.
+    // The cache and memory managers can raise STATUS_CANT_WAIT even if the copy was allowed to wait, e.g.
+    // when flushing for a write-through write. write_file2 catches this and releases all its locks. Retry the
+    // request, as would happen if it had been posted.
     if (Status == STATUS_CANT_WAIT && !(Irp->Flags & IRP_PAGING_IO) && IoGetTopLevelIrp() == Irp) {
         ULONG tries = 0;
 
@@ -6821,7 +6839,7 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
         } while (Status == STATUS_CANT_WAIT && tries < 50);
     }
 
-    // FILE_FLAG_WRITE_THROUGH: what the call wrote is on the disk when it returns, and can be found there
+    // FILE_FLAG_WRITE_THROUGH: the data has to be on disk, and findable, when the call returns
     if (NT_SUCCESS(Status) && Status != STATUS_PENDING && IrpSp->FileObject->Flags & FO_WRITE_THROUGH &&
         !(Irp->Flags & IRP_PAGING_IO) && IoGetTopLevelIrp() == Irp)
         Status = commit_for_flush(Vcb, IrpSp->FileObject->FsContext, false, Irp);
@@ -6887,29 +6905,30 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto exit;
     }
 
-    // The volume has been dismounted (or lost its disk) while this file was open. Paging writes still
-    // come from the flush of a dismount (invalidate_volumes), but not once the device has another VPB,
-    // which a fresh mount of the same disk may be using: a write then would be a second writer to it.
+    // The volume was dismounted, or lost its disk, while this file was open. We still get paging writes from
+    // the flush during a dismount (invalidate_volumes). But if the device has a different VPB, the same disk
+    // might have been mounted again, and we'd be writing to it at the same time as the new mount.
     if (Vcb->removing && (!(Irp->Flags & IRP_PAGING_IO) || Vcb->Vpb->RealDevice->Vpb != Vcb->Vpb)) {
         Status = STATUS_VOLUME_DISMOUNTED;
         goto end;
     }
 
-    // It's gone, and nothing written would be freed any more. (A file deleted while others have it open is an orphan until
-    // they have closed it: this is one whose creation has failed after somebody had opened it, or a stream.)
+    // The file is gone, and anything written would never be freed. This is either a stream, or a file whose
+    // creation failed after somebody else had opened it. A file deleted while open is an orphan until closed,
+    // and isn't affected.
     if (fcb->deleted && !(Irp->Flags & IRP_PAGING_IO)) {
         Status = STATUS_FILE_DELETED;
         goto end;
     }
 
-    // cached or mapped pages of a file whose subvolume has been deleted: they go with it
+    // cached or mapped pages of a file whose subvolume has been deleted, so discard them
     if (fcb->subvol->dropped && Irp->Flags & IRP_PAGING_IO) {
         Irp->IoStatus.Information = IrpSp->Parameters.Write.Length;
         Status = STATUS_SUCCESS;
         goto end;
     }
 
-    // (what was written to the cache before the subvolume became read-only still has to reach the disk)
+    // data cached before the subvolume was made readonly still has to be written
     if (is_subvol_readonly(fcb->subvol, Irp) &&
         !(Irp->Flags & IRP_PAGING_IO && written_through_cache(fcb, IrpSp->Parameters.Write.ByteOffset.QuadPart,
                                                               IrpSp->Parameters.Write.ByteOffset.QuadPart + IrpSp->Parameters.Write.Length))) {

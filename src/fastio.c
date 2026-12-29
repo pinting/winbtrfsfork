@@ -339,8 +339,9 @@ static NTSTATUS __stdcall fast_io_acquire_for_ccflush(PFILE_OBJECT FileObject, P
     ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    // The flush may be part of a request of ours (CcCopyWrite through a write-through handle): that one stays
-    // the top level. It would find nothing there afterwards, and take itself for a nested request.
+    // The flush might be part of one of our own requests, i.e. CcCopyWrite through a write-through handle. In
+    // this case leave that as the top-level IRP. Otherwise it would find it cleared afterwards, and think it
+    // was a nested request.
     if (!IoGetTopLevelIrp())
         IoSetTopLevelIrp((PIRP)FSRTL_CACHE_TOP_LEVEL_IRP);
 
@@ -381,10 +382,10 @@ static bool reserve_for_fast_io(fcb* fcb, PLARGE_INTEGER FileOffset, ULONG Lengt
     return NT_SUCCESS(reserve_data_space(fcb, off, off + Length, false));
 }
 
-/* FsRtlCopyWrite can make a file longer, up to its allocation size, and knows only of Header.FileSize. The file is locked
- * until inode_item.size is the same: a paging write that comes in between goes by that, took the new data for something
- * behind the end of the file, and left it out. For a write that isn't to make the file longer it's enough that nobody
- * makes it shorter meanwhile. */
+// FsRtlCopyWrite can extend a file up to its allocation size, but only knows about Header.FileSize. We have
+// to keep the file locked until inode_item.size has been updated as well. Paging writes use that, so one
+// coming in between treated the new data as being past the end of the file, and didn't write it. If the write
+// isn't going to extend the file, we only need to stop anybody from truncating it.
 static bool lock_for_fast_write(fcb* fcb, PLARGE_INTEGER FileOffset, ULONG Length) {
     bool append = FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1;
 
@@ -405,7 +406,7 @@ static BOOLEAN __stdcall fast_io_prepare_mdl_write(PFILE_OBJECT FileObject, PLAR
     fcb* fcb = FileObject->FsContext;
     bool ret;
 
-    // the IRP makes a regular file of a symlink, and stores a new size in the inode
+    // the IRP path converts the symlink to a regular file, and stores a new size in the inode
     if (!fcb->ads && fcb->type == BTRFS_FT_SYMLINK)
         return false;
 
@@ -442,7 +443,8 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
     uint64_t start;
     bool ret;
 
-    // it has a cache map since it wrote to a mapped file (see write_file2), and still wants its data on the disk
+    // this handle has a cache map because it wrote to a mapped file (see write_file2), but its data still has
+    // to go to disk
     if (FileObject->Flags & FO_NO_INTERMEDIATE_BUFFERING)
         return false;
 
@@ -453,8 +455,8 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
         return false;
     }
 
-    // a symlink becomes a regular file first (symlink_to_file), in the IRP; and if there mightn't be room
-    // for it, the IRP will find out
+    // The IRP path converts a symlink to a regular file first (see symlink_to_file). If there might not be
+    // enough space, let the IRP path deal with it.
     if ((!fcb->ads && fcb->type == BTRFS_FT_SYMLINK) || !reserve_for_fast_io(fcb, FileOffset, Length) ||
         !lock_for_fast_write(fcb, FileOffset, Length)) {
         ExReleaseResourceLite(&fcb->Vcb->tree_lock);
@@ -462,16 +464,16 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
         return false;
     }
 
-    /* Never wait here: FsRtlCopyWrite would do so in CcCanIWrite, until enough dirty pages have been
-     * written. That needs tree_lock, which we're holding - so if the flush thread is waiting for it
-     * exclusively, nobody else gets it any more and it's a deadlock. If we return false, we'll get an
-     * IRP instead, and write_file2 calls CcCanIWrite before it takes any locks. */
+    // Never wait here. FsRtlCopyWrite would do so in CcCanIWrite until enough dirty pages had been written.
+    // This needs tree_lock, which we're holding, so if the flush thread is waiting for it exclusively, nobody
+    // else can get it and we deadlock. If we return false we get an IRP instead, and write_file2 calls
+    // CcCanIWrite before taking any locks.
     start = FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1 ? fcb->Header.FileSize.QuadPart : FileOffset->QuadPart;
 
     ret = FsRtlCopyWrite(FileObject, FileOffset, Length, false, LockKey, Buffer, IoStatus, DeviceObject);
 
     if (ret) {
-        if (!fcb->ads && fcb->inode_item.size != (uint64_t)fcb->Header.FileSize.QuadPart) // (then it's locked exclusively)
+        if (!fcb->ads && fcb->inode_item.size != (uint64_t)fcb->Header.FileSize.QuadPart) // only happens if we hold the lock exclusively
             fcb->inode_item.size = fcb->Header.FileSize.QuadPart;
 
         note_write_time(fcb, FileObject->FsContext2);
@@ -506,7 +508,7 @@ static BOOLEAN __stdcall fast_io_lock(PFILE_OBJECT FileObject, PLARGE_INTEGER Fi
     TRACE("(%p, %I64x, %I64x, %p, %lx, %u, %u, %p, %p)\n", FileObject, FileOffset ? FileOffset->QuadPart : 0, Length ? Length->QuadPart : 0,
           ProcessId, Key, FailImmediately, ExclusiveLock, IoStatus, DeviceObject);
 
-    if (!fcb || fcb->type != BTRFS_FT_REG_FILE) { // (the control device has no fcb)
+    if (!fcb || fcb->type != BTRFS_FT_REG_FILE) { // the control device has no fcb
         WARN("can only lock files\n");
         IoStatus->Status = STATUS_INVALID_PARAMETER;
         IoStatus->Information = 0;
@@ -516,7 +518,7 @@ static BOOLEAN __stdcall fast_io_lock(PFILE_OBJECT FileObject, PLARGE_INTEGER Fi
     FsRtlEnterFileSystem();
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
 
-    // a lock ends others' read caches: drv_lock_control sees to that
+    // a lock breaks other handles' read caching, which drv_lock_control takes care of
     if (!FsRtlOplockIsFastIoPossible(fcb_oplock(fcb))) {
         ExReleaseResourceLite(fcb->Header.Resource);
         FsRtlExitFileSystem();
@@ -547,7 +549,7 @@ static BOOLEAN __stdcall fast_io_unlock_single(PFILE_OBJECT FileObject, PLARGE_I
 
     IoStatus->Information = 0;
 
-    if (!fcb || fcb->type != BTRFS_FT_REG_FILE) { // (the control device has no fcb)
+    if (!fcb || fcb->type != BTRFS_FT_REG_FILE) { // the control device has no fcb
         WARN("can only lock files\n");
         IoStatus->Status = STATUS_INVALID_PARAMETER;
         return true;
@@ -574,7 +576,7 @@ static BOOLEAN __stdcall fast_io_unlock_all(PFILE_OBJECT FileObject, PEPROCESS P
 
     IoStatus->Information = 0;
 
-    if (!fcb || fcb->type != BTRFS_FT_REG_FILE) { // (the control device has no fcb)
+    if (!fcb || fcb->type != BTRFS_FT_REG_FILE) { // the control device has no fcb
         WARN("can only lock files\n");
         IoStatus->Status = STATUS_INVALID_PARAMETER;
         return true;
@@ -606,7 +608,7 @@ static BOOLEAN __stdcall fast_io_unlock_all_by_key(PFILE_OBJECT FileObject, PVOI
 
     IoStatus->Information = 0;
 
-    if (!fcb || fcb->type != BTRFS_FT_REG_FILE) { // (the control device has no fcb)
+    if (!fcb || fcb->type != BTRFS_FT_REG_FILE) { // the control device has no fcb
         WARN("can only lock files\n");
         IoStatus->Status = STATUS_INVALID_PARAMETER;
         return true;
@@ -661,8 +663,9 @@ static void __stdcall fast_io_release_for_create_section(_In_ PFILE_OBJECT FileO
     ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 }
 
-/* The same as fast_io_acquire_for_create_section, which it replaces where Windows says what the section is for (and
- * takes no for an answer): a file that's to be written through a mapped view gets its space now. */
+// Replaces fast_io_acquire_for_create_section on versions of Windows that tell us what the section is for,
+// and allow us to refuse it. If the file is going to be written through a mapped view, allocate its space
+// now.
 static NTSTATUS __stdcall filter_acquire_for_create_section(PFS_FILTER_CALLBACK_DATA Data, PVOID* CompletionContext) {
     PFILE_OBJECT FileObject = Data->FileObject;
     ULONG protection = Data->Parameters.AcquireForSectionSynchronization.PageProtection;

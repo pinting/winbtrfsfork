@@ -281,16 +281,16 @@ typedef struct {
     uint32_t next_entry;
     BOOL readonly;
     uint64_t id;
-    uint64_t parent;        // the subvolume that it's in
+    uint64_t parent;        // ID of the subvolume containing it
     uint64_t generation;
-    uint64_t otransid;      // the generation that created it
-    uint64_t otime;         // when (a FILETIME)
+    uint64_t otransid;      // generation in which it was created
+    uint64_t otime;         // creation time as a FILETIME
     uint8_t uuid[BTRFS_UUID_SIZE];
     uint8_t parent_uuid[BTRFS_UUID_SIZE];
     uint8_t received_uuid[BTRFS_UUID_SIZE];
-    NTSTATUS Status;        // of finding its parent and path: if it's an error, they aren't there
+    NTSTATUS Status;        // if this is an error, we couldn't find the parent and path
     USHORT namelen;
-    WCHAR name[1];          // the path from the volume's root, with a backslash first
+    WCHAR name[1];          // path from the root of the volume, starting with a backslash
 } btrfs_subvol;
 
 typedef struct {

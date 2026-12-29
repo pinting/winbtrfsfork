@@ -17,9 +17,9 @@
 
 #include "checkitem.h"
 
-#define MAX_LEVEL 7 // the root of the highest tree that Btrfs allows
+#define MAX_LEVEL 7 // maximum level of a root in Btrfs
 
-#define MAX_COMPRESSED 0x20000 // both the data and what is on the disk
+#define MAX_COMPRESSED 0x20000 // applies to both the data and its size on disk
 
 #define ALL_PROFILES (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_DUP | BTRFS_BLOCK_GROUP_RAID10 | \
                       BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6 | BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4)
@@ -28,7 +28,7 @@ static int power_of_2(uint64_t n) {
     return n != 0 && (n & (n - 1)) == 0;
 }
 
-// a range of addresses that has a length, begins and ends at a sector, and doesn't wrap around
+// Whether a range of addresses is non-empty, aligned to sectors, and doesn't overflow.
 static int good_range(uint64_t start, uint64_t length, uint32_t sectorsize) {
     return length != 0 && start % sectorsize == 0 && length % sectorsize == 0 && start + length > start;
 }
@@ -104,7 +104,7 @@ const char* check_chunk(const struct btrfs_chunk* c, uint32_t size, uint64_t add
     return NULL;
 }
 
-// Several entries, one after the other: names that have the same hash.
+// There can be several entries in a row, if their names have the same hash.
 static const char* check_dir_items(const uint8_t* data, uint32_t size) {
     do {
         const struct btrfs_dir_item* di = (const struct btrfs_dir_item*)data;
@@ -181,7 +181,7 @@ static const char* check_extent_data(const check_params* p, const struct btrfs_k
     if (!good_range(key->offset, ed->num_bytes, p->sectorsize))
         return "place in the file";
 
-    if (ed->disk_bytenr == 0) // a hole
+    if (ed->disk_bytenr == 0) // hole
         return NULL;
 
     if (!good_range(ed->disk_bytenr, ed->disk_num_bytes, p->sectorsize))
@@ -215,7 +215,7 @@ const char* check_file_extent(const check_params* p, uint64_t offset, const uint
             uint64_t whole;
 
             if (ed->compression == BTRFS_COMPRESS_NONE)
-                whole = ed->disk_num_bytes; // (Linux has at times written wrong ram_bytes here)
+                whole = ed->disk_num_bytes; // some versions of Linux wrote an incorrect ram_bytes here
             else {
                 if (ed->disk_num_bytes > MAX_COMPRESSED || ed->ram_bytes > MAX_COMPRESSED)
                     return "length of compressed data";
@@ -223,7 +223,7 @@ const char* check_file_extent(const check_params* p, uint64_t offset, const uint
                 whole = ed->ram_bytes;
             }
 
-            if (whole > 0xffffffff - p->sectorsize) // the driver counts in 32 bits
+            if (whole > 0xffffffff - p->sectorsize) // the driver uses 32-bit lengths
                 return "length of an extent";
 
             if (ed->offset > whole || length > whole - ed->offset)
@@ -247,7 +247,7 @@ static const char* check_extent_item(const check_params* p, const struct btrfs_k
         if (!good_range(key->objectid, key->offset, p->sectorsize))
             return "address or length";
 
-        if (size == sizeof(struct btrfs_extent_item_v0)) // of 2009 and before
+        if (size == sizeof(struct btrfs_extent_item_v0)) // 2009 and earlier
             return NULL;
     } else if (key->objectid % p->sectorsize != 0 || key->offset > MAX_LEVEL)
         return "address or level";
@@ -321,7 +321,7 @@ const char* check_item(const check_params* p, const struct btrfs_key* key, const
             return good_range(key->offset, (uint64_t)(size / p->csum_size) * p->sectorsize, p->sectorsize) ? NULL : "address";
 
         case BTRFS_ROOT_ITEM_KEY:
-            if (size < offsetof(struct btrfs_root_item, generation_v2)) // (what follows came with Linux 3.6)
+            if (size < offsetof(struct btrfs_root_item, generation_v2)) // the fields after this were added in Linux 3.6
                 return "size";
 
             if (((const struct btrfs_root_item*)data)->level > MAX_LEVEL)
@@ -431,7 +431,7 @@ const char* check_tree_block(const check_params* p, const uint8_t* buf, uint32_t
             if (i > 0 && !key_before(&it[i - 1].key, &it[i].key))
                 return "order of the keys";
 
-            // (the data can't be where the items are)
+            // the data can't overlap the items
             if (it[i].size > space || it[i].offset > space - it[i].size ||
                 (it[i].size > 0 && it[i].offset < n * sizeof(struct btrfs_item)))
                 return "place of the data";

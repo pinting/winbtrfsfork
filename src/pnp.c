@@ -30,15 +30,16 @@ static NTSTATUS __stdcall pass_down_completion(PDEVICE_OBJECT DeviceObject, PIRP
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-/* A volume mounted directly on a PnP device (a USB disk's partition: no volume device of ours) gets the
- * device's removal IRPs: the device's stack is below the file system, and the IRPs go on to it. (A
- * volume on a volume device of ours vetoes its removal: it goes when its disks do, see pnp_removal.) */
+// If a volume is mounted directly on a PnP device, such as a partition of a USB disk, there's no volume
+// device of ours. The filesystem is then on top of the device's stack, gets its removal IRPs, and passes them
+// on. A volume on one of our volume devices refuses to be removed instead, as it goes away along with its
+// disks (see pnp_removal).
 static PDEVICE_OBJECT direct_mount_target(device_extension* Vcb) {
     if (!IsListEmpty(&Vcb->devices)) {
         device* dev = CONTAINING_RECORD(Vcb->devices.Flink, device, list_entry);
 
         if (dev->devobj)
-            return dev->devobj; // the top of the device's stack when it was mounted
+            return dev->devobj; // the top of the device's stack when we mounted it
     }
 
     return Vcb->Vpb->RealDevice;
@@ -67,8 +68,8 @@ static void unlock_for_removal(device_extension* Vcb) {
     }
 }
 
-/* "Safely remove": the volume must be idle, and it stays locked against new opens, flushed, until the
- * device is removed (pnp_remove_device dismounts it) or the removal is cancelled. */
+// Handles "Safely remove". The volume can't be in use. We flush it and lock it against new opens until the
+// device is removed, when pnp_remove_device dismounts it, or the removal is cancelled.
 static NTSTATUS query_remove_direct_mount(device_extension* Vcb, PIRP Irp) {
     NTSTATUS Status = STATUS_SUCCESS;
     KIRQL irql;
@@ -174,7 +175,7 @@ static NTSTATUS pnp_remove_device(PDEVICE_OBJECT DeviceObject) {
 
         leave_volume_device(Vcb);
 
-        // our own count, so that no close can free the volume before we're done with it
+        // hold a reference so that a close can't free the volume before we're finished
         InterlockedIncrement(&Vcb->open_files);
         Vcb->removing = true;
         ExReleaseResourceLite(&Vcb->tree_lock);
@@ -199,7 +200,7 @@ NTSTATUS pnp_surprise_removal(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
         leave_volume_device(Vcb);
 
-        // our own count, so that no close can free the volume before we're done with it
+        // hold a reference so that a close can't free the volume before we're finished
         InterlockedIncrement(&Vcb->open_files);
         Vcb->removing = true;
 
@@ -532,7 +533,7 @@ static NTSTATUS pdo_pnp(PDEVICE_OBJECT pdo, PIRP Irp) {
             return pdo_query_id(pdode, Irp);
 
         case IRP_MN_REMOVE_DEVICE:
-            if (pdode->gone) { // see remove_child_of_bare_pdo: nothing else frees it
+            if (pdode->gone) { // nothing else will free this, see remove_child_of_bare_pdo
                 ExDeleteResourceLite(&pdode->child_lock);
                 IoDeleteDevice(pdo);
             }
@@ -577,12 +578,14 @@ static NTSTATUS pnp_device_usage_notification(PDEVICE_OBJECT DeviceObject, PIRP 
     return IoCallDriver(Vcb->Vpb->RealDevice, Irp);
 }
 
-/* Which device is a file of ours on? Windows asks this for a program that wants to hear of the device's removal
- * (RegisterDeviceNotification with a handle, as Explorer does for each folder it shows). A volume mounted on our own
- * volume device would name that device's PDO, which isn't part of any disk: the program never heard that the disk
- * was to be removed, kept its handles, and "Safely remove" was refused for them. So it's the device that the
- * volume is stored on; of several, the first.
- * Returns false if there's no such answer. */
+// Returns the device that one of our files is on. Windows asks this when a program wants to be notified of
+// the device's removal, i.e. RegisterDeviceNotification with a handle. Explorer does this for every directory
+// that it shows. If the volume is on one of our volume devices, the default answer would be its PDO, which
+// doesn't belong to any disk. The program would then never be told that the disk is being removed and would
+// keep its handles open, so "Safely remove" would fail. So return the device that the volume is stored on, or
+// the first one if there are several.
+//
+// Returns false if we can't answer this.
 static bool query_target_device(device_extension* Vcb, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp;
     PFILE_OBJECT fileobj = NULL;
@@ -641,7 +644,7 @@ static bool query_target_device(device_extension* Vcb, PIRP Irp) {
     if (!NT_SUCCESS(Status) || iosb.Information == 0)
         return false;
 
-    Irp->IoStatus.Information = iosb.Information; // the list, and its reference to the PDO, are the caller's
+    Irp->IoStatus.Information = iosb.Information; // the caller now owns the list and its reference to the PDO
 
     return true;
 }
@@ -664,9 +667,9 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     } else if (Vcb && Vcb->type == VCB_TYPE_VOLUME) {
         volume_device_extension* vde = DeviceObject->DeviceExtension;
 
-        /* A volume device detached from its stack - deleted while still open, by remove_volume_child - has
-         * nothing below it: what it was attached to may be gone (bugcheck 0x3B in IofCallDriver, an
-         * IRP_MN_QUERY_DEVICE_RELATIONS for such a volume's handle, harness F15 in WinLUKS). */
+        // The volume device was deleted by remove_volume_child while still open, and has been detached from
+        // its stack. Whatever it was attached to might be gone. Passing on an IRP_MN_QUERY_DEVICE_RELATIONS
+        // for a handle to one of these caused bugcheck 0x3B in IofCallDriver (harness F15 in WinLUKS).
         if (vde->detached) {
             Status = STATUS_NO_SUCH_DEVICE;
             goto end;
@@ -701,7 +704,7 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         case IRP_MN_REMOVE_DEVICE:
             if (Vcb->direct_mount && !Vcb->vde) {
                 Status = pass_down_and_wait(Vcb, Irp);
-                pnp_remove_device(DeviceObject); // (may free Vcb)
+                pnp_remove_device(DeviceObject); // might free Vcb
             } else
                 Status = pnp_remove_device(DeviceObject);
             break;
@@ -709,7 +712,7 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         case IRP_MN_SURPRISE_REMOVAL:
             if (Vcb->direct_mount && !Vcb->vde) {
                 Status = pass_down_and_wait(Vcb, Irp);
-                pnp_surprise_removal(DeviceObject, Irp); // (may free Vcb)
+                pnp_surprise_removal(DeviceObject, Irp); // might free Vcb
             } else
                 Status = pnp_surprise_removal(DeviceObject, Irp);
             break;
@@ -719,7 +722,7 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             goto exit;
 
         default:
-            // (without a file, it isn't a program that asks: the volume device itself is right for that)
+            // if there's no file it's not a program asking, and our volume device is the right answer
             if (IrpSp->MinorFunction == IRP_MN_QUERY_DEVICE_RELATIONS && IrpSp->Parameters.QueryDeviceRelations.Type == TargetDeviceRelation &&
                 IrpSp->FileObject && Vcb->vde && query_target_device(Vcb, Irp)) {
                 Status = STATUS_SUCCESS;

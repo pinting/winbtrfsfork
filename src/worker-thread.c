@@ -155,9 +155,9 @@ static bool add_thread_job(device_extension* Vcb, PIRP Irp) {
     return true;
 }
 
-/* Has a worker thread do what would have had to wait, or does it here if that can't be, as when the caller's buffer can't be
- * locked. The request is completed as a pending one either way: with any other status returned, Windows would finish it a
- * second time, after it has been freed. */
+// Passes a request that would have had to wait on to a worker thread. If that's not possible, e.g. because
+// the caller's buffer can't be locked, do it here instead. Either way the request is completed as a pending
+// one. If we returned any other status, Windows would complete it a second time after it had been freed.
 NTSTATUS post_request(device_extension* Vcb, PIRP Irp) {
     IoMarkIrpPending(Irp);
 

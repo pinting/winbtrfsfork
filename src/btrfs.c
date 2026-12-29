@@ -68,8 +68,8 @@ DEFINE_GUID(BtrfsBusInterface, 0x4d414874, 0x6865, 0x6761, 0x6d, 0x65, 0x83, 0x6
 PDRIVER_OBJECT drvobj;
 PDEVICE_OBJECT master_devobj, busobj;
 LIST_ENTRY uid_map_list, gid_map_list;
-static LIST_ENTRY VcbList;       // the mounted volumes, and those dismounted that are still used
-static KSPIN_LOCK VcbList_lock; // also for each one's gone and the end of its open_files
+static LIST_ENTRY VcbList;       // mounted volumes, plus dismounted ones that are still in use
+static KSPIN_LOCK VcbList_lock; // also protects each volume's open_files dropping to 0, and its removal from the list
 uint32_t debug_log_level = 0;
 uint32_t mount_compress = 0;
 uint32_t mount_compress_force = 0;
@@ -131,14 +131,14 @@ HANDLE serial_thread_handle = NULL;
 
 static void init_serial(bool first_time);
 
-/* What goes to the log file is written by a thread of its own, log_writer. Messages come from everywhere, also from paging
- * I/O and from under the volume's locks: a write from there may never end, and then the volume hangs. */
+// The log file is written by its own thread, log_writer. Messages can come from anywhere, including paging
+// I/O and code holding the volume's locks, and writing to a file from there could deadlock.
 typedef struct {
     LIST_ENTRY list_entry;
     char text[1];
 } log_message;
 
-#define MAX_LOG_MESSAGES 4096 // waiting to be written; what comes on top is lost
+#define MAX_LOG_MESSAGES 4096 // waiting to be written, any more than this get lost
 
 static LIST_ENTRY log_messages;
 static KSPIN_LOCK log_messages_lock;
@@ -212,7 +212,7 @@ static void __stdcall log_writer(void* context) {
 
         KeAcquireSpinLock(&log_messages_lock, &irql);
 
-        if (IsListEmpty(&log_messages)) { // DriverUnload
+        if (IsListEmpty(&log_messages)) { // called by DriverUnload
             KeReleaseSpinLock(&log_messages_lock, irql);
             break;
         }
@@ -484,7 +484,7 @@ static NTSTATUS get_last_inode(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_
     searchkey.offset = 0xffffffffffffffff;
 
     Status = find_item(Vcb, r, &tp, &searchkey, false, Irp);
-    if (Status == STATUS_NOT_FOUND) { // the tree is empty
+    if (Status == STATUS_NOT_FOUND) { // tree is empty
         r->lastinode = BTRFS_FIRST_FREE_OBJECTID;
         return STATUS_SUCCESS;
     }
@@ -648,8 +648,8 @@ end:
     return Status;
 }
 
-/* Writes out the current transaction, so that what's been flushed is still there after a power
- * cut - the data on its own is of no use if the metadata doesn't refer to it yet. */
+// Commits the current transaction, so that flushed data survives a power cut. Writing the data isn't enough
+// on its own, as the metadata has to refer to it.
 NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, bool whole_volume, PIRP Irp) {
     NTSTATUS Status = STATUS_SUCCESS, flush_status = STATUS_SUCCESS;
 
@@ -659,7 +659,7 @@ NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, bool whole_volume, PI
         if (whole_volume)
             flush_status = flush_fcb_caches(Vcb);
 
-        // If it's only this file that has to be safe, noting its changes in the log does.
+        // If only this file has to be safe, it's enough to write its changes to the log.
         if (Vcb->need_write && (whole_volume || !fcb || !NT_SUCCESS(log_writes(Vcb, fcb)))) {
             Status = do_write(Vcb, Irp);
 
@@ -668,7 +668,7 @@ NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, bool whole_volume, PI
 
             trim_memory(Vcb);
         }
-    } else if (Vcb->readonly && Vcb->need_write) // a commit has failed: what it was to write is lost
+    } else if (Vcb->readonly && Vcb->need_write) // a commit has failed, so its changes are lost
         Status = STATUS_MEDIA_WRITE_PROTECTED;
 
     ExReleaseResourceLite(&Vcb->tree_lock);
@@ -700,8 +700,8 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
         goto end;
     }
 
-    // a flush of a device has no file object (flush_disk_caches sends such flushes, and one that reached a
-    // volume device of ours crashed here when the file object was read before the device's type was known)
+    // Flushes of a device, such as those from flush_disk_caches, have no file object. One of these reaching a
+    // volume device of ours caused a crash here.
     fcb = FileObject ? FileObject->FsContext : NULL;
 
     if (!fcb) {
@@ -753,7 +753,7 @@ end:
     return Status;
 }
 
-// usable is what of the free space files can have: the rest is kept for the metadata
+// usable is the free space available to files, i.e. without what is reserved for metadata
 static void calculate_total_space(_In_ device_extension* Vcb, _Out_ uint64_t* totalsize, _Out_ uint64_t* freespace, _Out_ uint64_t* usable) {
     uint64_t nfactor, dfactor, sectors_used;
     LONG64 used;
@@ -778,7 +778,7 @@ static void calculate_total_space(_In_ device_extension* Vcb, _Out_ uint64_t* to
         dfactor = 1;
     }
 
-    // bytes_used is as of the last commit
+    // bytes_used is from the last commit
     used = (LONG64)(Vcb->superblock.bytes_used + Vcb->data_reserved) + Vcb->data_since_commit - Vcb->data_to_free;
     sectors_used = used > 0 ? (uint64_t)used >> Vcb->sector_shift : 0;
 
@@ -1474,7 +1474,7 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
 
             delete_tree_item(Vcb, &tp);
 
-            // it's on the volume's list of roots, and Windows has its lock on its list of resources
+            // it's in the volume's list of roots, and Windows has its lock in its list of resources
             RemoveEntryList(&r->list_entry);
             ExDeleteResourceLite(&r->nonpaged->load_tree_lock);
 
@@ -1785,9 +1785,9 @@ typedef struct {
     file_ref* fileref;
     ULONG filter_match;
     ULONG action;
-    UNICODE_STRING stream; // a copy, behind this struct: the stream may be gone when the work item runs
+    UNICODE_STRING stream; // copy stored after this struct, as the stream might be gone by the time the work item runs
     PIO_WORKITEM work_item;
-    bool merged; // filter_match is in fileref->changes_to_tell instead
+    bool merged; // if true, use fileref->changes_to_tell rather than filter_match
 } notification_fcb;
 
 _Function_class_(IO_WORKITEM_ROUTINE)
@@ -1798,7 +1798,7 @@ static void __stdcall notification_work_item(PDEVICE_OBJECT DeviceObject, PVOID 
 
     ExAcquireResourceSharedLite(&nf->fileref->fcb->Vcb->tree_lock, TRUE); // protect us from fileref being reaped
 
-    if (nf->merged) // from here on, a change needs a new work item
+    if (nf->merged) // any change after this needs a new work item
         nf->filter_match = InterlockedExchange(&nf->fileref->changes_to_tell, 0);
 
     send_notification_fcb(nf->fileref, nf->filter_match, nf->action, nf->stream.Buffer ? &nf->stream : NULL);
@@ -1817,12 +1817,12 @@ void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In
     notification_fcb* nf;
     PIO_WORKITEM work_item;
 
-    // Most changes, of which there are some for every write, interest nobody. (Who starts to listen at this moment, may
-    // have come too late for this one.)
+    // Every write causes at least one notification, and usually nobody is listening. If somebody starts
+    // listening at this very moment, it's fine for them to miss this one.
     if (shutting_down || IsListEmpty(&fileref->fcb->Vcb->DirNotifyList))
         return;
 
-    // The one that is on its way tells this change as well.
+    // the work item already queued will report this change as well
     if (merged && InterlockedOr(&fileref->changes_to_tell, filter_match) != 0)
         return;
 
@@ -1904,8 +1904,8 @@ void mark_fcb_dirty(_In_ fcb* fcb) {
 }
 
 void mark_fileref_dirty(_In_ file_ref* fileref) {
-    // The name has gone, and a commit has written that already: there's nothing left to write, nor the name to do it with.
-    // (Somebody who still has the file open has changed what it is.)
+    // The name has been deleted, and that's already been committed, so there's nothing left to write. This
+    // happens when somebody who still has the file open changes it.
     if (fileref->deleted && !fileref->dc && !fileref->oldutf8.Buffer)
         return;
 
@@ -1925,8 +1925,9 @@ void mark_fileref_dirty(_In_ file_ref* fileref) {
     fileref->fcb->Vcb->need_write = true;
 }
 
-/* Lets go of a reference unless it's the last one, which goes with unused_mutex held: what has none is on a list then, and
- * a commit finds it there, without looking at every file that's in memory. */
+// Drops a reference unless it's the last one. The last one has to be dropped with unused_mutex held, as the
+// object then gets put on a list. This means that a commit doesn't have to search every file in memory for
+// those with no references.
 static bool drop_reference(_Inout_ LONG* refcount) {
     LONG n = *refcount;
 
@@ -2071,8 +2072,8 @@ static __inline bool is_mapped_orphan(fcb* fcb) {
     return fcb->mapped_orphan && fcb->inode_item.nlink == 0 && !fcb->deleted;
 }
 
-/* A file whose last name goes while programs still have it mapped, with no handle open any more, keeps its data for
- * as long as they do: it becomes an orphan, like a file deleted while a handle is open. */
+// If the last name of a file is deleted while it's mapped but no longer has any handles, it keeps its data
+// until it's unmapped. It becomes an orphan, the same as a file deleted while open.
 bool keep_while_mapped(fcb* fcb) {
     LARGE_INTEGER zero;
 
@@ -2088,9 +2089,10 @@ bool keep_while_mapped(fcb* fcb) {
     return true;
 }
 
-/* Frees the extents of such files once nothing refers to them. The next commit writes it. If there is none, the volume's
- * next mount does it, as after a crash. Called with tree_lock held exclusively, after a commit. Returns the number of
- * files in cached, referenced, that purge_mapped_orphans is to look at once tree_lock has been released. */
+// Frees the extents of these files once nothing refers to them. The change gets written by the next commit,
+// or if there isn't one the next mount does it, as after a crash. Called with tree_lock held exclusively,
+// after a commit. Returns the number of files added to cached, with a reference taken. These should be passed
+// to purge_mapped_orphans after releasing tree_lock.
 unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached) {
     LONG left = 0;
     unsigned int num_cached = 0;
@@ -2150,8 +2152,8 @@ unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached) {
     return num_cached;
 }
 
-/* Nobody has the file mapped any more, but its pages are still cached, and hold the file object until memory runs
- * short: discard them. Without tree_lock, which writing a page needs. */
+// Nobody has the file mapped any more, but its cached pages hold a reference to the file object until Windows
+// runs low on memory, so discard them. Called without tree_lock, as writing a page needs it.
 void purge_mapped_orphans(fcb** cached, unsigned int num_cached) {
     LARGE_INTEGER zero;
 
@@ -2173,7 +2175,8 @@ void purge_mapped_orphans(fcb** cached, unsigned int num_cached) {
     }
 }
 
-/* Frees the files that nobody has open. Called with tree_lock held exclusively, so nobody can find one of them now. */
+// Frees fcbs that nobody has open. Called with tree_lock held exclusively, so that nobody can find them in
+// the meantime.
 void reap_fcbs(device_extension* Vcb) {
     LIST_ENTRY keep;
 
@@ -2185,7 +2188,7 @@ void reap_fcbs(device_extension* Vcb) {
         fcb* fcb = CONTAINING_RECORD(RemoveHeadList(&Vcb->unused_fcbs), struct _fcb, list_entry_unused);
 
         if (fcb->refcount == 0 && is_mapped_orphan(fcb) && !Vcb->readonly && !Vcb->removing) {
-            // free_mapped_orphans has yet to free the extents of a deleted file that was mapped
+            // deleted file that was mapped, free_mapped_orphans still has to free its extents
             InsertTailList(&keep, &fcb->list_entry_unused);
             continue;
         }
@@ -2284,7 +2287,8 @@ void reap_fileref(device_extension* Vcb, file_ref* fr) {
     ExFreeToPagedLookasideList(&Vcb->fileref_lookaside, fr);
 }
 
-/* The same for their names. Freeing one lets go of the folder it's in, which may put that on the list too. */
+// The same for filerefs. Freeing one drops the reference to its parent, which might add that to the list as
+// well.
 void reap_filerefs(device_extension* Vcb) {
     ExAcquireFastMutex(&Vcb->unused_mutex);
 
@@ -2369,7 +2373,7 @@ static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp) {
             free_fcb(fcb);
     }
 
-    release_volume(Vcb); // at the very end: another close may free the volume from here on
+    release_volume(Vcb); // do this last, as another close could free the volume after this
 
     return STATUS_SUCCESS;
 }
@@ -2379,8 +2383,8 @@ static void free_root_file(_In_ device_extension* Vcb) {
     CACHE_UNINITIALIZE_EVENT event;
     LARGE_INTEGER zero;
 
-    // The cache manager has its own reference to the file object, meaning that otherwise it - and
-    // the device it's been opened on - would never go away.
+    // The cache manager has its own reference to the file object. Without this, neither it nor the device it
+    // was opened on would ever go away.
 
     KeInitializeEvent(&event.Event, NotificationEvent, false);
     zero.QuadPart = 0;
@@ -2388,12 +2392,12 @@ static void free_root_file(_In_ device_extension* Vcb) {
     CcUninitializeCacheMap(root_file, &zero, &event);
     KeWaitForSingleObject(&event.Event, Executive, KernelMode, false, NULL);
 
-    // Our volume is gone, so it's somebody else who will get the IRP_MJ_CLOSE for this.
+    // Our volume is gone, so the IRP_MJ_CLOSE for this will go to somebody else.
 
     ExFreePool(root_file->FsContext2);
 
     root_file->FsContext = NULL;
-    root_file->FsContext2 = Vcb->root_file_vde; // vol_close counts its close down only then
+    root_file->FsContext2 = Vcb->root_file_vde; // vol_close only decrements its open count if this is set
     root_file->SectionObjectPointer = NULL;
 
     ObDereferenceObject(root_file);
@@ -2429,8 +2433,8 @@ void free_chunk(_In_ _Post_ptr_invalid_ chunk* c) {
     ExFreePool(c);
 }
 
-/* Not with tree_lock held: both need it to come to an end. finished is set even if there has never been one, and is the
- * last thing the threads touch of Vcb. */
+// Don't call this with tree_lock held, as both threads need it to finish. finished is set even if there was
+// never a balance or scrub, and it's the last thing in Vcb that the threads touch.
 void stop_balance_and_scrub(device_extension* Vcb) {
     if (Vcb->balance.thread) {
         Vcb->balance.paused = false;
@@ -2449,8 +2453,8 @@ void stop_balance_and_scrub(device_extension* Vcb) {
     KeWaitForSingleObject(&Vcb->scrub.finished, Executive, KernelMode, false, NULL);
 }
 
-/* What a volume has before anything is read from its disks. free_volume undoes it, and frees what was loaded or made
- * since, so that a mount can give up at any point. */
+// Initializes everything a volume needs before anything is read from its disks. free_volume undoes this and
+// frees whatever has been loaded since, so that a mount can fail at any point.
 static void init_volume(_Out_ device_extension* Vcb) {
     RtlZeroMemory(Vcb, sizeof(device_extension));
     Vcb->type = VCB_TYPE_FS;
@@ -2470,7 +2474,7 @@ static void init_volume(_Out_ device_extension* Vcb) {
     ExInitializeFastMutex(&Vcb->reserve_mutex);
     ExInitializeFastMutex(&Vcb->trees_list_mutex);
 
-    KeInitializeEvent(&Vcb->balance.finished, NotificationEvent, true); // (none is running)
+    KeInitializeEvent(&Vcb->balance.finished, NotificationEvent, true); // none running yet
     KeInitializeEvent(&Vcb->scrub.finished, NotificationEvent, true);
     KeInitializeEvent(&Vcb->flush_thread_finished, NotificationEvent, false);
     KeInitializeTimer(&Vcb->flush_thread_timer);
@@ -2518,8 +2522,8 @@ static void free_root(_In_ _Post_ptr_invalid_ root* r) {
     ExFreePool(r);
 }
 
-/* Frees all that a volume holds, mounted completely or not. Nobody uses it any more: its threads have ended, and no file
- * is open. Not the device itself, which is the caller's. */
+// Frees everything belonging to a volume, whether or not it was completely mounted. By this point its threads
+// have finished and no files are open. The caller has to delete the device itself.
 static void free_volume(_In_ device_extension* Vcb) {
     LIST_ENTRY* le;
 
@@ -2536,7 +2540,7 @@ static void free_volume(_In_ device_extension* Vcb) {
         free_root_file(Vcb);
 
     if (Vcb->root_fileref) {
-        // the driver keeps one reference to the root for as long as the volume is there
+        // the driver holds a reference to the root for the lifetime of the volume
         free_fileref(Vcb->root_fileref);
         reap_filerefs(Vcb);
     }
@@ -2565,7 +2569,7 @@ static void free_volume(_In_ device_extension* Vcb) {
         free_root(CONTAINING_RECORD(RemoveHeadList(&Vcb->roots), root, list_entry));
     }
 
-    // (of subvolumes whose deletion wasn't committed any more)
+    // subvolumes whose deletion was never committed
     while (!IsListEmpty(&Vcb->drop_roots)) {
         free_root(CONTAINING_RECORD(RemoveHeadList(&Vcb->drop_roots), root, list_entry));
     }
@@ -2624,15 +2628,15 @@ static void free_volume(_In_ device_extension* Vcb) {
     ExDeleteNPagedLookasideList(&Vcb->fcb_np_lookaside);
 }
 
-/* The volumes and who uses them
- *
- * Whoever uses a volume counts in its open_files: files that are open, and hold_volume for everybody else. Once it's been
- * dismounted or its disk removed (removing: set by somebody who counts, too) it goes when the last of them lets go of it,
- * in release_volume and nowhere else. There, in one step, the count becomes 0 and the volume leaves the list, so that
- * nobody finds it any more and only one of them frees it.
- *
- * VcbList_lock is a spin lock and nothing is done with it held: next_volume gives those who look at all volumes one after
- * the other, each held meanwhile. */
+// Volume references
+//
+// open_files counts everything using a volume, i.e. open files plus calls to hold_volume. After a volume has
+// been dismounted or its disk removed, Vcb->removing is set, and the volume is freed when the last reference
+// is dropped. This only happens in release_volume, where the count reaching 0 and the removal from the list
+// happen in one step, so that nobody can find the volume afterwards and it's only freed once.
+//
+// VcbList_lock is a spin lock, so do nothing else while holding it. To go through all volumes use
+// next_volume, which holds a reference to each one in turn.
 bool hold_volume(_In_ device_extension* Vcb) {
     KIRQL irql;
     bool there;
@@ -2657,7 +2661,8 @@ void add_volume(_In_ device_extension* Vcb) {
     KeReleaseSpinLock(&VcbList_lock, irql);
 }
 
-// The volume after Vcb, or the first one, held; NULL after the last. Lets go of Vcb.
+// Returns the volume after Vcb with a reference held, or the first one if Vcb is NULL. Returns NULL after the
+// last one. Drops the reference to Vcb.
 device_extension* next_volume(_In_opt_ device_extension* Vcb) {
     device_extension* next = NULL;
     LIST_ENTRY* le;
@@ -2667,7 +2672,7 @@ device_extension* next_volume(_In_opt_ device_extension* Vcb) {
 
     le = Vcb ? Vcb->list_entry.Flink : VcbList.Flink;
 
-    if (le != &VcbList) { // (one that has gone isn't in the list)
+    if (le != &VcbList) { // volumes that are gone aren't in the list
         next = CONTAINING_RECORD(le, device_extension, list_entry);
         InterlockedIncrement(&next->open_files);
     }
@@ -2696,8 +2701,8 @@ static void uninit(_In_ device_extension* Vcb) {
     leave_volume_device(Vcb);
 
     IoAcquireVpbSpinLock(&irql);
-    // It may have been locked for the removal of a disk that came back at once. Windows refuses every open of a device
-    // whose VPB is locked, so nothing could be mounted there again.
+    // This might have been locked because the disk was removed, and the disk might then have come straight
+    // back. Windows refuses to open a device if its VPB is locked, so nothing could be mounted on it again.
     Vcb->Vpb->Flags &= ~(VPB_MOUNTED | VPB_LOCKED);
     Vcb->Vpb->Flags |= VPB_DIRECT_WRITES_ALLOWED;
     Vcb->Vpb->DeviceObject = NULL;
@@ -2728,19 +2733,19 @@ static void uninit(_In_ device_extension* Vcb) {
     time.QuadPart = 0;
     KeSetTimer(&Vcb->flush_thread_timer, time, NULL); // trigger the timer early
     KeWaitForSingleObject(&Vcb->flush_thread_finished, Executive, KernelMode, false, NULL);
-    KeCancelTimer(&Vcb->flush_thread_timer); // the thread may have been gone when commit_soon set it
+    KeCancelTimer(&Vcb->flush_thread_timer); // the thread might already have exited when commit_soon set this
 
     free_volume(Vcb);
 
     ZwClose(Vcb->flush_thread_handle);
 
-    /* Not IoDetachDevice(Vcb->devobj): what's attached to our device - the filter manager - isn't
-     * ours to detach. Deleting the device tells it (FastIoDetachDevice), and it frees its volume
-     * then, and lets go of the device we were mounted on; detached behind its back, it never does,
-     * so that device - and its driver - stayed until a restart. */
+    // Don't call IoDetachDevice(Vcb->devobj) here. The device attached to ours belongs to the filter manager,
+    // so it isn't ours to detach. Deleting our device notifies it through FastIoDetachDevice, and it then
+    // frees its volume and drops its reference to the device we were mounted on. If we detach it ourselves it
+    // never does that, and the device and its driver stay loaded until a restart.
 
-    // The I/O manager frees a device's VPB when it deletes the device, but this one is still used by
-    // the device we were mounted on - unless it's been given a new one.
+    // The I/O manager frees a device's VPB when it deletes the device. But unless it's been given a new one,
+    // this VPB is still being used by the device we were mounted on.
 
     IoAcquireVpbSpinLock(&irql);
 
@@ -2755,11 +2760,11 @@ static void uninit(_In_ device_extension* Vcb) {
 
     IoDeleteDevice(Vcb->devobj);
 
-    // release the reference that the I/O manager took when mounting
+    // drop the reference that the I/O manager took when mounting
     ObDereferenceObject(mounted_on);
 }
 
-// The end of what hold_volume began, or of an open file. May free the volume.
+// Drops a reference taken by hold_volume or by opening a file. This might free the volume.
 void release_volume(_In_ device_extension* Vcb) {
     KIRQL irql;
     bool last;
@@ -2771,7 +2776,7 @@ void release_volume(_In_ device_extension* Vcb) {
     if (last) {
         Vcb->gone = true;
 
-        if (Vcb->list_entry.Flink) // (not if it was never quite mounted)
+        if (Vcb->list_entry.Flink) // not in the list if the mount never finished
             RemoveEntryList(&Vcb->list_entry);
     }
 
@@ -2781,9 +2786,9 @@ void release_volume(_In_ device_extension* Vcb) {
         uninit(Vcb);
 }
 
-// Where a file's extents end, sector-aligned: past its size when space has been preallocated beyond it
-// (FileAllocationInformation, or an allocation size given at create). Deleting the file has to drop
-// them all; up to its size only, the preallocated extents kept their references for good.
+// Returns the sector-aligned end of a file's extents. This can be past the end of the file if space was
+// preallocated (FileAllocationInformation, or an allocation size when creating it). Deleting a file has to
+// drop all of its extents, as otherwise the preallocated ones keep their references forever.
 uint64_t fcb_extents_end(fcb* fcb) {
     uint64_t end = sector_align(fcb->inode_item.size, fcb->Vcb->superblock.sectorsize);
     LIST_ENTRY* le;
@@ -2807,8 +2812,9 @@ uint64_t fcb_extents_end(fcb* fcb) {
     return end;
 }
 
-/* The inode is gone, or the stream: the next commit deletes it. Its extents have to be gone already. An inode takes all its
- * streams with it, whichever of its names they were opened by: one left out would be written after the inode has gone. */
+// Marks an inode or stream as deleted, for the next commit to remove. Its extents have to have been dropped
+// already. Deleting an inode also deletes all its streams, whichever name they were opened by, as any stream
+// left out would get written after the inode is gone.
 void set_inode_deleted(_In_ fcb* fcb) {
     device_extension* Vcb = fcb->Vcb;
 
@@ -2873,26 +2879,28 @@ static NTSTATUS delete_fileref_fcb(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT
             ERR("CcSetFileSizes threw exception %08lx\n", Status);
             return Status;
         }
-    } else if (fileref->fcb->nonpaged->segment_object.DataSectionObject) { // nobody has it open: what's still cached goes
+    } else if (fileref->fcb->nonpaged->segment_object.DataSectionObject) { // nobody has it open, so discard what's cached
         ExAcquireResourceExclusiveLite(fileref->fcb->Header.PagingIoResource, true);
         CcPurgeCacheSection(&fileref->fcb->nonpaged->segment_object, NULL, 0, false);
         ExReleaseResourceLite(fileref->fcb->Header.PagingIoResource);
     }
 
-    release_data_space(fileref->fcb, 0, UINT64_MAX); // for what was only written to the cache
+    release_data_space(fileref->fcb, 0, UINT64_MAX); // for data that only got as far as the cache
 
     set_inode_deleted(fileref->fcb);
 
     return STATUS_SUCCESS;
 }
 
-// Whether a file has lost its last name while it was open, and nobody has it open any more. Called with the fcb's lock.
+// Whether a file lost its last name while open, and has since been closed by everybody. Called with the fcb's
+// lock held.
 bool is_unused_orphan(_In_ fcb* fcb) {
     return !fcb->ads && fcb->inode_item.nlink == 0 && fcb->open_count == 0 && !fcb->deleted && !fcb->Vcb->removing &&
            fcb != fcb->Vcb->volume_fcb && fcb != fcb->Vcb->dummy_fcb;
 }
 
-// Deletes such a file, if it is one, for those who had it open but get no cleanup. (free_mapped_orphans does if it's mapped.)
+// Deletes the file if it's an unused orphan. This is for callers who had it open but don't get a cleanup. If
+// it's still mapped, free_mapped_orphans does this instead.
 void delete_unused_orphan(_In_ file_ref* fileref, _In_opt_ PIRP Irp) {
     fcb* fcb = fileref->fcb;
 
@@ -2916,9 +2924,10 @@ void delete_unused_orphan(_In_ file_ref* fileref, _In_opt_ PIRP Irp) {
     ExReleaseResourceLite(fcb->Header.Resource);
 }
 
-/* A deleted file's name has left its folder's lists. It's freed with the fileref, that is with tree_lock held exclusively:
- * fileref_lock may only be held shared here, and then somebody may just have found the name, and be about to open the file.
- * They get the fileref, which is marked as deleted. Its oldutf8 takes over the name if nothing is there yet. */
+// Removes a deleted file's name from its directory's lists. The dir_child gets freed along with the fileref,
+// i.e. with tree_lock held exclusively. fileref_lock might only be held shared here, so somebody could have
+// just found the name and be about to open the file. They then get the fileref, which is marked as deleted.
+// If oldutf8 isn't already set, it takes over the name.
 void retire_dir_child(_In_ file_ref* fileref) {
     dir_child* dc = fileref->dc;
 
@@ -2935,9 +2944,10 @@ void retire_dir_child(_In_ file_ref* fileref) {
     ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
 }
 
-/* Deletes a name, and with the last one the file, unless somebody has it open or mapped: then it's an orphan, which the last
- * cleanup deletes (or free_mapped_orphans). Whether somebody has is only certain here, with the fcb's lock, which cleanup has
- * while it counts: a caller that had looked before could leave the file to a handle that was closed meanwhile. */
+// Deletes a name. If it was the last one this deletes the file as well, unless somebody has it open or
+// mapped. In that case the file becomes an orphan, which is deleted by the last cleanup or by
+// free_mapped_orphans. We have to check for this here with the fcb's lock held, as cleanup holds it when
+// changing the count. If the caller checked beforehand, the handle might have been closed in the meantime.
 NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback) {
     LARGE_INTEGER time;
     struct btrfs_timespec now;
@@ -2971,7 +2981,7 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
 
             fileref->fcb->inode_item_changed = true;
 
-            // (somebody may still have the file open by another name, also by one that has been deleted)
+            // it might still be open through another name, even one that has been deleted
             if (fileref->fcb->inode_item.nlink > 1 || fileref->fcb->open_count > 0 || keep_while_mapped(fileref->fcb)) {
                 fileref->fcb->inode_item.nlink--;
                 fileref->fcb->inode_item.transid = fileref->fcb->Vcb->superblock.generation;
@@ -3088,9 +3098,10 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
     return STATUS_SUCCESS;
 }
 
-/* Whether a file's cache is kept once nobody has it open. The cached file itself is Windows' to forget, but its fcb, its
- * name and those of its folders stay with it, and lists of all that are searched and walked. So when there are very many
- * already, as after a scan of a whole disk, only bigger files are: memory limits how many of those there can be. */
+// Whether to keep a file cached when nobody has it open. Windows decides when to drop the cached data, but
+// the fcb, its name and those of its parents stay in memory as well, along with the lists that contain them.
+// So if there are already very many, such as after scanning a whole disk, only keep larger files, as memory
+// limits how many of those there can be.
 static bool worth_keeping(fcb* fcb) {
     return fcb->Vcb->num_fcbs < MAX_FCBS_FOR_CACHE || fcb->Header.FileSize.QuadPart >= SMALL_FILE_SIZE;
 }
@@ -3191,7 +3202,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
         if (fileref) {
             LONG oc = InterlockedDecrement(&fileref->open_count);
-            bool last = InterlockedDecrement(&fcb->open_count) == 0; // not only by this name
+            bool last = InterlockedDecrement(&fcb->open_count) == 0; // counts handles through any of the file's names
 
 #ifdef DEBUG_FCB_REFCOUNTS
             ERR("fileref %p: open_count now %i\n", fileref, oc);
@@ -3201,7 +3212,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
                 if (!fcb->Vcb->removing) {
                     if (last && fileref->fcb->inode_item.nlink == 0 && fileref != fcb->Vcb->root_fileref &&
                         fcb != fcb->Vcb->volume_fcb && !fcb->ads && keep_while_mapped(fcb)) {
-                        // still mapped: see free_mapped_orphans
+                        // still mapped, see free_mapped_orphans
                     } else if (last && fileref->fcb->inode_item.nlink == 0 && fileref != fcb->Vcb->root_fileref &&
                                fcb != fcb->Vcb->volume_fcb && !fcb->ads) { // last handle closed on POSIX-deleted file
                         LIST_ENTRY rollback;
@@ -3231,8 +3242,9 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
                         // fileref_lock needs to be acquired before fcb->Header.Resource
                         ExAcquireResourceExclusiveLite(&fcb->Vcb->fileref_lock, true);
 
-                        /* Who creates a file has this lock, too: only now is it certain that the folder is empty. One created
-                         * since the check above had no folder any more. */
+                        // Creating a file needs this lock too, so only now can we be certain that the
+                        // directory is empty. A file created since the check above would have lost its
+                        // parent.
                         if (fcb->type == BTRFS_FT_DIR && !fcb->ads && fcb->inode_item.size > 0 && fcb != fcb->Vcb->dummy_fcb) {
                             fileref->delete_on_close = false;
                             Status = STATUS_SUCCESS;
@@ -3266,9 +3278,10 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         }
 
         if (fcb == fcb->Vcb->volume_fcb)
-            InterlockedDecrement(&fcb->open_count); // (it has no fileref)
+            InterlockedDecrement(&fcb->open_count); // there's no fileref
 
-        // Programs that watch a folder want to know about a file when it's been closed, not when the lazy writer comes to it.
+        // Programs watching a directory want to know about a change when the file is closed, not when the
+        // lazy writer gets to it.
         if (fileref && InterlockedExchange(&fileref->write_to_tell, 0) && !fileref->deleted && !fcb->Vcb->removing) {
             if (!fcb->ads)
                 queue_notification_fcb(fileref, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
@@ -3276,17 +3289,18 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
                 queue_notification_fcb(fileref->parent, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
         }
 
-        // Every file object's cleanup has to uninitialize its own cache map, not just the last
-        // handle's: one left over keeps the shared cache map, and with it the section and its file
-        // object, so the last IRP_MJ_CLOSE never comes and the volume can never be torn down.
+        // Every file object has to uninitialize its own cache map on cleanup, not just the last one. If one
+        // is left, the shared cache map keeps the section and its file object alive, so the last IRP_MJ_CLOSE
+        // never arrives and the volume can't be torn down.
         if (fcb->Vcb && fcb != fcb->Vcb->volume_fcb)
             uninitialize_cache_map = true;
 
-        // Nobody else has the file open, also by another name, and with its lock nobody can. What's cached stays, for whoever
-        // opens the file next, until Windows needs the memory (or the volume goes: see purge_fcb_caches). The file object
-        // that the cache was set up with is closed only then. What has been written stays there, too, until the lazy writer
-        // takes it to the disk in the background, as with other file systems: whoever closes a file doesn't wait for that,
-        // and a temporary file is mostly gone before. (Its space is reserved, see reserve_data_space.)
+        // Nobody else has the file open, by any name, and nobody can open it while we have its lock. Cached
+        // data stays for the next open, until Windows needs the memory or the volume goes away (see
+        // purge_fcb_caches). Only then is the file object that the cache was set up with closed. Written data
+        // also stays there until the lazy writer writes it out in the background, as with other filesystems.
+        // This means that closing a file doesn't wait for the disk, and that most temporary files get deleted
+        // before they are written. The space is already reserved, see reserve_data_space.
         if (flush_cache && fcb->share_access.OpenCount == 0 && (fcb->Vcb->quick_removal || !worth_keeping(fcb))) {
             IO_STATUS_BLOCK iosb;
 
@@ -3295,9 +3309,10 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
             if (!NT_SUCCESS(iosb.Status))
                 ERR("CcFlushCache returned %08lx\n", iosb.Status);
 
-            // Whatever someone wrote between the flush and the purge would be lost: so with the file locked, too.
-            // CcPurgeCacheSection also notes at its end that nothing is mapped. With a view that someone had got
-            // meanwhile, every later purge failed, and CcSetFileSizes, which tries until it works, never returned.
+            // Lock the file, as anything written between the flush and the purge would be lost.
+            // CcPurgeCacheSection also records that nothing is mapped. If somebody mapped a view in the
+            // meantime, every later purge failed, and CcSetFileSizes, which retries until it succeeds, never
+            // returned.
             if (!NT_SUCCESS(iosb.Status) || !worth_keeping(fcb)) {
                 ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
                 CcPurgeCacheSection(FileObject->SectionObjectPointer, NULL, 0, false);
@@ -3318,7 +3333,8 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         if (uninitialize_cache_map)
             CcUninitializeCacheMap(FileObject, NULL, NULL);
 
-        // a file deleted through a write-through handle is gone from the disk when CloseHandle returns
+        // if a file is deleted through a write-through handle, it has to be gone from the disk when
+        // CloseHandle returns
         if (fileref && fileref->delete_on_close && FileObject->Flags & FO_WRITE_THROUGH && top_level)
             commit_for_flush(fcb->Vcb, NULL, false, Irp);
 
@@ -3331,8 +3347,9 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
     Status = STATUS_SUCCESS;
 
 exit:
-    // The handle's oplock ends, or this is its answer to a break. Whoever waits for that goes on at once,
-    // and must find the handle gone: so it's after the share access and open_count, with no lock held.
+    // This releases the handle's oplock, or acknowledges a break. Anybody waiting for that continues
+    // immediately, and has to find the handle gone. So do it after updating the share access and open_count,
+    // without holding any locks.
     if (handle_closed) {
         FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
 
@@ -3453,8 +3470,8 @@ ULONG get_file_attributes(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_ex
     return att;
 }
 
-/* Memory for a commit, and for the reads and writes that it takes. A commit that fails makes the volume read-only, and a
- * shortage of memory is mostly over after a moment: these wait for up to half a second before they give up. */
+// A commit that fails makes the volume readonly. Memory shortages are usually over quickly, so allocations
+// for a commit and its I/O retry for up to half a second before giving up.
 static bool wait_for_memory(unsigned int tries) {
     LARGE_INTEGER delay;
 
@@ -3589,7 +3606,7 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
         Status = context.iosb.Status;
     }
 
-    if (DeviceObject->Flags & DO_BUFFERED_IO) { // (read_completion keeps the I/O manager from doing it)
+    if (DeviceObject->Flags & DO_BUFFERED_IO) { // read_completion stops the I/O manager from doing this
         if (NT_SUCCESS(Status))
             RtlCopyMemory(Buffer, Irp->AssociatedIrp.SystemBuffer, min(context.iosb.Information, Length));
 
@@ -3605,8 +3622,8 @@ exit:
     return Status;
 }
 
-/* Whether the medium in a drive is the one that's mounted, and nobody else has written to it meanwhile: its
- * superblock is the one we wrote last - or the one before, if the last one didn't get there. */
+// Whether the disk in a drive is still the one that we mounted, and hasn't been written to by anybody else.
+// Its superblock should be the last one we wrote, or the one before if the last write didn't get there.
 static bool is_our_superblock(_In_ device* dev, _In_ const struct btrfs_super_block* sb) {
     return dev->sb_known && sb->magic == BTRFS_MAGIC &&
            (RtlCompareMemory(sb->csum, dev->sb_csum[0], sizeof(sb->csum)) == sizeof(sb->csum) ||
@@ -3653,7 +3670,7 @@ static bool same_medium(_In_ device* dev) {
     if (!same)
         return false;
 
-    // the device that refuses requests until this is cleared is the volume manager's, below any filters
+    // the device that refuses requests until this is cleared belongs to the volume manager, below any filters
     base = IoGetDeviceAttachmentBaseRef(dev->devobj);
     base->Flags &= ~DO_VERIFY_VOLUME;
     ObDereferenceObject(base);
@@ -3663,23 +3680,25 @@ static bool same_medium(_In_ device* dev) {
     return true;
 }
 
-/* Sends a request of the volume's own to one of its devices: an IRP with a completion routine set that returns
- * STATUS_MORE_PROCESSING_REQUIRED.
- *
- * A disk with removable media - most USB sticks - refuses requests with STATUS_VERIFY_REQUIRED when its medium may
- * have been changed: after a request that timed out and a reset, say, or after the computer has slept. It wants the
- * file system to look whether it's still the same. Taken for an I/O error, it failed the commit it met, and the volume
- * went readonly with the stick untouched. So the requests to these devices come back here first. One that was refused
- * goes to a worker thread, which looks at the medium, and sends it again if it's the same. If not, the request fails as
- * it did. The others don't wait for each other. */
+// Sends one of the volume's own requests to a device. The IRP's completion routine has to return
+// STATUS_MORE_PROCESSING_REQUIRED.
+//
+// Disks with removable media, which includes most USB sticks, fail requests with STATUS_VERIFY_REQUIRED when
+// the medium might have changed, for instance if a request timed out and the device was reset, or after
+// sleep. The filesystem is expected to check that it's still the same one. Treating this as an I/O error made
+// the commit fail and the volume go readonly, even though nothing had happened to the stick.
+//
+// So requests to these devices complete here first. If one is refused, a worker thread checks the medium and
+// resends the request if it's the same one. Otherwise it fails with the original error. Requests don't wait
+// for each other.
 
 typedef struct {
     device* dev;
     PIRP Irp;
-    IO_STACK_LOCATION call; // as the request was sent
+    IO_STACK_LOCATION call; // as originally sent
     PIO_WORKITEM work_item;
     KEVENT event;
-    bool wait; // whoever sent it waits, and sees to it
+    bool wait; // the sender waits for completion, and retries by itself
 } removable_call;
 
 _Function_class_(IO_COMPLETION_ROUTINE)
@@ -3692,7 +3711,7 @@ static void send_to_removable(removable_call* rc) {
     IoCallDriver(rc->dev->devobj, rc->Irp);
 }
 
-/* For a request that has come back: sends it again as long as the device wants to have the medium verified. */
+// Resends a completed request for as long as the device wants the medium to be verified.
 static void repeat_while_unverified(removable_call* rc) {
     rc->wait = true;
 
@@ -3780,7 +3799,7 @@ void call_device(_In_ device* dev, _In_ PIRP Irp) {
         KeInitializeEvent(&rc->event, NotificationEvent, false);
 
         send_to_removable(rc);
-    } else { // without memory for that, it's waited for here
+    } else { // out of memory, so wait for it here
         removable_call rc2;
 
         rc2.dev = dev;
@@ -3856,9 +3875,10 @@ bool check_superblock_checksum(struct btrfs_super_block* sb) {
     return false;
 }
 
-/* Whether a superblock that was read from the first place can be used. Half of it may be old, if the power failed while it
- * was written (see needs_copies_first): then it's replaced by the first copy. What was formatted with another file system
- * since doesn't count as Btrfs because of a copy, as the magic number is gone from the first place. */
+// Whether we can use the first superblock. If the power failed while it was being written, half of it might
+// be old (see needs_copies_first), in which case we replace it with the first copy. A disk since formatted
+// with another filesystem isn't recognized as Btrfs because of an old copy, as the magic number in the first
+// superblock is gone.
 bool check_or_replace_superblock(_In_ PDEVICE_OBJECT device, _In_opt_ PFILE_OBJECT fileobj, _Inout_ struct btrfs_super_block* sb, _In_ ULONG size) {
     struct btrfs_super_block* copy;
     NTSTATUS Status;
@@ -3920,7 +3940,7 @@ static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT 
         if (!NT_SUCCESS(Status)) {
             ERR("Failed to read superblock %lu: %08lx\n", i, Status);
 
-            // a copy that can't be read doesn't matter if there's another
+            // an unreadable copy doesn't matter if there's another one
             if (i > 0 && !IoIsErrorUserInduced(Status)) {
                 i++;
                 continue;
@@ -4051,7 +4071,7 @@ static NTSTATUS add_root(_Inout_ device_extension* Vcb, _In_ uint64_t id, _In_ u
     if (!Vcb->readonly && (r->id == BTRFS_ROOT_TREE_OBJECTID || r->id == BTRFS_FS_TREE_OBJECTID || (r->id >= 0x100 && !(r->id & 0xf000000000000000)))) { // FS tree root
         // FIXME - don't call this if subvol is readonly (though we will have to if we ever toggle this flag)
         if (!NT_SUCCESS(get_last_inode(Vcb, r, NULL))) {
-            // Something new could be given a number that's in use.
+            // Otherwise something new could be given an ID that's already in use.
             if (r->id == BTRFS_ROOT_TREE_OBJECTID) {
                 WARN("setting volume to readonly as the end of the root tree can't be read\n");
                 Vcb->readonly = true;
@@ -4154,7 +4174,7 @@ static NTSTATUS look_for_roots(_Requires_exclusive_lock_held_(_Curr_->tree_lock)
             return Status;
     } while (!end);
 
-    // every volume has these, and nobody who uses them looks whether they are there
+    // every volume has these, and nothing checks for them later on
     if (!Vcb->extent_root || !Vcb->dev_root || !Vcb->checksum_root) {
         ERR("no %s tree found\n", !Vcb->extent_root ? "extent" : (!Vcb->dev_root ? "device" : "checksum"));
         return STATUS_FILE_CORRUPT_ERROR;
@@ -4237,7 +4257,7 @@ static NTSTATUS look_for_roots(_Requires_exclusive_lock_held_(_Curr_->tree_lock)
     return STATUS_SUCCESS;
 }
 
-// A device of a volume, with nothing known about it yet.
+// Allocates a device, with nothing filled in yet.
 device* new_device(void) {
     device* dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(device), ALLOC_TAG);
 
@@ -4297,7 +4317,7 @@ static NTSTATUS find_disk_holes(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
         }
 
         Status = advance_item(Vcb, &tp, &end, Irp);
-        if (!NT_SUCCESS(Status)) // the extents left out would be taken for free space
+        if (!NT_SUCCESS(Status)) // extents missing from the list would be treated as free space
             return Status;
 
         if (!end && (tp.item->key.objectid > searchkey.objectid || tp.item->key.type > searchkey.type))
@@ -4434,7 +4454,7 @@ static bool is_device_removable(_In_ PDEVICE_OBJECT devobj, _Out_ bool* quick_re
         return false;
     }
 
-    // WriteCacheEnableOverride: "Better performance" was chosen in the disk's properties
+    // WriteCacheEnableOverride means that "Better performance" was chosen in the disk's properties
     *quick_removal = (shi.MediaRemovable || shi.DeviceHotplug) && !shi.WriteCacheEnableOverride;
 
     return shi.MediaRemovable != 0 ? true : false;
@@ -4460,7 +4480,8 @@ static ULONG get_device_change_count(_In_ PDEVICE_OBJECT devobj) {
     return cc;
 }
 
-// What the disk writes as a whole, even if the power fails. That's 4 KB for most disks that say they have sectors of 512 bytes.
+// Returns how much the disk writes atomically, even if the power fails. For most disks claiming 512-byte
+// sectors this is 4 KB.
 static ULONG get_physical_sector_size(_In_ PDEVICE_OBJECT devobj) {
     STORAGE_PROPERTY_QUERY spq = { .PropertyId = StorageAccessAlignmentProperty, .QueryType = PropertyStandardQuery };
     STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR alignment;
@@ -4469,7 +4490,7 @@ static ULONG get_physical_sector_size(_In_ PDEVICE_OBJECT devobj) {
 
     Status = dev_ioctl(devobj, IOCTL_STORAGE_QUERY_PROPERTY, &spq, sizeof(spq), &alignment, sizeof(alignment), true, &iosb);
 
-    // (a partition that isn't aligned to them has none that it could count on)
+    // if the partition isn't aligned to this, we can't rely on it
     if (NT_SUCCESS(Status) && iosb.Information >= sizeof(alignment) && alignment.BytesPerPhysicalSector > 0 &&
         alignment.BytesOffsetForSectorAlignment == 0)
         return alignment.BytesPerPhysicalSector;
@@ -4492,7 +4513,7 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
     if (dev->removable) {
         struct btrfs_super_block* sb = read_first_superblock(dev);
 
-        // (a device that's just being added has no superblock of ours before the next commit)
+        // a device that's just being added doesn't have a superblock until the next commit
         if (sb) {
             if (sb->magic == BTRFS_MAGIC && RtlCompareMemory(&sb->fsid, &Vcb->superblock.fsid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
                 RtlCopyMemory(dev->sb_csum[0], sb->csum, sizeof(sb->csum));
@@ -4989,7 +5010,7 @@ NTSTATUS find_chunk_usage(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_ex
 
 static NTSTATUS load_sys_chunks(_In_ device_extension* Vcb) {
     struct btrfs_key key;
-    ULONG n = Vcb->superblock.sys_chunk_array_size; // (check_superblock_values has looked at it)
+    ULONG n = Vcb->superblock.sys_chunk_array_size; // already validated by check_superblock_values
 
     while (n > sizeof(struct btrfs_key)) {
         struct btrfs_chunk* ci;
@@ -5188,7 +5209,7 @@ static NTSTATUS create_calc_threads(_In_ PDEVICE_OBJECT DeviceObject) {
 
             ERR("PsCreateSystemThread returned %08lx\n", Status);
 
-            // the threads started so far quit, and are gone before the volume is torn down
+            // stop the threads already started, as they have to be gone before the volume is torn down
             for (j = 0; j < i; j++) {
                 Vcb->calcthreads.threads[j].quit = true;
             }
@@ -5327,7 +5348,7 @@ NTSTATUS get_device_pnp_name(_In_ PDEVICE_OBJECT DeviceObject, _Out_ PUNICODE_ST
     return STATUS_NOT_FOUND;
 }
 
-// a failure for want of memory, which may be gone at the next try
+// whether this failed because we're out of memory, in which case it's worth retrying
 bool out_of_resources(NTSTATUS Status) {
     return Status == STATUS_INSUFFICIENT_RESOURCES || Status == STATUS_NO_MEMORY || Status == STATUS_WORKING_SET_QUOTA;
 }
@@ -5384,7 +5405,7 @@ static NTSTATUS check_mount_device(_In_ PDEVICE_OBJECT DeviceObject,
     if (!NT_SUCCESS(Status)) {
         WARN("get_device_pnp_name returned %08lx\n", Status);
 
-        if (out_of_resources(Status)) // not a device without a PnP name, which we mount directly
+        if (out_of_resources(Status)) // don't treat it as a device without a PnP name, which we'd mount directly
             goto end;
 
         pnp_name.Length = 0;
@@ -5508,9 +5529,10 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
             WARN("check_mount_device returned %08lx\n", Status);
 
         if (!direct_mount) {
-            /* Not for want of memory: told that the volume isn't Btrfs, Windows mounts RAW on it, which keeps it
-             * until it's closed, and Explorer offers to format it. A failed mount is tried again at the next open.
-             * Other errors stay "not ours": a device we can't read the superblock of may well be another FS's. */
+            // Don't return this if we're out of memory. If we say that the volume isn't Btrfs, Windows mounts
+            // RAW on it until it's closed, and Explorer offers to format it. Any other failure gets retried
+            // at the next open. Other errors still count as unrecognized, as if we can't read the superblock
+            // it could well belong to another filesystem.
             if (!out_of_resources(Status))
                 Status = STATUS_UNRECOGNIZED_VOLUME;
 
@@ -5559,7 +5581,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
     mount_begun = begin_mount();
 
-    if (!mount_begun) { // (the next open tries again)
+    if (!mount_begun) { // the next open will try again
         WARN("not mounting a volume while Windows is going to sleep\n");
         Status = STATUS_DEVICE_NOT_READY;
         goto exit;
@@ -5630,7 +5652,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     if (!NT_SUCCESS(Status)) {
         ERR("IoCreateDevice returned %08lx\n", Status);
 
-        if (!out_of_resources(Status)) // (see above)
+        if (!out_of_resources(Status)) // see above
             Status = STATUS_UNRECOGNIZED_VOLUME;
 
         if (pdode)
@@ -5657,7 +5679,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
     Status = read_superblock(Vcb, readobj, fileobj, readobjsize);
     if (!NT_SUCCESS(Status)) {
-        if (!IoIsErrorUserInduced(Status) && !out_of_resources(Status)) // (see above)
+        if (!IoIsErrorUserInduced(Status) && !out_of_resources(Status)) // see above
             Status = STATUS_UNRECOGNIZED_VOLUME;
         else if (Irp->Tail.Overlay.Thread)
             IoSetHardErrorOrVerifyDevice(Irp, readobj);
@@ -5727,7 +5749,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     if (Vcb->options.readonly)
         Vcb->readonly = true;
 
-    if (!Vcb->readonly && !runs_windows && can_hibernate()) { // (see power.c)
+    if (!Vcb->readonly && !runs_windows && can_hibernate()) { // see power.c
         WARN("mounting read-only because hibernation or fast startup is on (powercfg /h off turns off both)\n");
         Vcb->readonly = true;
     }
@@ -5812,7 +5834,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         goto exit;
     }
 
-    // (it raises an exception for want of memory)
+    // raises an exception if out of memory
     try {
         FsRtlNotifyInitializeSync(&Vcb->NotifySync);
     } except (EXCEPTION_EXECUTE_HANDLER) {
@@ -6026,10 +6048,11 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         goto exit;
     }
 
-    /* IoCreateStreamFileObject counts the file as a reference to the VPB of the device, if that has one: not if it's a
-     * filter's, such as volsnap's, attached to the device that we're to be mounted on. Closing the file doesn't give the
-     * reference back, as its Vpb is NULL: free_root_file does. (Given back without having been taken, once for each
-     * mount that failed, it was one too few for the next one: bugcheck 0x18 in IopIncrementVpbRefCount, harness F24.) */
+    // IoCreateStreamFileObject takes a reference to the device's VPB if it has one. It doesn't if the device
+    // belongs to a filter such as volsnap, attached to the one we're being mounted on. Closing the file
+    // doesn't drop the reference, as its Vpb is NULL, so free_root_file does this. Dropping it without
+    // checking that it had been taken caused bugcheck 0x18 in IopIncrementVpbRefCount after a failed mount
+    // (harness F24).
     try {
         Vcb->root_file = IoCreateStreamFileObject(NULL, DeviceToMount);
         Vcb->root_file_vpb = DeviceToMount->Vpb;
@@ -6041,10 +6064,10 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         goto exit;
     }
 
-    /* The stream file object is on the volume device's stack, and with no VPB its close goes down that stack
-     * to vol_close, which counts it as a close of the device: it counts as an open too. Else the volume
-     * device could be freed (remove_volume_child, open_count 0) before free_root_file's close reaches it:
-     * bugcheck 0xA in vol_close, taking the deleted child_lock (harness B3 under Driver Verifier). */
+    // The stream file object is on the volume device's stack. As it has no VPB, its close goes to vol_close,
+    // which decrements the open count, so increment it here. Otherwise remove_volume_child could see an
+    // open_count of 0 and free the volume device before free_root_file's close gets to it, causing bugcheck
+    // 0xA in vol_close on the deleted child_lock (harness B3 under Driver Verifier).
     if (vde) {
         ExAcquireResourceSharedLite(&vde->pdode->child_lock, true);
         InterlockedIncrement(&vde->open_count);
@@ -6094,7 +6117,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
     IoReleaseVpbSpinLock(irql);
 
-    note_commit(Vcb); // what data can use now, as after a commit
+    note_commit(Vcb); // recalculate the space available for data, as after a commit
 
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
 
@@ -6128,7 +6151,8 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     Vcb->devobj = NewDeviceObject;
     Vcb->mounted_on = DeviceToMount;
 
-    // What programs had made safe since the last commit is only there: a commit without it would lose it.
+    // The log contains everything that programs have flushed since the last commit. If we committed without
+    // replaying it, that would be lost.
     if (Vcb->superblock.log_root != 0 && !Vcb->readonly)
         replay_log(Vcb, Irp);
 
@@ -6139,9 +6163,10 @@ exit:
     }
 
     if (!NT_SUCCESS(Status)) {
-        /* The flush thread goes before the volume it flushes: left running, it woke up to a device without
-         * its VPB (bugcheck 7E in flush_thread, under Driver Verifier's low-resources simulation), or to a
-         * freed volume. It may not have set its own timer yet when it's woken, so it's woken until it's gone. */
+        // Stop the flush thread before the volume goes away. If left running, it would wake up to find a
+        // device without a VPB (bugcheck 7E in flush_thread, under Driver Verifier's low resources
+        // simulation) or a freed volume. It might not have set its own timer yet, so keep waking it until
+        // it's gone.
         if (flush_thread_started) {
             LARGE_INTEGER zero, wait;
 
@@ -6158,11 +6183,11 @@ exit:
         }
 
         if (Vcb) {
-            // (until it's the root's, or in the list of them all)
+            // until this point it's not the root's, nor in the list of fcbs
             if (root_fcb && !Vcb->root_fileref)
                 reap_fcb(root_fcb);
 
-            // (nor is root_ccb root_file's until that's there)
+            // nor does root_ccb belong to root_file until that has been created
             if (root_ccb && !Vcb->root_file)
                 ExFreePool(root_ccb);
 
@@ -6170,7 +6195,7 @@ exit:
         }
 
         if (NewDeviceObject) {
-            if (NewDeviceObject->Vpb) { // not ours to be freed
+            if (NewDeviceObject->Vpb) { // not ours to free
                 IoAcquireVpbSpinLock(&irql);
                 NewDeviceObject->Vpb->Flags &= ~VPB_MOUNTED;
                 NewDeviceObject->Vpb->DeviceObject = NULL;
@@ -6216,7 +6241,7 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
                 LIST_ENTRY* le2;
                 bool changed = false;
 
-                // Held: somebody is removing a device already, and may be waiting for tree_lock, which we have.
+                // Somebody is already removing a device, and might be waiting for tree_lock, which we hold.
                 if (!ExAcquireResourceExclusiveLite(&pdode->child_lock, false))
                     return STATUS_WRONG_VOLUME;
 
@@ -6282,7 +6307,7 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
         return STATUS_WRONG_VOLUME;
     }
 
-    // a stick that was changed on another computer is not what we have in memory any more
+    // the stick was changed on another computer, so what we have in memory is out of date
     if (dev->sb_known && !is_our_superblock(dev, sb)) {
         ERR("the file system has been written to by somebody else\n");
         ExFreePool(sb);
@@ -6344,16 +6369,16 @@ static NTSTATUS verify_volume(_In_ PDEVICE_OBJECT devobj) {
         return STATUS_SUCCESS;
     }
 
-    /* Not our volume any more, or its disk has gone: let go of it as a dismount would. Only marked as
-     * being removed, it refused every open - those of a disk driver that wants to dismount it too - and
-     * stayed mounted until a restart, with its device and that device's driver (a WinLUKS volume whose
-     * open for the dismount failed under Driver Verifier's low-resources simulation, harness F17). */
+    // It's no longer our volume, or its disk is gone, so clean up as a dismount would. If we only mark it as
+    // being removed, it refuses every open, including those of a disk driver trying to dismount it, and stays
+    // mounted until a restart along with its device and driver. This happened with a WinLUKS volume whose
+    // open for the dismount failed under Driver Verifier's low resources simulation (harness F17).
     if (locked) {
         volume_lost(Vcb);
-        release_volume(Vcb); // (may free it)
+        release_volume(Vcb); // this might free it
     } else {
         release_volume(Vcb);
-        Vcb->removing = true; // (our caller has the tree lock, and its own way out)
+        Vcb->removing = true; // our caller holds tree_lock, and cleans up itself
     }
 
     return Status;
@@ -6383,7 +6408,8 @@ static NTSTATUS __stdcall drv_file_system_control(_In_ PDEVICE_OBJECT DeviceObje
 
     IrpSp = IoGetCurrentIrpStackLocation( Irp );
 
-    // The control device, which every user may open, stands for no volume: what follows would take its extension for one.
+    // Any user can open the control device. It isn't a volume, so the code below would misinterpret its
+    // extension.
     if (Vcb->type == VCB_TYPE_CONTROL && IrpSp->MinorFunction != IRP_MN_MOUNT_VOLUME &&
         (IrpSp->MinorFunction == IRP_MN_VERIFY_VOLUME || IrpSp->Parameters.FileSystemControl.FsControlCode != FSCTL_INVALIDATE_VOLUMES)) {
         Status = STATUS_INVALID_DEVICE_REQUEST;
@@ -6416,7 +6442,7 @@ static NTSTATUS __stdcall drv_file_system_control(_In_ PDEVICE_OBJECT DeviceObje
         case IRP_MN_VERIFY_VOLUME:
             TRACE("IRP_MN_VERIFY_VOLUME\n");
 
-            Status = verify_volume(DeviceObject); // (may free Vcb)
+            Status = verify_volume(DeviceObject); // this might free Vcb
             break;
 
         default:
@@ -6455,7 +6481,7 @@ static NTSTATUS __stdcall drv_lock_control(_In_ PDEVICE_OBJECT DeviceObject, _In
 
     TRACE("lock control\n");
 
-    // (whoever ends here without FsRtlProcessFileLock completes the request itself)
+    // if we leave without calling FsRtlProcessFileLock, we have to complete the request ourselves
     if (!Vcb || Vcb->type != VCB_TYPE_FS || !file_of_handle(IrpSp->FileObject)) {
         Status = Vcb && Vcb->type == VCB_TYPE_VOLUME ? STATUS_INVALID_DEVICE_REQUEST : STATUS_INVALID_PARAMETER;
 
@@ -6490,8 +6516,9 @@ exit:
     return Status;
 }
 
-/* All volumes are dismounted. When Windows goes down, the devices stay: it sends its power requests to all of them after
- * this, and stopped (bugcheck 0xA0) when it got to volsnap's device, which is attached to our volume device. */
+// Dismounts all volumes. If Windows is shutting down, leave the devices in place, as it sends them power
+// requests after this. Without the devices it crashed (bugcheck 0xA0) when it got to volsnap's device, which
+// is attached to ours.
 void do_shutdown(PIRP Irp, bool unloading) {
     device_extension* Vcb;
     bus_device_extension* bde;
@@ -6555,7 +6582,7 @@ void do_shutdown(PIRP Irp, bool unloading) {
                 IoReleaseVpbSpinLock(irql);
             }
 
-            // (otherwise our count stays, so that no close frees it)
+            // otherwise keep our reference, so that no close frees it
             if (unloading && InterlockedDecrement(&vde->open_count) == 0)
                 free_vol(vde);
         }
@@ -6693,7 +6720,7 @@ static bool device_still_valid(device* dev, uint64_t expected_generation) {
 
 _Function_class_(IO_WORKITEM_ROUTINE)
 static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con) {
-    device_extension* Vcb = (device_extension*)con; // held, see drv_power
+    device_extension* Vcb = (device_extension*)con; // reference held by drv_power
     LIST_ENTRY* le;
 
     UNUSED(DeviceObject);
@@ -6750,7 +6777,7 @@ static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con)
 
                 ExReleaseResourceLite(&Vcb->tree_lock);
 
-                release_volume(Vcb); // frees it, unless files are open
+                release_volume(Vcb); // frees the volume unless there are open files
 
                 return;
             }
@@ -6808,7 +6835,7 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
             }
         } else if (IrpSp->MinorFunction == IRP_MN_SET_POWER && IrpSp->Parameters.Power.Type == SystemPowerState &&
             IrpSp->Parameters.Power.State.SystemState == PowerSystemWorking) {
-            device_extension* Vcb2 = hold_mounted_volume(vde); // until check_after_wakeup is done
+            device_extension* Vcb2 = hold_mounted_volume(vde); // hold a reference until check_after_wakeup is finished
 
             /* If waking up, make sure that the FS hasn't been changed while we've been out (e.g., by dual-boot Linux) */
 
@@ -6826,8 +6853,8 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
 
         PoStartNextPowerIrp(Irp);
 
-        if (vde->detached) { // (see drv_pnp)
-            Status = IrpSp->MinorFunction == IRP_MN_SET_POWER ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE; // set-power mustn't fail
+        if (vde->detached) { // see drv_pnp
+            Status = IrpSp->MinorFunction == IRP_MN_SET_POWER ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE; // set-power must not fail
             Irp->IoStatus.Status = Status;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             goto exit;
@@ -6885,7 +6912,7 @@ static NTSTATUS __stdcall drv_system_control(_In_ PDEVICE_OBJECT DeviceObject, _
     if (Vcb && Vcb->type == VCB_TYPE_VOLUME) {
         volume_device_extension* vde = DeviceObject->DeviceExtension;
 
-        if (vde->detached) { // (see drv_pnp)
+        if (vde->detached) { // see drv_pnp
             Status = STATUS_NO_SUCH_DEVICE;
             Irp->IoStatus.Status = Status;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -7254,7 +7281,7 @@ static void init_logging() {
         if (NT_SUCCESS(Status)) {
             ObReferenceObjectByHandle(writer, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (void**)&log_writer_thread, NULL);
             ZwClose(writer);
-        } else { // nobody would ever write what is queued
+        } else { // nothing would ever write the messages already queued
             DbgPrint("PsCreateSystemThread returned %08lx\n", Status);
             ZwClose(log_handle);
             log_handle = NULL;

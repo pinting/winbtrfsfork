@@ -33,10 +33,10 @@ extern LIST_ENTRY pdo_list;
 extern UNICODE_STRING registry_path;
 extern tIoUnregisterPlugPlayNotificationEx fIoUnregisterPlugPlayNotificationEx;
 
-/* The volume mounted on vde, or NULL, held: a dismount or a removal meanwhile leaves freeing it to release_volume. With
- * only child_lock held the volume could go at any time, for a dismount holds tree_lock and mustn't wait for child_lock:
- * who removes a disk holds that, and waits for tree_lock. Once tree_lock is held, Vcb->removing tells whether the volume
- * has gone. */
+// Returns the volume mounted on vde with a reference held, or NULL. If it's dismounted or removed in the
+// meantime, release_volume frees it. Holding child_lock isn't enough to stop the volume from going away. A
+// dismount holds tree_lock and can't wait for child_lock, as somebody removing a disk holds that while
+// waiting for tree_lock. After acquiring tree_lock, check Vcb->removing to see whether the volume is gone.
 device_extension* hold_mounted_volume(volume_device_extension* vde) {
     device_extension* Vcb = NULL;
     KIRQL irql;
@@ -46,7 +46,7 @@ device_extension* hold_mounted_volume(volume_device_extension* vde) {
     if (vde->mounted_device) {
         Vcb = vde->mounted_device->DeviceExtension;
 
-        if (!hold_volume(Vcb)) // uninit is about to take it away from vde
+        if (!hold_volume(Vcb)) // uninit is about to remove this from vde
             Vcb = NULL;
     }
 
@@ -55,7 +55,7 @@ device_extension* hold_mounted_volume(volume_device_extension* vde) {
     return Vcb;
 }
 
-// The volume lets go of the volume device it's mounted on, which may go before the volume does.
+// Detaches the volume from its volume device, as the device might be deleted before the volume is.
 void leave_volume_device(device_extension* Vcb) {
     KIRQL irql;
 
@@ -80,15 +80,16 @@ NTSTATUS vol_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         return STATUS_DEVICE_NOT_READY;
 
     Irp->IoStatus.Information = FILE_OPENED;
-    IoGetCurrentIrpStackLocation(Irp)->FileObject->FsContext2 = vde; // counted: see vol_close
+    IoGetCurrentIrpStackLocation(Irp)->FileObject->FsContext2 = vde; // this open is counted, see vol_close
     InterlockedIncrement(&vde->open_count);
 
     return STATUS_SUCCESS;
 }
 
-/* The volume device is detached from the device it was attached to, which isn't always the PDO: with Driver
- * Verifier, a filter of its own is in between. IoDetachDevice(pdo) detached that filter, and deleting the
- * volume device, still attached to it, bugchecked (DRIVER_VERIFIER_IOMANAGER_VIOLATION 0x201). */
+// Detaches the volume device from whatever it was attached to. This isn't always the PDO, as Driver Verifier
+// puts a filter of its own in between. IoDetachDevice(pdo) detached that filter instead, and deleting the
+// volume device while it was still attached to the filter caused a bugcheck
+// (DRIVER_VERIFIER_IOMANAGER_VIOLATION 0x201).
 void detach_vol(volume_device_extension* vde) {
     if (!vde->detached && vde->attached_device) {
         IoDetachDevice(vde->attached_device);
@@ -153,12 +154,12 @@ NTSTATUS vol_close(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
     Irp->IoStatus.Information = 0;
 
-    /* Only the closes of what was counted as an open count down: file objects opened through vol_create, and
-     * our root file (mount_vol, free_root_file); both carry the volume device in FsContext2. Other drivers'
-     * stream file objects on the device were never counted - fastfat's, when its mount attempt on a volume
-     * that has no file system fails. Counting their closes down let remove_volume_child find no opens while
-     * the root file was still open, and delete child_lock and the device: the root file's close then took the
-     * deleted lock (bugcheck 0xA here, harness F24 under Driver Verifier). Such a close touches nothing. */
+    // Only decrement the count for closes which were counted as opens, i.e. file objects opened through
+    // vol_create, and our root file (see mount_vol and free_root_file). Both have the volume device in
+    // FsContext2. Stream file objects created by other drivers aren't counted, such as fastfat's when it
+    // fails to mount a volume. If we decremented the count for these, remove_volume_child could see no opens
+    // while the root file was still open, and delete child_lock and the device. Closing the root file then
+    // used the deleted lock (bugcheck 0xA, harness F24 under Driver Verifier).
     if (IoGetCurrentIrpStackLocation(Irp)->FileObject->FsContext2 != vde)
         return STATUS_SUCCESS;
 
@@ -203,13 +204,13 @@ static NTSTATUS __stdcall vol_read_completion(PDEVICE_OBJECT DeviceObject, PIRP 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-/* Takes the PDO's child_lock shared for a request on the volume device, unless the volume device is
- * being removed. remove_volume_child deletes child_lock, and the device, at once when nobody has the device
- * open through vol_create, but requests still come: an open of the volume name that was looked up before,
- * finding no file system mounted, has file systems try to mount on it (FatMountVolume's IOCTLs, down
- * through volsnap: bugcheck 0xA in vol_device_control taking the deleted lock, harness F24 under Driver
- * Verifier, where our own mounts fail for want of memory). volume_removal holds pdo_list_lock while it
- * removes, and child_lock, once held, holds the removal off. */
+// Acquires the PDO's child_lock shared for a request to the volume device, unless the device is being
+// removed. If nobody has the device open through vol_create, remove_volume_child deletes child_lock and the
+// device immediately. But we can still get requests after that. If somebody looked up the volume name
+// beforehand and there's no filesystem mounted, Windows has every filesystem try to mount it. This caused
+// bugcheck 0xA in vol_device_control on the deleted lock, through FatMountVolume's IOCTLs and volsnap
+// (harness F24 under Driver Verifier, where our own mounts fail because of low memory). volume_removal holds
+// pdo_list_lock during the removal, and waits for child_lock if we hold it.
 static bool lock_vol_children(volume_device_extension* vde) {
     ExAcquireResourceSharedLite(&pdo_list_lock, true);
 
@@ -446,10 +447,11 @@ static NTSTATUS vol_query_device_name(volume_device_extension* vde, PIRP Irp) {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    /* No lock: the cache manager asks for the name while a file is being read for the first time
-     * (CcInitializeCacheMap, IoVolumeDeviceToGuid), so with the file's locks held. A removal of the volume's disk holds
-     * pdo_list_lock while it waits for those (purge_fcb_caches): with pdo_list_lock taken here, Windows froze. The
-     * name is part of the device extension, which stays for as long as requests can come. */
+    // Don't take any locks here. The cache manager asks for the name the first time a file is read
+    // (CcInitializeCacheMap, IoVolumeDeviceToGuid), while holding the file's locks. Removing the volume's
+    // disk holds pdo_list_lock while waiting for those locks (see purge_fcb_caches), so taking pdo_list_lock
+    // here caused a deadlock. The name is part of the device extension, which remains valid for as long as we
+    // can get requests.
     if (vde->removing)
         return STATUS_NO_SUCH_DEVICE;
 
@@ -1019,7 +1021,7 @@ static volume_child* find_notified_child(pdo_device_extension* pdode, PFILE_OBJE
     return NULL;
 }
 
-// the file object the mounted volume sends its I/O to this child's device with
+// sets the file object that the mounted volume uses for I/O to this child's device
 static void set_child_fileobj(device_extension* Vcb, volume_child* vc, PFILE_OBJECT fileobj) {
     LIST_ENTRY* le = Vcb->devices.Flink;
 
@@ -1033,11 +1035,12 @@ static void set_child_fileobj(device_extension* Vcb, volume_child* vc, PFILE_OBJ
     }
 }
 
-/* A device of ours (a partition) is to be removed - "Safely remove", say. PnP refuses while anything has it
- * open, and so do we: what's mounted on it must be idle. It gets flushed and locked against new opens,
- * and our file object on the device is closed: PnP vetoes the removal while it's open. A reference on the
- * device keeps the pointers to it valid until the removal is cancelled (and the file object opened again)
- * or done, when the device's interface goes and remove_volume_child lets go of it, as after a pulled disk. */
+// One of our devices, i.e. a partition, is about to be removed, for instance through "Safely remove". Refuse
+// this if the volume mounted on it is in use, as PnP does. Otherwise flush the volume and lock it against new
+// opens, and close our file object for the device, as PnP vetoes the removal while it's open. We take a
+// reference to the device to keep pointers to it valid. This is dropped if the removal is cancelled, when we
+// open the file object again, or when the device's interface goes away, when remove_volume_child does it as
+// if the disk had been pulled out.
 static NTSTATUS query_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fileobj) {
     NTSTATUS Status = STATUS_SUCCESS;
     volume_child* vc;
@@ -1060,11 +1063,11 @@ static NTSTATUS query_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fil
             goto end;
         }
 
-        // no new opens from here on: from the moment the volume is found idle
+        // prevent new opens from the moment that we know the volume isn't in use
         IoAcquireVpbSpinLock(&irql);
 
         if (Vcb->Vpb->Flags & VPB_LOCKED || Vcb->locked)
-            Status = STATUS_ACCESS_DENIED; // somebody else has locked it
+            Status = STATUS_ACCESS_DENIED; // locked by somebody else
         else {
             Vcb->Vpb->Flags |= VPB_LOCKED;
             Vcb->locked = true;
@@ -1087,7 +1090,7 @@ static NTSTATUS query_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fil
         if (NT_SUCCESS(Status)) {
             ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-            if (Vcb->removing) // dismounted meanwhile, and maybe mounted again: whoever removes the disk can try again
+            if (Vcb->removing) // Dismounted in the meantime, and possibly mounted again. The user can retry the removal.
                 Status = STATUS_DEVICE_BUSY;
             else {
                 flush_fcb_caches(Vcb);
@@ -1127,7 +1130,7 @@ end:
     return Status;
 }
 
-// the removal was refused (by someone else): the child gets its file object back and its volume opens again
+// Somebody else refused the removal. Open the child's file object again, and unlock its volume.
 static void cancel_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fileobj) {
     NTSTATUS Status;
     volume_child* vc;
@@ -1146,7 +1149,7 @@ static void cancel_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fileob
     if (pdode->vde)
         Vcb = hold_mounted_volume(pdode->vde);
 
-    // pnp_name is the device's symbolic link without its "\??"
+    // pnp_name is the device's symbolic link without the "\??"
     path.Length = path.MaximumLength = vc->pnp_name.Length + (3 * sizeof(WCHAR));
     path.Buffer = ExAllocatePoolWithTag(PagedPool, path.Length, ALLOC_TAG);
 
@@ -1171,14 +1174,14 @@ static void cancel_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fileob
     if (NT_SUCCESS(Status)) {
         vc->fileobj = newfo;
         vc->removal_pending = false;
-        ObDereferenceObject(vc->devobj); // (the file object references it now)
+        ObDereferenceObject(vc->devobj); // the file object holds a reference to it now
 
         if (Vcb) {
             ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
             set_child_fileobj(Vcb, vc, newfo);
             ExReleaseResourceLite(&Vcb->tree_lock);
         }
-    } else // the device is used without a file object, as it was while the removal was pending
+    } else // carry on without a file object, as we did while the removal was pending
         ERR("couldn't open the device again after a cancelled removal: %08lx\n", Status);
 
     if (vc->locked_for_removal) {
@@ -1208,7 +1211,8 @@ NTSTATUS __stdcall pnp_removal(PVOID NotificationStructure, PVOID Context) {
         cancel_remove_child(pdode, tdrn->FileObject);
     }
 
-    // GUID_TARGET_DEVICE_REMOVE_COMPLETE: the device's interface goes too, and volume_removal sees to it
+    // This is GUID_TARGET_DEVICE_REMOVE_COMPLETE. The device's interface goes away as well, which
+    // volume_removal handles.
 
     return STATUS_SUCCESS;
 }
@@ -1610,8 +1614,9 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
             device* dev = CONTAINING_RECORD(le, device, list_entry);
 
             if (!dev->devobj && RtlCompareMemory(&dev->devitem.uuid, &sb->dev_item.uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
-                // Mounted from the disks that were there, without this one, which has commits that they missed: the
-                // next one would overwrite them. It stays out until the volume is mounted again, from this disk then.
+                // The volume was mounted without this disk, which has commits that the others missed. The
+                // next commit would overwrite these, so leave the disk out until the volume is mounted again,
+                // which will then start from this disk.
                 if (sb->generation >= Vcb->superblock.generation) {
                     ERR("device %I64x is newer than the mounted volume (generation %I64x, not below %I64x): not using it\n",
                         dev->devitem.devid, sb->generation, Vcb->superblock.generation);

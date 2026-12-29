@@ -560,7 +560,7 @@ extern "C" void CALLBACK SendSubvolGUIW(HWND hwnd, HINSTANCE, LPWSTR lpszCmdLine
 static void write_stream(HANDLE stream, const void* data, DWORD len) {
     DWORD written;
 
-    if (len > 0 && !WriteFile(stream, data, len, &written, nullptr)) // (nothing written to a pipe would look like its end)
+    if (len > 0 && !WriteFile(stream, data, len, &written, nullptr)) // a zero-length write to a pipe looks like the end of it
         throw last_error(GetLastError());
 }
 
@@ -573,7 +573,8 @@ static HANDLE open_subvol(const wstring& path) {
     return h;
 }
 
-// Several subvolumes can be sent as one stream: with a header only before the first, and an end only after the last.
+// We can send several subvolumes as one stream, with a header only before the first and an end command only
+// after the last.
 static void write_subvol(HANDLE stream, const wstring& subvol, const wstring& parent, const vector<wstring>& clones, bool first, bool last) {
     win_handle dirh, parenth;
     vector<win_handle> cloneh(clones.size());
@@ -653,7 +654,7 @@ static void send_subvol(const wstring& subvol, const wstring& file, const wstrin
     }
 }
 
-// For btrfs.exe: writes a subvolume to a file or a pipe, and says what went wrong.
+// Used by btrfs.exe. Sends a subvolume to a file or pipe, and returns any error.
 extern "C" BOOL CALLBACK SendStreamW(HANDLE stream, LPCWSTR subvol, LPCWSTR parent, const LPCWSTR* clones, ULONG num_clones,
                                      BOOL first, BOOL last, LPWSTR error, ULONG error_len) {
     try {

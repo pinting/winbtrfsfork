@@ -358,7 +358,7 @@ endif()
 
 # --------------------------------------
 
-# btrfs.exe (its target can't have the driver's name)
+# btrfs.exe. The target needs a different name, as "btrfs" is the driver.
 
 configure_file(src/cli/btrfs-cli.rc.in btrfs-cli.rc)
 

@@ -1046,7 +1046,7 @@ extern "C" void CALLBACK StartBalanceW(HWND hwnd, HINSTANCE, LPWSTR lpszCmdLine,
         TOKEN_PRIVILEGES tp;
         LUID luid;
 
-        s = wcsrchr(lpszCmdLine, L' '); // the volume can be mounted in a folder with a space in its name
+        s = wcsrchr(lpszCmdLine, L' '); // the volume might be mounted in a folder with a space in its name
         if (!s)
             return;
 

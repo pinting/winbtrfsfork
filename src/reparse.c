@@ -40,7 +40,7 @@ NTSTATUS get_reparse_point(PFILE_OBJECT FileObject, void* buffer, DWORD buflen, 
     if (!ccb)
         return STATUS_INVALID_PARAMETER;
 
-    if (fcb->ads) // it's the file's, as in set_reparse_point
+    if (fcb->ads) // belongs to the file, as in set_reparse_point
         fcb = ccb->fileref->parent->fcb;
 
     ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
@@ -181,10 +181,10 @@ end:
     return Status;
 }
 
-// The data of a Btrfs symlink is its target, which Linux keeps in one inline extent and never lets anybody
-// write to. Before Windows writes data to a symlink or changes its size (NTFS allows both on a symlink
-// reparse point), it becomes the regular file that deleting its reparse point leaves: the target as text.
-// The caller holds the locks under which it changes the inode.
+// The data of a symlink in Btrfs is its target. Linux keeps this in a single inline extent, and doesn't allow
+// writing to it. NTFS allows writing to a symlink reparse point and changing its size. So before doing that,
+// convert it to a regular file containing the target as text, the same as if its reparse point had been
+// deleted. The caller holds the locks needed to change the inode.
 void symlink_to_file(fcb* fcb, file_ref* fileref, ccb* ccb) {
     LARGE_INTEGER time;
     struct btrfs_timespec now;
@@ -221,7 +221,7 @@ void symlink_to_file(fcb* fcb, file_ref* fileref, ccb* ccb) {
     fcb->subvol->root_item.ctime = now;
 }
 
-/* Writes an empty file's data, which isn't compressed: the target of a symlink. */
+// Writes the uncompressed data of an empty file. Used for the target of a symlink.
 static NTSTATUS write_small_data(fcb* fcb, PIRP Irp, const void* buf, ULONG length, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     bool make_inline = length <= fcb->Vcb->options.max_inline;
@@ -253,7 +253,7 @@ static NTSTATUS write_small_data(fcb* fcb, PIRP Irp, const void* buf, ULONG leng
         if (NT_SUCCESS(Status))
             fcb->inode_item.nbytes += length;
     } else {
-        Status = reserve_data_space(fcb, 0, alloc, true); // so that it's not what others' cached data needs
+        Status = reserve_data_space(fcb, 0, alloc, true); // make sure that we don't use space reserved for cached data
         if (NT_SUCCESS(Status)) {
             Status = do_write_file(fcb, 0, alloc, data, Irp, false, 0, rollback);
             release_data_space(fcb, 0, alloc);
@@ -265,9 +265,9 @@ static NTSTATUS write_small_data(fcb* fcb, PIRP Irp, const void* buf, ULONG leng
     return Status;
 }
 
-/* The file's data becomes the reparse point's; the handle may be one to a stream of the file. If that fails, the file
- * is as it was, and only what was done here is undone: the caller's list may have the file's name in it, if the file
- * has just been made. Called with tree_lock and the file locked. */
+// Replaces the file's data with that of the reparse point. The handle might be for a stream of the file. If
+// this fails the file is unchanged, and we only undo what was done here, as the caller's rollback list might
+// include creating the file itself. Called with tree_lock and the file's lock held.
 static NTSTATUS replace_data(fcb* fcb, PIRP Irp, const void* buf, ULONG length, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     LARGE_INTEGER allocation_size = fcb->Header.AllocationSize, file_size = fcb->Header.FileSize,
@@ -276,7 +276,7 @@ static NTSTATUS replace_data(fcb* fcb, PIRP Irp, const void* buf, ULONG length, 
     LIST_ENTRY own;
     PFILE_OBJECT cached = NULL;
 
-    // what is in the cache only goes to the disk first: should we fail, it's still the file's
+    // write out cached data first, as the file keeps it if we fail
     if (fcb->nonpaged->segment_object.DataSectionObject) {
         IO_STATUS_BLOCK iosb;
 
@@ -325,7 +325,7 @@ static NTSTATUS replace_data(fcb* fcb, PIRP Irp, const void* buf, ULONG length, 
     fcb->Header.AllocationSize.QuadPart = sector_align(length, fcb->Vcb->superblock.sectorsize);
     fcb->Header.FileSize.QuadPart = fcb->Header.ValidDataLength.QuadPart = length;
 
-    if (!IsListEmpty(&own)) { // to the end of the caller's
+    if (!IsListEmpty(&own)) { // add these to the end of the caller's list
         own.Flink->Blink = rollback->Blink;
         rollback->Blink->Flink = own.Flink;
         own.Blink->Flink = rollback;
@@ -348,7 +348,7 @@ static NTSTATUS replace_data(fcb* fcb, PIRP Irp, const void* buf, ULONG length, 
             ERR("CcSetFileSizes threw exception %08lx\n", GetExceptionCode());
         }
 
-        fObDereferenceObjectDeferDelete(cached); // (its last close mustn't come here, with the locks held)
+        fObDereferenceObjectDeferDelete(cached); // we're holding locks, so don't let the last close happen here
     }
 
     return STATUS_SUCCESS;
@@ -418,7 +418,7 @@ static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REP
 
         buf = (REPARSE_DATA_BUFFER_LX_SYMLINK*)rdb->GenericReparseBuffer.DataBuffer;
 
-        // (no target at all isn't one either: get_reparse_point and Linux refuse it)
+        // an empty target isn't valid either, get_reparse_point and Linux both refuse it
         if (rdb->ReparseDataLength <= offsetof(REPARSE_DATA_BUFFER_LX_SYMLINK, name)) {
             WARN("reparse data was too short (%u <= %lu)\n", rdb->ReparseDataLength,
                  (unsigned long)(offsetof(REPARSE_DATA_BUFFER_LX_SYMLINK, name)));
@@ -437,7 +437,7 @@ static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REP
     if (target_alloc)
         ExFreePool(target.Buffer);
 
-    if (!NT_SUCCESS(Status)) // it stays a file
+    if (!NT_SUCCESS(Status)) // it stays a regular file
         return Status;
 
     fcb->type = BTRFS_FT_SYMLINK;
@@ -472,8 +472,8 @@ static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REP
     return Status;
 }
 
-/* A reparse point belongs to whoever's tag it has, and with a tag that isn't Microsoft's, whoever's GUID: with another
- * one it's neither replaced nor deleted. */
+// A reparse point belongs to whoever defined its tag, or its GUID if it's not a Microsoft tag. It can't be
+// replaced or deleted using a different one.
 static NTSTATUS check_reparse_owner(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, PIRP Irp) {
     REPARSE_GUID_DATA_BUFFER old;
     ULONG len = 0;
@@ -490,7 +490,7 @@ static NTSTATUS check_reparse_owner(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG bu
         RtlCopyMemory(&old, fcb->reparse_xattr.Buffer, len);
     }
 
-    if (len < sizeof(ULONG)) // damaged: it can be repaired or removed
+    if (len < sizeof(ULONG)) // it's damaged, so allow it to be replaced or removed
         return STATUS_SUCCESS;
 
     if (old.ReparseTag != rdb->ReparseTag)
@@ -546,7 +546,7 @@ NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, cc
             return Status;
     }
 
-    // A file with data of its own keeps it.
+    // If the file has its own data, keep it.
     keep_data = fcb->type == BTRFS_FT_REG_FILE &&
                 (fcb->reparse_xattr.Buffer || (!(fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT) && fcb->inode_item.size > 0));
 
@@ -739,7 +739,7 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (fcb->ads) { // the reparse point is the file's, as in set_reparse_point
+    if (fcb->ads) { // the reparse point belongs to the file, as in set_reparse_point
         fileref = fileref->parent;
         fcb = fileref->fcb;
     }
@@ -768,7 +768,7 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
 
         symlink_to_file(fcb, fileref, ccb);
     } else if (!(fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        // what follows empties a file: its data is the reparse point
+        // the reparse point is the file's data, so the code below truncates the file
         Status = STATUS_NOT_A_REPARSE_POINT;
         goto end;
     } else if (!NT_SUCCESS(Status = check_reparse_owner(fcb, rdb, buflen, Irp))) {

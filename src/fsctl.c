@@ -179,7 +179,7 @@ static NTSTATUS snapshot_tree_copy(device_extension* Vcb, uint64_t addr, root* s
     KeInitializeEvent(&wtc.Event, NotificationEvent, false);
     InitializeListHead(&wtc.stripes);
     wtc.stripes_left = 0;
-    wtc.parity1 = wtc.parity2 = wtc.scratch = NULL; // free_write_data_stripes frees what isn't NULL
+    wtc.parity1 = wtc.parity2 = wtc.scratch = NULL; // free_write_data_stripes frees these if they're not NULL
     wtc.mdl = wtc.parity1_mdl = wtc.parity2_mdl = NULL;
 
     Status = write_data(Vcb, t.new_address, buf, Vcb->superblock.nodesize, &wtc, NULL, NULL, false, 0, NormalPagePriority);
@@ -299,7 +299,7 @@ static NTSTATUS do_create_snapshot(device_extension* Vcb, PFILE_OBJECT parent, f
         return Status;
     }
 
-    if (subvol->dropped || fcb->subvol->dropped) // by this commit: handles to deleted subvolumes
+    if (subvol->dropped || fcb->subvol->dropped) // handles to subvolumes deleted by this commit
         return STATUS_FILE_DELETED;
 
     // create new root
@@ -659,7 +659,7 @@ static NTSTATUS create_snapshot(device_extension* Vcb, PFILE_OBJECT FileObject, 
     }
 
     subvol_fcb = subvol_obj->FsContext;
-    if (!subvol_fcb || subvol_fcb == Vcb->volume_fcb) { // (the volume itself has no subvol)
+    if (!subvol_fcb || subvol_fcb == Vcb->volume_fcb) { // the volume itself has no subvol
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }
@@ -724,7 +724,7 @@ static NTSTATUS create_snapshot(device_extension* Vcb, PFILE_OBJECT FileObject, 
             send_notification_fileref(fr, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED, NULL);
             free_fileref(fr);
         }
-    } else if (Status != STATUS_FILE_DELETED) { // (then nothing has been changed yet)
+    } else if (Status != STATUS_FILE_DELETED) { // nothing has been changed yet in this case
         ERR("do_create_snapshot returned %08lx, dropping into readonly mode\n",
             Status);
         Vcb->readonly = true;
@@ -857,7 +857,7 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-    // it was there above, but nothing kept it from being deleted until now
+    // it existed above, but it could have been deleted until now
     if (fileref->deleted || fcb->deleted || fcb->subvol->dropped) {
         ExReleaseResourceLite(&Vcb->tree_lock);
         Status = STATUS_FILE_DELETED;
@@ -996,7 +996,7 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     if (!NT_SUCCESS(Status)) {
         ERR("SeAssignSecurity returned %08lx\n", Status);
         SeReleaseSubjectContext(&subjcont);
-        reap_fcb(rootfcb); // not on any list yet
+        reap_fcb(rootfcb); // not on any lists yet
         goto end;
     }
 
@@ -1004,7 +1004,7 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
         ERR("SeAssignSecurity returned NULL security descriptor\n");
         Status = STATUS_INTERNAL_ERROR;
         SeReleaseSubjectContext(&subjcont);
-        reap_fcb(rootfcb); // not on any list yet
+        reap_fcb(rootfcb); // not on any lists yet
         goto end;
     }
 
@@ -1379,11 +1379,12 @@ static NTSTATUS set_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
             goto end;
         }
 
-        /* Only the flags we know. Linux refuses a whole leaf if an inode in it has others, and what's in the upper half
-         * (fs-verity) goes with items that the file has or hasn't: Explorer's copy sends the flags of the source. */
+        // Only accept flags that we know. Linux refuses the whole leaf if an inode has any others. The ones
+        // in the upper half (fs-verity) also depend on the file having certain items, and Explorer passes on
+        // the source's flags when copying.
         fcb->inode_item.flags = (fcb->inode_item.flags & ~(uint64_t)BTRFS_INODE_SETTABLE) | (bsii->flags & BTRFS_INODE_SETTABLE);
 
-        if (fcb->type != BTRFS_FT_DIR && fcb->inode_item.size > 0) // it has to say whether the data there has checksums
+        if (fcb->type != BTRFS_FT_DIR && fcb->inode_item.size > 0) // this determines whether the existing data has checksums
             fcb->inode_item.flags = (fcb->inode_item.flags & ~(uint64_t)BTRFS_INODE_NODATASUM) | nodatasum;
         else if (fcb->inode_item.flags & BTRFS_INODE_NODATACOW)
             fcb->inode_item.flags |= BTRFS_INODE_NODATASUM;
@@ -1431,7 +1432,8 @@ static NTSTATUS set_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
             break;
         }
 
-        // asking for compression undoes the NOCOMPRESS flag that an incompressible start set
+        // asking for compression clears the NOCOMPRESS flag, which gets set if the start of the file was
+        // incompressible
         if (fcb->prop_compression != PropCompression_None && fcb->inode_item.flags & BTRFS_INODE_NOCOMPRESS) {
             fcb->inode_item.flags &= ~BTRFS_INODE_NOCOMPRESS;
             fcb->inode_item_changed = true;
@@ -1455,7 +1457,7 @@ end:
 
 static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
     btrfs_device* dev = NULL;
-    ULONG entry_len = 0; // of dev
+    ULONG entry_len = 0; // size of dev
     NTSTATUS Status = STATUS_SUCCESS;
     LIST_ENTRY* le;
 
@@ -1485,7 +1487,7 @@ static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
             if (!NT_SUCCESS(Status))
                 goto end;
 
-            // the buffer is mapped from user mode: read once, and checked
+            // this buffer is mapped from user mode, so read the value only once before checking it
             entry_len = sizeof(btrfs_device) - sizeof(WCHAR) + *(volatile USHORT*)&dev->namelen;
 
             if (entry_len > length) {
@@ -1623,7 +1625,8 @@ static NTSTATUS get_usage(device_extension* Vcb, void* data, ULONG length, PIRP 
                     bue->size += c2->chunk_item->length;
                     bue->used += c2->used;
 
-                    // chunks of one type can have different numbers of stripes, if a disk was added in between
+                    // chunks of the same type can have different numbers of stripes, if a disk was added in
+                    // between
                     if (c2->chunk_item->type & BTRFS_BLOCK_GROUP_RAID0)
                         factor = c2->chunk_item->num_stripes;
                     else if (c2->chunk_item->type & BTRFS_BLOCK_GROUP_RAID10)
@@ -1727,8 +1730,8 @@ static NTSTATUS is_volume_mounted(device_extension* Vcb, PIRP Irp) {
 static NTSTATUS fs_get_statistics(device_extension* Vcb, void* buffer, DWORD buflen, ULONG_PTR* retlen) {
     FILESYSTEM_STATISTICS* fss;
 
-    // One structure with the volume's totals, where Windows' file systems give one per processor (a caller
-    // adds them up). There are no NTFS-specific statistics after it.
+    // This is a single structure with totals for the volume. Windows' own filesystems return one per
+    // processor, which the caller adds up. We don't return any NTFS-specific statistics after it.
 
     if (buflen < sizeof(FILESYSTEM_STATISTICS))
         return STATUS_BUFFER_TOO_SMALL;
@@ -1955,7 +1958,8 @@ static NTSTATUS zero_data(device_extension* Vcb, fcb* fcb, uint64_t start, uint6
     return STATUS_SUCCESS;
 }
 
-// METHOD_NEITHER control codes get the caller's own pointers, which nobody has checked: they're only used in these two.
+// METHOD_NEITHER control codes give us the caller's pointers without any checks, so always use these two
+// functions to access them.
 static NTSTATUS copy_from_user(PIRP Irp, void* dest, const void* user, ULONG length) {
     try {
         if (Irp->RequestorMode != KernelMode)
@@ -1982,7 +1986,7 @@ static NTSTATUS copy_to_user(PIRP Irp, void* user, const void* src, ULONG length
     return STATUS_SUCCESS;
 }
 
-// The part of the file's data that only the cache has goes to the disk, so that the extents tell all of it.
+// Flushes the file's cached data, so that the extents are up to date.
 static NTSTATUS flush_file_data(fcb* fcb) {
     IO_STATUS_BLOCK iosb;
 
@@ -1998,8 +2002,8 @@ static NTSTATUS flush_file_data(fcb* fcb) {
     return iosb.Status;
 }
 
-// The cache forgets [start, end) of the file, which has been flushed (its length can take more than 32 bits). It can't
-// if the file is mapped: the view would go on showing the old data.
+// Purges [start, end) of the file from the cache, which has to have been flushed. The length can exceed 32
+// bits. This fails if the file is mapped, as the view would still show the old data.
 static NTSTATUS purge_file_data(fcb* fcb, uint64_t start, uint64_t end) {
     if (!fcb->nonpaged->segment_object.DataSectionObject)
         return STATUS_SUCCESS;
@@ -2091,14 +2095,14 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
         goto end;
     }
 
-    // what's behind the file's end isn't there to be zeroed
+    // there's nothing to zero past the end of the file
     beyond = min(fzdi->BeyondFinalZero.QuadPart, fcb->Header.FileSize.QuadPart);
 
     Status = flush_file_data(fcb);
     if (!NT_SUCCESS(Status))
         goto end;
 
-    // before anything's changed: if there's a mapped view, it's refused
+    // do this before changing anything, as it fails if there's a mapped view
     Status = purge_file_data(fcb, fzdi->FileOffset.QuadPart, beyond);
     if (!NT_SUCCESS(Status))
         goto end;
@@ -2234,7 +2238,7 @@ end:
     return Status;
 }
 
-// Appends [start, end), cut to what was asked for, to the ranges found so far.
+// Adds [start, end) to the ranges found so far, clipped to what was asked for.
 static NTSTATUS add_range(FILE_ALLOCATED_RANGE_BUFFER* ranges, ULONG* num, ULONG max, uint64_t start, uint64_t end,
                           uint64_t from, uint64_t to) {
     start = max(start, from);
@@ -2248,7 +2252,7 @@ static NTSTATUS add_range(FILE_ALLOCATED_RANGE_BUFFER* ranges, ULONG* num, ULONG
         return STATUS_SUCCESS;
     }
 
-    if (*num == max) // the caller asks again, from the end of the last one on
+    if (*num == max) // the caller will ask again starting from the end of the last one
         return STATUS_BUFFER_OVERFLOW;
 
     ranges[*num].FileOffset.QuadPart = start;
@@ -2300,7 +2304,8 @@ static NTSTATUS query_ranges(PFILE_OBJECT FileObject, void* user_in, ULONG inbuf
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    // what's been written but is still in the cache has no extents yet: a copy of the ranges would leave it out
+    // Flush first, as data that's still in the cache has no extents yet, and would be missed by anybody
+    // copying only these ranges.
     if (!fcb->ads && fcb->atts & FILE_ATTRIBUTE_SPARSE_FILE) {
         Status = flush_file_data(fcb);
         if (!NT_SUCCESS(Status)) {
@@ -2329,7 +2334,7 @@ static NTSTATUS query_ranges(PFILE_OBJECT FileObject, void* user_in, ULONG inbuf
             if (!ext->ignore) {
                 if (ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE)
                     Status = add_range(ranges, &num, max, ext->offset, ext->offset + ext->extent_data.ram_bytes, from, to);
-                else if (ext->extent_data.disk_num_bytes != 0) // otherwise a hole that's been written down
+                else if (ext->extent_data.disk_num_bytes != 0) // otherwise it's an explicit hole
                     Status = add_range(ranges, &num, max, ext->offset, ext->offset + ext->extent_data.num_bytes, from, to);
             }
 
@@ -2387,7 +2392,7 @@ static NTSTATUS get_object_id(PFILE_OBJECT FileObject, FILE_OBJECTID_BUFFER* buf
     return STATUS_SUCCESS;
 }
 
-/* Writes out what's cached of all files, and returns the first error. */
+// Flushes the cached data of all files, and returns the first error.
 NTSTATUS flush_fcb_caches(device_extension* Vcb) {
     NTSTATUS Status = STATUS_SUCCESS;
     LIST_ENTRY* le;
@@ -2413,8 +2418,8 @@ NTSTATUS flush_fcb_caches(device_extension* Vcb) {
     return Status;
 }
 
-/* On a disk for quick removal: writes out what programs have written to their files since the last time (see
- * write_promptly). Called by the flush thread, before it commits. */
+// For disks with the quick removal policy, flushes everything written to files since the last time (see
+// write_promptly). Called by the flush thread before it commits.
 void write_unwritten(device_extension* Vcb) {
     LIST_ENTRY* le;
     ULONG count, num;
@@ -2437,7 +2442,7 @@ void write_unwritten(device_extension* Vcb) {
             fcbs = ExAllocatePoolWithTag(NonPagedPool, count * sizeof(struct _fcb*), ALLOC_TAG);
 
             if (!fcbs)
-                ERR("out of memory\n"); // (the next time)
+                ERR("out of memory\n"); // do it next time
         }
 
         if (fcbs) {
@@ -2465,7 +2470,7 @@ void write_unwritten(device_extension* Vcb) {
             if (!fcbs[i]->deleted)
                 Status = flush_cached_data(fcbs[i], 0, 0);
 
-            // it's still in the cache then, and whoever flushes the file will hear of it
+            // the data is still in the cache, and anybody flushing the file will get the error
             if (!NT_SUCCESS(Status))
                 WARN("inode %I64x: flush_cached_data returned %08lx\n", fcbs[i]->inode, Status);
 
@@ -2477,12 +2482,12 @@ void write_unwritten(device_extension* Vcb) {
     } while (num == 1024);
 }
 
-// Lets go of the files of a volume that's going away. After the last handle to a file is closed, the
-// memory manager keeps its data section - and the file object the cache was set up with - for as long
-// as it likes, and with that the volume, its device and the device it was mounted on (a WinLUKS
-// volume could never be closed). So purge every file's cache and close its sections, as file systems
-// do when they're dismounted; a file mapped by somebody stays. The volume has to be marked removing,
-// or locked, and the caller has to hold a count on Vcb->open_files, so that a close here can't free it.
+// Closes all files of a volume that's going away. When the last handle to a file is closed, the memory
+// manager keeps its data section for as long as it wants, along with the file object that the cache was set
+// up with. This keeps the volume, its device and the device it was mounted on alive, so that for instance a
+// WinLUKS volume could never be closed. So do what other filesystems do when dismounting, and purge every
+// file's cache and close its sections. Files that are mapped have to stay. The volume has to be marked as
+// removing or locked, and the caller has to hold a reference to it, so that a close from here can't free it.
 void purge_fcb_caches(device_extension* Vcb) {
     LIST_ENTRY* le;
     ULONG count = 0, i;
@@ -2522,13 +2527,14 @@ void purge_fcb_caches(device_extension* Vcb) {
 
     count = i;
 
-    // Each file is held exclusively, as for a write: readers - FsRtlCopyRead among them - use the cache
-    // maps this tears down. No paging write can be under way meanwhile (the lazy and the modified page
-    // writers hold the same resource), and a close that this sets off takes no lock of the file's.
-    // tree_lock too, and first, as the lazy writer takes them: setting a file's size calls CcSetFileSizes
-    // holding only tree_lock, and the page it zeroes there is read in under the file's resource. With
-    // the file's resource alone, the purge took it in between and waited for that view, whose read
-    // waited for the purge: a dismount and a SetEndOfFile hung for good.
+    // Hold each file exclusively as if writing to it, as readers such as FsRtlCopyRead use the cache maps
+    // we're tearing down. This also excludes paging writes, as the lazy writer and the modified page writer
+    // take the same resource. Any close this causes doesn't take the file's locks.
+    //
+    // Take tree_lock first, in the same order as the lazy writer. Setting a file's size calls CcSetFileSizes
+    // while holding only tree_lock, and the page that this zeroes is read in under the file's resource.
+    // Without tree_lock the purge could wait for that view while its read waited for the purge, so that a
+    // dismount and a SetEndOfFile deadlocked.
     for (i = 0; i < count; i++) {
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
         ExAcquireResourceExclusiveLite(fcbs[i]->Header.Resource, true);
@@ -2560,14 +2566,14 @@ static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
         return STATUS_DEVICE_NOT_READY;
     }
 
-    if (Vcb->locked) // for one only
+    if (Vcb->locked) // only one at a time
         return Vcb->locked_fileobj == IrpSp->FileObject ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 
     TRACE("locking volume\n");
 
     FsRtlNotifyVolumeEvent(IrpSp->FileObject, FSRTL_VOLUME_LOCK);
 
-    // opens hold tree_lock from their check of Vcb->locked until they count
+    // an open holds tree_lock from checking Vcb->locked until it's counted
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
     ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
@@ -2595,7 +2601,7 @@ static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
 
     IoReleaseVpbSpinLock(irql);
 
-    if (Vcb->balance.thread && KeReadStateEvent(&Vcb->balance.event)) { // (started meanwhile)
+    if (Vcb->balance.thread && KeReadStateEvent(&Vcb->balance.event)) { // might have been started in the meantime
         KeClearEvent(&Vcb->balance.event);
         Vcb->lock_paused_balance = true;
     }
@@ -2620,7 +2626,7 @@ end:
     if (!NT_SUCCESS(Status))
         FsRtlNotifyVolumeEvent(IrpSp->FileObject, FSRTL_VOLUME_LOCK_FAILED);
     else {
-        purge_fcb_caches(Vcb); // whoever locks a volume may write to it: nothing cached may be older than that
+        purge_fcb_caches(Vcb); // whoever has locked the volume might write to it directly, so don't keep any older data cached
         finish_volume(Vcb);
     }
 
@@ -2706,7 +2712,7 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
         Vcb = next_volume(Vcb);
     }
 
-    if (Vcb && Vcb->Vpb == devobj->Vpb) { // else its device has another one by now
+    if (Vcb && Vcb->Vpb == devobj->Vpb) { // otherwise its device already has another VPB
         KIRQL irql;
         PVPB newvpb;
         bool free_newvpb = false;
@@ -2770,16 +2776,16 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
         if (free_newvpb)
             ExFreePool(newvpb);
 
-        purge_fcb_caches(Vcb); // (see dismount_volume)
+        purge_fcb_caches(Vcb); // see dismount_volume
     }
 
     Status = STATUS_SUCCESS;
 
 end:
     if (Vcb)
-        release_volume(Vcb); // (frees it, unless files are still open)
+        release_volume(Vcb); // frees the volume unless there are open files
 
-    ObDereferenceObject(fileobj); // (which has kept devobj until now)
+    ObDereferenceObject(fileobj); // this has kept devobj alive until now
 
     return Status;
 }
@@ -2860,7 +2866,7 @@ static void update_volumes(device_extension* Vcb) {
     volume_device_extension* vde = Vcb->vde;
     pdo_device_extension* pdode = vde->pdode;
 
-    // (not waiting for it: see hold_mounted_volume)
+    // don't wait for this, see hold_mounted_volume
     if (!ExAcquireResourceExclusiveLite(&pdode->child_lock, false))
         return;
 
@@ -2876,10 +2882,10 @@ static void update_volumes(device_extension* Vcb) {
     ExReleaseResourceLite(&pdode->child_lock);
 }
 
-/* Takes tree_lock exclusively, with no balance, scrub or send running. They'd go on for as long as somebody has a file
- * open, and once the volume has been dismounted, its device can be mounted again, or formatted: both would write to it,
- * and a send would read what has been written there since. The caller has to set Vcb->removing before it releases the
- * lock, or another one could start. */
+// Acquires tree_lock exclusively with no balance, scrub or send running. These would otherwise carry on for
+// as long as somebody has a file open. After a dismount the device can be mounted again or formatted, so a
+// balance or scrub would write to a volume that isn't ours, and a send would read the wrong data. The caller
+// has to set Vcb->removing before releasing the lock, so that none of these can be started again.
 _Acquires_exclusive_lock_(Vcb->tree_lock)
 static void lock_tree_for_dismount(device_extension* Vcb) {
     while (true) {
@@ -2895,8 +2901,8 @@ static void lock_tree_for_dismount(device_extension* Vcb) {
     }
 }
 
-// The end of a dismount, with tree_lock held exclusively (and released here): the volume lets go of
-// its device, and goes when its last file is closed.
+// Finishes a dismount. Called with tree_lock held exclusively, and releases it. The volume detaches from its
+// device, and is freed when its last file is closed.
 static void let_go_of_volume(device_extension* Vcb, bool shutdown) {
     bool open_files;
 
@@ -2904,7 +2910,7 @@ static void let_go_of_volume(device_extension* Vcb, bool shutdown) {
 
     open_files = Vcb->open_files > 0;
 
-    // our own count, so that no close can free the volume before we're done with it
+    // hold a reference so that a close can't free the volume before we're finished
     InterlockedIncrement(&Vcb->open_files);
 
     Vcb->removing = true;
@@ -2916,10 +2922,10 @@ static void let_go_of_volume(device_extension* Vcb, bool shutdown) {
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
-    // Files still open keep this volume until they're closed, but it is dismounted: give the device a
-    // new VPB, so that the next open mounts the volume again rather than finding this one, which
-    // refuses everything (as invalidate_volumes does; uninit frees the old VPB). Without it, the volume
-    // stayed out of reach for as long as anybody - Explorer, an antivirus scanner - had a file open.
+    // If there are still open files this volume stays until they're closed, but it no longer accepts
+    // requests. Give the device a new VPB, as invalidate_volumes does, so that the next open mounts the
+    // volume again. Otherwise the volume would be inaccessible for as long as anybody such as Explorer or a
+    // virus scanner had a file open. The old VPB gets freed by uninit.
     if (open_files && !shutdown) {
         PDEVICE_OBJECT devobj = Vcb->Vpb->RealDevice;
         PVPB newvpb = ExAllocatePoolWithTag(NonPagedPool, sizeof(VPB), ALLOC_TAG);
@@ -2977,7 +2983,7 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
         }
     }
 
-    if (shutdown) // (nothing mounts the volume again, and the next mount goes on with the balance)
+    if (shutdown) // the volume won't be mounted again, and the balance will resume on the next boot
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
     else {
         if (!Vcb->locked)
@@ -2986,8 +2992,8 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
         lock_tree_for_dismount(Vcb);
     }
 
-    // A volume already being removed has been flushed by its dismount, or has lost its disk:
-    // there is nothing to write, and maybe nowhere to write it (at shutdown, for one).
+    // If the volume is already being removed, it has either been flushed by a dismount or lost its disk. So
+    // there's nothing to write, and maybe nowhere to write it to, for instance at shutdown.
     if (!Vcb->locked && !Vcb->removing) {
         flush_fcb_caches(Vcb);
 
@@ -3004,10 +3010,10 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-// The volume's only disk has gone for good (a device that no longer exists, not a medium that may come
-// back): let go of it as a dismount would, without trying to write. The disk's driver can't dismount
-// us then - its open for the dismount fails like any other - and without this the volume stayed
-// mounted on a deleted device, which kept the device, and its driver, until a restart.
+// Called when the volume's only disk is gone for good, i.e. the device no longer exists, rather than its
+// medium having been removed. Cleans up as a dismount would, without trying to write. The disk's driver can't
+// dismount us any more, as opening the volume to do so fails. Without this the volume stayed mounted on a
+// deleted device until a restart, which kept the device and its driver loaded.
 void volume_lost(device_extension* Vcb) {
     if (!(Vcb->Vpb->Flags & VPB_MOUNTED))
         return;
@@ -3254,7 +3260,8 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-    // Not waiting for child_lock with tree_lock held: whoever removes a disk takes them the other way round.
+    // Don't wait for child_lock with tree_lock held, as somebody removing a disk takes them in the opposite
+    // order.
     while ((vde = Vcb->vde) && !ExAcquireResourceExclusiveLite(&vde->pdode->child_lock, false)) {
         LARGE_INTEGER delay;
 
@@ -3266,7 +3273,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
     }
 
-    if (!vde || Vcb->removing || Vcb->readonly) { // changed meanwhile
+    if (!vde || Vcb->removing || Vcb->readonly) { // this changed in the meantime
         if (vde)
             ExReleaseResourceLite(&vde->pdode->child_lock);
 
@@ -3469,7 +3476,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     InsertTailList(&pdode->children, &vc->list_entry);
     pdode->num_children++;
     pdode->children_loaded++;
-    ExReleaseResourceLite(&pdode->child_lock); // the mount manager may ask for the volume's disks
+    ExReleaseResourceLite(&pdode->child_lock); // the mount manager might ask for the volume's disks
     pdode = NULL;
 
     RtlInitUnicodeString(&mmdevpath, MOUNTMGR_DEVICE_NAME);
@@ -3508,7 +3515,7 @@ end:
     if (pdode)
         ExReleaseResourceLite(&pdode->child_lock);
 
-    if (dev) { // not added
+    if (dev) { // wasn't added
         clear_space_list(&dev->space);
 
         ExFreePool(dev);
@@ -3659,7 +3666,7 @@ bool fcb_is_inline(fcb* fcb) {
     return false;
 }
 
-#define MAX_COPIED_CLONE 0x20000 // more than a stream or an inline extent can have, rounded up to a sector
+#define MAX_COPIED_CLONE 0x20000 // more than the maximum size of a stream or inline extent, rounded up to a sector
 
 static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject, void* data, ULONG datalen, PIRP Irp) {
     DUPLICATE_EXTENTS_DATA* ded = (DUPLICATE_EXTENTS_DATA*)data;
@@ -3697,7 +3704,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         return STATUS_ACCESS_DENIED;
     }
 
-    // not into a symlink: its data is the target (see symlink_to_file)
+    // refuse this for a symlink, as its data is the target. See symlink_to_file.
     if (!fcb->ads && fcb->type != BTRFS_FT_REG_FILE)
         return STATUS_INVALID_PARAMETER;
 
@@ -3772,8 +3779,8 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
-    // Both exclusively, as flushing needs them so, and in an order that doesn't depend on which one is the source: two
-    // threads that clone between the same files would wait for each other.
+    // Lock both exclusively, as this is needed to flush them. The order can't depend on which is the source,
+    // as otherwise two threads cloning between the same files could deadlock.
     if (fcb < sourcefcb)
         ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
@@ -3789,8 +3796,8 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         goto end;
     }
 
-    // The target doesn't grow: whoever wants it longer sets its size first. What went behind its end would show up in
-    // place of zeros once it's extended.
+    // Don't extend the target, the caller has to set its size beforehand. Anything we put past its end would
+    // show up instead of zeroes once it's extended.
     targetlen = fcb->ads ? fcb->adsdata.Length : fcb->inode_item.size;
 
     if (sector_align(targetlen, Vcb->superblock.sectorsize) < (uint64_t)ded->TargetFileOffset.QuadPart + (uint64_t)ded->ByteCount.QuadPart) {
@@ -3798,8 +3805,8 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         goto end;
     }
 
-    // The extents are what gets cloned, so the source's data has to be in them, not just in the cache; and the target's
-    // mustn't be written over the clone later.
+    // We're cloning extents, so the source's data can't only be in the cache. The target has to be flushed as
+    // well, so that its cached data doesn't overwrite the clone later on.
     Status = flush_file_data(sourcefcb);
     if (!NT_SUCCESS(Status))
         goto end;
@@ -3839,8 +3846,8 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         uint8_t* data2;
         ULONG bytes_read, dataoff, datalen2, to_read;
 
-        // Read into memory, as only small files are. (A bigger one with an inline extent is one that earlier versions
-        // have written: whoever wants to clone it copies it instead.)
+        // This is read into memory, so only do it for small files. A larger file with an inline extent must
+        // have been written by an earlier version of the driver, and has to be copied instead of cloned.
         if (ded->ByteCount.QuadPart > MAX_COPIED_CLONE) {
             Status = STATUS_NOT_SUPPORTED;
             goto end;
@@ -3871,7 +3878,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
         to_read = (ULONG)min((uint64_t)ded->ByteCount.QuadPart, (uint64_t)(datalen2 - dataoff));
 
-        // the target's own data around the range
+        // the target's existing data on either side of the range
         if (dataoff > 0 || to_read < datalen2) {
             RtlZeroMemory(data2, datalen2);
 
@@ -4067,7 +4074,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
                     InsertTailList(&newexts, &ext2->list_entry);
 
-                    if (ext->extent_data.disk_num_bytes == 0) { // a hole that's been written down
+                    if (ext->extent_data.disk_num_bytes == 0) { // explicit hole
                         le = le->Flink;
                         continue;
                     }
@@ -4267,7 +4274,7 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     if (!parfileref)
         return STATUS_INVALID_PARAMETER;
 
-    if (datalen < offsetof(btrfs_mknod, name)) // (sizeof is padded: names of one or two letters were too short for it)
+    if (datalen < offsetof(btrfs_mknod, name)) // don't use sizeof, as its padding meant that names of one or two characters were rejected
         return STATUS_INVALID_PARAMETER;
 
     bmn = (btrfs_mknod*)data;
@@ -4363,7 +4370,7 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     }
 
     fcb->Vcb = Vcb;
-    fcb->type = bmn->type; // SeAssignSecurityEx has to know whether it's a directory
+    fcb->type = bmn->type; // SeAssignSecurityEx needs to know whether this is a directory
 
     fcb->inode_item.generation = Vcb->superblock.generation;
     fcb->inode_item.transid = Vcb->superblock.generation;
@@ -4532,8 +4539,8 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     fcb->subvol->root_item.ctransid = Vcb->superblock.generation;
     fcb->subvol->root_item.ctime = now;
 
-    /* Somebody may have created a file of this name since we looked, or deleted the directory (which takes fileref_lock).
-     * From here on, nobody can. */
+    // Check again, as somebody might have created a file with this name or deleted the directory since we
+    // last looked. Deleting it takes fileref_lock, so neither can happen from here on.
     ExAcquireResourceExclusiveLite(&parfcb->nonpaged->dir_children_lock, true);
 
     if (parfileref->deleted)
@@ -4711,7 +4718,7 @@ static NTSTATUS fsctl_get_xattrs(device_extension* Vcb, PFILE_OBJECT FileObject,
     fcb = FileObject->FsContext;
     ccb = FileObject->FsContext2;
 
-    if (fcb->ads) // they're the file's
+    if (fcb->ads) // these belong to the file
         fcb = ccb->fileref->parent->fcb;
 
     if (!(ccb->access & (FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)) && processor_mode == UserMode) {
@@ -4788,7 +4795,7 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
     if (datalen < offsetof(btrfs_set_xattr, data[0]) + bsxa->namelen + bsxa->valuelen)
         return STATUS_INVALID_PARAMETER;
 
-    if (bsxa->namelen == 0 || bsxa->namelen > 255) // as Linux and btrfs check have it
+    if (bsxa->namelen == 0 || bsxa->namelen > 255) // same limits as Linux and btrfs check
         return STATUS_OBJECT_NAME_INVALID;
 
     if (bsxa->namelen + bsxa->valuelen + sizeof(struct btrfs_header) + sizeof(struct btrfs_item) + sizeof(struct btrfs_dir_item) > Vcb->superblock.nodesize)
@@ -4804,7 +4811,7 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
     ccb = FileObject->FsContext2;
     fileref = ccb->fileref;
 
-    if (fcb->ads) { // they're the file's
+    if (fcb->ads) { // these belong to the file
         fileref = fileref->parent;
         fcb = fileref->fcb;
     }
@@ -4847,7 +4854,7 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
 
             if (fcb->sd) {
                 RtlCopyMemory(fcb->sd, bsxa->data + bsxa->namelen, bsxa->valuelen);
-                fcb->sd_deleted = false; // it may have been deleted since the last commit
+                fcb->sd_deleted = false; // it might have been deleted since the last commit
                 Status = STATUS_SUCCESS;
             } else
                 Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -4858,7 +4865,7 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
                 fcb->sd_deleted = true;
         }
 
-        if (!NT_SUCCESS(Status)) { // no file is ever without one: who opens it next is checked against it
+        if (!NT_SUCCESS(Status)) { // every file needs one, as the next open is checked against it
             ERR("couldn't replace the security descriptor: %08lx\n", Status);
 
             if (fcb->sd)
@@ -5095,7 +5102,8 @@ static NTSTATUS reserve_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, P
     return STATUS_SUCCESS;
 }
 
-// us gets the path from the volume's root, as far as there's room, and parent the subvolume that r is in.
+// Puts the path from the root of the volume into us, as far as it fits, and the subvolume containing r into
+// parent.
 static NTSTATUS get_subvol_path(device_extension* Vcb, root* r, UNICODE_STRING* us, uint64_t* parent, PIRP Irp) {
     NTSTATUS Status;
     file_ref* fr;
@@ -5115,7 +5123,7 @@ static NTSTATUS get_subvol_path(device_extension* Vcb, root* r, UNICODE_STRING* 
     if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW)
         ERR("fileref_get_filename returned %08lx\n", Status);
 
-    if (parent) // (the subvolume that is mounted as the root has no parent in memory)
+    if (parent) // if a subvolume is mounted as the root, it has no parent in memory
         *parent = fr->parent ? fr->parent->fcb->subvol->id : r->parent;
 
     free_fileref(fr);
@@ -5144,8 +5152,8 @@ static NTSTATUS find_subvol(device_extension* Vcb, void* in, ULONG inlen, void* 
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
-    // The UUID tree and the root tree on the disk don't have what has changed since the last commit, such as the subvolume
-    // of the stream received just before this one; the roots in memory do.
+    // Search the roots in memory, as the UUID tree and root tree on disk don't include anything changed since
+    // the last commit, such as a subvolume received just before this one.
     le = Vcb->roots.Flink;
     while (le != &Vcb->roots) {
         root* r = CONTAINING_RECORD(le, root, list_entry);
@@ -5156,7 +5164,8 @@ static NTSTATUS find_subvol(device_extension* Vcb, void* in, ULONG inlen, void* 
             break;
         }
 
-        // A received subvolume is known by the transaction of the one that was sent: its own ctransid is another number.
+        // A received subvolume is identified by the transaction ID of the one that was sent, as its own
+        // ctransid is different.
         if (!found && r->root_item.rtransid != 0 && RtlCompareMemory(r->root_item.received_uuid, bfs->uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE &&
             (bfs->ctransid == 0 || r->root_item.stransid == bfs->ctransid))
             found = r;
@@ -5185,14 +5194,15 @@ static NTSTATUS find_subvol(device_extension* Vcb, void* in, ULONG inlen, void* 
     return Status;
 }
 
-// Lists all subvolumes except for the top-level one, in no particular order. An empty list is one entry with an ID of 0.
+// Lists all subvolumes except for the top-level one, in no particular order. An empty list is a single entry
+// with an ID of 0.
 static NTSTATUS get_subvols(device_extension* Vcb, void* data, ULONG length, PIRP Irp) {
     NTSTATUS Status = STATUS_SUCCESS;
     uint8_t* pos = data;
     btrfs_subvol* last = NULL;
     UNICODE_STRING us;
 
-    // the paths of subvolumes in folders that a user can't open aren't for everybody
+    // this would reveal the paths of subvolumes in directories that the user can't open
     if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), Irp->RequestorMode))
         return STATUS_PRIVILEGE_NOT_HELD;
 
@@ -5218,7 +5228,7 @@ static NTSTATUS get_subvols(device_extension* Vcb, void* data, ULONG length, PIR
         btrfs_subvol bs;
         ULONG entry_len;
 
-        // (without references: Linux hasn't finished deleting it)
+        // no references means that Linux hasn't finished deleting it
         if (r->id < 0x100 || r->id >= 0x8000000000000000 || r->root_item.refs == 0)
             continue;
 
@@ -5362,7 +5372,7 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
             }
 
             Vcb->balance.paused = false;
-            Vcb->balance.removing = false; // (is still set if a device was removed before)
+            Vcb->balance.removing = false; // might still be set from removing a device earlier
             Vcb->balance.shrinking = true;
 
             Status = space_list_subtract2(&dev->space, br->size, delta,
@@ -5515,8 +5525,9 @@ static NTSTATUS fsctl_oplock(device_extension* Vcb, PIRP* Pirp) {
 
     bool shared_request = (fsctl == FSCTL_REQUEST_OPLOCK_LEVEL_2) || (fsctl == FSCTL_REQUEST_OPLOCK && !(buf->RequestedOplockLevel & OPLOCK_LEVEL_CACHE_WRITE));
 
-    // Nothing breaks a directory's oplock when a file in it is created, renamed or deleted: whoever cached its
-    // listing (SMB's directory leases) would never learn of it. As before Windows 8, there are none.
+    // Nothing breaks a directory's oplock when a file in it is created, renamed or deleted, so anybody
+    // caching a listing (SMB's directory leases) would never be told. So don't grant them, which is how it
+    // was before Windows 8.
     if (fcb->type == BTRFS_FT_DIR) {
         TRACE("no oplocks on directories\n");
         return STATUS_INVALID_PARAMETER;
@@ -5538,7 +5549,7 @@ static NTSTATUS fsctl_oplock(device_extension* Vcb, PIRP* Pirp) {
                     oplock_count = FsRtlAreThereCurrentFileLocks(&fcb->lock);
             }
         } else
-            oplock_count = fcb->open_count; // by whatever name: the oplock is the file's
+            oplock_count = fcb->open_count; // counts handles through any of the file's names, as the oplock belongs to the file
     }
 
     if ((fsctl == FSCTL_REQUEST_FILTER_OPLOCK || fsctl == FSCTL_REQUEST_BATCH_OPLOCK ||
@@ -5595,10 +5606,10 @@ static NTSTATUS get_retrieval_pointers(device_extension* Vcb, PFILE_OBJECT FileO
         uint64_t want = (uint64_t)in->StartingVcn.QuadPart, pos = 0, end, last_start = 0;
         bool started = false, overflow = false;
 
-        /* The file as runs of clusters: each extent's [offset, offset + num_bytes) - a hole, compressed
-         * data, which doesn't map cluster for cluster, and the gaps between extents have no LCN - and
-         * whatever's left up to the end of the file. Runs before the VCN asked for are left out, and runs
-         * that carry on from one another are merged. */
+        // Returns the file as runs of clusters. This covers [offset, offset + num_bytes) of each extent, and
+        // the remainder up to the end of the file. Holes, gaps between extents and compressed data have no
+        // LCN, as compressed data doesn't map cluster for cluster. Runs before the requested VCN are left
+        // out, and contiguous runs are merged.
 #define ADD_RUN(s, e, lcn) do { \
             uint64_t s_ = (s) >> Vcb->sector_shift, e_ = ((e) + Vcb->superblock.sectorsize - 1) >> Vcb->sector_shift; \
             int64_t lcn_ = (lcn); \
@@ -5761,7 +5772,7 @@ static NTSTATUS get_csum_info(device_extension* Vcb, PFILE_OBJECT FileObject, bt
     try {
         LIST_ENTRY* le;
         uint8_t* ptr;
-        uint64_t done; // sectors whose checksums are in buf
+        uint64_t done; // number of sectors with checksums in buf
         uint8_t sparse_hash[MAX_HASH_SIZE];
         bool sparse_hash_found = false;
 
@@ -5825,7 +5836,7 @@ static NTSTATUS get_csum_info(device_extension* Vcb, PFILE_OBJECT FileObject, bt
             uint64_t first = ext->offset >> Vcb->sector_shift;
             uint64_t end = (ext->offset + ext->extent_data.num_bytes) >> Vcb->sector_shift;
 
-            // space can be preallocated behind the file's end
+            // there might be space preallocated past the end of the file
             first = min(first, buf->num_sectors);
             end = min(end, buf->num_sectors);
 
@@ -5841,7 +5852,7 @@ static NTSTATUS get_csum_info(device_extension* Vcb, PFILE_OBJECT FileObject, bt
             if (end > done) {
                 ULONG len = (ULONG)((end - done) * Vcb->csum_size);
 
-                // zeros stand for those of compressed extents, which are of what's on the disk
+                // leave these as zero for compressed extents, as their checksums are of the data on disk
                 if (ext->extent_data.compression == BTRFS_COMPRESS_NONE && ext->csum)
                     memcpy(ptr, ext->csum, len);
                 else
@@ -5886,7 +5897,7 @@ static NTSTATUS fsctl_get_retrieval_pointers(device_extension* Vcb, PFILE_OBJECT
     if (!NT_SUCCESS(Status))
         return Status;
 
-    outlen = min(outlen, 0x100000); // if there's more, the caller asks again
+    outlen = min(outlen, 0x100000); // the caller can ask again if there's more
     out = ExAllocatePoolWithTag(PagedPool, outlen, ALLOC_TAG);
     if (!out) {
         ERR("out of memory\n");
@@ -5918,7 +5929,7 @@ static NTSTATUS fsctl_get_retrieval_pointers(device_extension* Vcb, PFILE_OBJECT
     return Status;
 }
 
-// the control codes whose functions take the handle for a file's, a folder's or a stream's
+// Whether the function for this control code needs the handle of a file, directory or stream.
 static bool is_for_files(uint32_t type) {
     switch (type) {
         case FSCTL_REQUEST_OPLOCK_LEVEL_1:
@@ -5959,8 +5970,9 @@ static bool is_for_files(uint32_t type) {
     }
 }
 
-/* Whether a handle is one to lock and dismount the volume by: the volume's own, of somebody whom its device allows to read
- * or write it, or who may manage volumes. Every user gets a handle to a volume, by FILE_EXECUTE, and to some file. */
+// Whether a handle can be used to lock and dismount the volume. It has to be a handle of the volume itself,
+// from somebody who can read or write the device or who has the privilege to manage volumes. Every user can
+// open a volume with FILE_EXECUTE, or some file on it.
 static bool may_dismount(PFILE_OBJECT FileObject) {
     fcb* fcb = FileObject ? FileObject->FsContext : NULL;
     ccb* ccb = FileObject ? FileObject->FsContext2 : NULL;

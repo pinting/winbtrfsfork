@@ -307,9 +307,10 @@ static void register_fve_callback(PDEVICE_OBJECT devobj, PFILE_OBJECT fileobj,
     KeReleaseSpinLock(&fve_data_lock, irql);
 }
 
-/* Whether it's a disk that is made to be pulled out - on USB or FireWire, or with a medium that can be changed - and the
- * administrator chose not to have those mounted (AllowRemovable). Not all that is hot-pluggable: internal disks can be,
- * and WinLUKS says so of all its volumes, for which it decides itself what it opens. */
+// Whether to refuse mounting this disk because it's removable, i.e. on USB or FireWire or with removable
+// media, and the administrator has turned that off (AllowRemovable). We don't check for hotplug support in
+// general. Internal disks can have that as well, and WinLUKS reports it for all of its volumes but makes its
+// own decision about what to open.
 bool removable_refused(_In_ PDEVICE_OBJECT devobj) {
     NTSTATUS Status;
     STORAGE_PROPERTY_QUERY spq;
@@ -329,7 +330,7 @@ bool removable_refused(_In_ PDEVICE_OBJECT devobj) {
     RtlZeroMemory(&sdd, sizeof(sdd));
     Status = dev_ioctl(devobj, IOCTL_STORAGE_QUERY_PROPERTY, &spq, sizeof(spq), &sdd, sizeof(sdd), true, &iosb);
 
-    // (the strings that follow the structure don't fit: that's no error)
+    // the strings following the structure don't fit, which isn't an error
     if (NT_SUCCESS(Status) && iosb.Information >= offsetof(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength))
         ret = ret || sdd.RemovableMedia || sdd.BusType == BusTypeUsb || sdd.BusType == BusType1394;
     else if (!NT_SUCCESS(Status))
@@ -387,9 +388,9 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
         goto deref;
     }
 
-    /* A read that failed for want of memory (Driver Verifier's low-resources simulation, or the device's own
-     * driver short of it) is tried again for a while: a Btrfs volume that isn't taken here stays its device's
-     * own, which Windows then mounts RAW, and Explorer offers to format it. */
+    // Retry for a while if we're out of memory, which can also be reported by the device's own driver, or
+    // caused by Driver Verifier's low resources simulation. If we don't recognize a Btrfs volume here,
+    // Windows mounts it as RAW and Explorer offers to format it.
     for (unsigned int tries = 0; ; tries++) {
         Status = sync_read_phys(DeviceObject, FileObject, superblock_addrs[0], toread, data, true);
 
@@ -577,7 +578,8 @@ end:
     ExReleaseResourceLite(&boot_lock);
 }
 
-// what a child holds on its device: its file object or, while a removal is pending, a reference on the device
+// Drops whatever a child holds on its device. This is its file object, or a reference to the device if a
+// removal is pending.
 void release_volume_child_device(volume_child* vc) {
     if (vc->fileobj)
         ObDereferenceObject(vc->fileobj);
@@ -585,7 +587,8 @@ void release_volume_child_device(volume_child* vc) {
         ObDereferenceObject(vc->devobj);
 }
 
-// gives the children that had drive letters (see drive_letter_callback2) theirs back: the volume goes
+// Called when the volume goes away. Gives children back the drive letters that they had, see
+// drive_letter_callback2.
 static void restore_drive_letters(_In_ _Requires_lock_held_(_Curr_->child_lock) pdo_device_extension* pdode) {
     NTSTATUS Status;
     UNICODE_STRING mmdevpath;
@@ -647,8 +650,8 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
                          _In_ volume_child* vc, _In_ bool skip_dev) {
     NTSTATUS Status;
     pdo_device_extension* pdode = vde->pdode;
-    device_extension* Vcb = hold_mounted_volume(vde); // NULL once it's gone
-    bool degraded = Vcb && Vcb->options.allow_degraded; // it carries on without the device
+    device_extension* Vcb = hold_mounted_volume(vde); // NULL if it's already gone
+    bool degraded = Vcb && Vcb->options.allow_degraded; // if true, carries on without the device
 
     if (vc->notification_entry) {
         if (fIoUnregisterPlugPlayNotificationEx)
@@ -657,9 +660,9 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
             IoUnregisterPlugPlayNotification(vc->notification_entry);
     }
 
-    // The disk is going: the mounted volume mustn't keep a pointer to its device, which is freed once
-    // our reference (vc->fileobj, released below) is gone. Mark it missing, as a degraded mount does,
-    // and before pnp_surprise_removal, which may uninit the volume.
+    // The disk is going away, so the mounted volume can't keep a pointer to its device, which might be freed
+    // when we drop our reference below (vc->fileobj). Mark the device as missing, as for a degraded mount. Do
+    // this before pnp_surprise_removal, as that might free the volume.
     if (Vcb && !skip_dev) {
         LIST_ENTRY* le;
 
@@ -690,7 +693,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         Vcb = NULL;
     }
 
-    // a volume that carries on without the device is no longer locked for its removal
+    // the volume is carrying on without the device, so it no longer has to be locked for the removal
     if (vc->locked_for_removal && Vcb) {
         do_unlock_volume(Vcb);
         vc->locked_for_removal = false;
@@ -766,12 +769,12 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         if (vde->open_count == 0)
             remove = true;
         else {
-            /* Somebody still has the volume device open, and vol_close frees the rest after the last close.
-             * But the device goes now, and with it its name, made from the file system's UUID: else, should
-             * the file system come back before that close, its new volume device can't be created
-             * (STATUS_OBJECT_NAME_COLLISION in AddDevice) and it never appears. The device extension stays
-             * valid until the last file object on the device is closed. Under child_lock, which vol_close
-             * holds while it counts the last close. */
+            // Somebody still has the volume device open, so vol_close will free the rest after the last
+            // close. But delete the device itself now, so that its name is freed, which is based on the
+            // filesystem's UUID. Otherwise, if the filesystem came back before that close, creating its new
+            // volume device in AddDevice would fail with STATUS_OBJECT_NAME_COLLISION and it would never
+            // appear. The device extension stays valid until the last file object is closed. This is
+            // protected by child_lock, which vol_close also holds when decrementing the count.
             vde->device_deleted = true;
             IoDeleteDevice(vde->device);
         }
@@ -799,11 +802,11 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         release_volume(Vcb);
 }
 
-/* A PDO whose volume device was never made - the bus's enumeration that should have reported it, or
- * AddDevice, failed for want of memory - has no volume device to remove a departing child. The child goes
- * here, and the PDO with its last one: else the next arrival of the device is taken for a duplicate
- * (add_volume_device), and the file system can't be mounted again before a reboot, while its device
- * stays without its drive letter (drive_letter_callback2). Returns true if devpath was one of its children. */
+// Removes a child from a PDO which never got a volume device, because either the bus enumeration that should
+// have reported it or AddDevice failed, from lack of memory. The PDO is removed along with its last child.
+// Otherwise add_volume_device would treat the device as a duplicate when it came back, the filesystem
+// couldn't be mounted again until a reboot, and the device wouldn't get its drive letter back (see
+// drive_letter_callback2). Returns true if devpath was one of its children.
 static bool remove_child_of_bare_pdo(_In_ pdo_device_extension* pdode, _In_ PUNICODE_STRING devpath) {
     LIST_ENTRY* le;
     volume_child* vc = NULL;
@@ -858,7 +861,7 @@ static bool remove_child_of_bare_pdo(_In_ pdo_device_extension* pdode, _In_ PUNI
     ExReleaseResourceLite(&pdode->child_lock);
 
     if (remove_pdo) {
-        if (pdode->reported) { // PnP knows it: it sends it IRP_MN_REMOVE_DEVICE once the bus no longer reports it, and pdo_pnp deletes it
+        if (pdode->reported) { // PnP knows about this one. It will send IRP_MN_REMOVE_DEVICE once the bus stops reporting it, and pdo_pnp then deletes it.
             bus_device_extension* bde = busobj->DeviceExtension;
 
             IoInvalidateDeviceRelations(bde->buspdo, BusRelations);
@@ -892,10 +895,9 @@ bool should_ignore_volume_arrival(_In_ PDEVICE_OBJECT devobj) {
     if (!shi.MediaRemovable && !shi.DeviceHotplug)
         return false;
 
-    // Windows mounts a file system by itself only on a volume that the mount manager knows. A
-    // partition of a type that Windows doesn't know (MBR 0x83, GPT "Linux filesystem", as Linux's
-    // tools make them) is a hidden volume: nothing ever mounts on it, so it needs a volume of our
-    // own, as on fixed disks.
+    // Windows only mounts filesystems automatically on volumes known to the mount manager. If it doesn't
+    // recognize the partition type, such as MBR 0x83 or GPT "Linux filesystem", the volume is hidden and
+    // nothing is ever mounted on it. So create a volume device of our own, as for fixed disks.
     Status = get_device_pnp_name(devobj, &pnp_name, &guid);
     if (NT_SUCCESS(Status)) {
         bool hidden = RtlCompareMemory(guid, &GUID_DEVINTERFACE_HIDDEN_VOLUME, sizeof(GUID)) == sizeof(GUID);
@@ -1138,9 +1140,9 @@ static bool try_enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
     return true;
 }
 
-/* The notification comes once: dropped for want of memory, a removal left the volume child with its
- * file object on the device for good, which kept the device, and its driver, until a restart. So
- * memory is waited for a while (we're called at PASSIVE_LEVEL, in a system thread of PnP's). */
+// We only get notified once. If we lost a removal because we were out of memory, the volume child would keep
+// its file object, and so the device and its driver, until a restart. So retry the allocation for a while.
+// This is fine as we're called at PASSIVE_LEVEL in one of PnP's system threads.
 static void enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
     for (unsigned int tries = 0; !try_enqueue_pnp_callback(name, func); tries++) {
         LARGE_INTEGER delay;
@@ -1252,7 +1254,7 @@ static void mountmgr_process_drive(PDEVICE_OBJECT mountmgr, PUNICODE_STRING devi
         if (!NT_SUCCESS(Status))
             ERR("remove_drive_letter returned %08lx\n", Status);
         else {
-            // the locks were released: the disk may have gone in the meantime, and vc2 with it
+            // we released the locks, so the disk and vc2 might be gone by now
             ExAcquireResourceSharedLite(&pdo_list_lock, true);
 
             for (le = pdo_list.Flink; le != &pdo_list; le = le->Flink) {

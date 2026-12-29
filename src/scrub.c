@@ -29,7 +29,7 @@ typedef struct {
     IO_STATUS_BLOCK iosb;
     uint8_t* buf;
     bool csum_error;
-    bool read_error; // part of buf couldn't be read, and is zeros
+    bool read_error; // part of buf couldn't be read, and is zeroed
     void* bad_csums;
 } scrub_context_stripe;
 
@@ -39,11 +39,11 @@ typedef struct _scrub_context {
     LONG stripes_left;
 } scrub_context;
 
-// A part of a stripe, with data that has no checksums, that couldn't be read
+// Part of a stripe that couldn't be read, containing data without checksums.
 typedef struct {
     LIST_ENTRY list_entry;
     uint16_t stripe;
-    uint64_t start; // in the stripe
+    uint64_t start; // within the stripe
     uint32_t length;
 } unread_part;
 
@@ -662,7 +662,7 @@ static void log_error(device_extension* Vcb, uint64_t addr, uint64_t devid, bool
     }
 }
 
-// Whether a read failed because the disk isn't there, rather than for a bad sector.
+// Whether a read failed because the disk is missing, as opposed to a bad sector.
 static bool is_disk_gone(NTSTATUS Status) {
     switch (Status) {
         case STATUS_NO_SUCH_DEVICE:
@@ -677,8 +677,8 @@ static bool is_disk_gone(NTSTATUS Status) {
     }
 }
 
-/* A disk fails a whole read for one bad sector. This reads it again, sector by sector: what can't be read becomes
- * zeros, and its bit is set in bad (if given). Returns how many sectors that was. */
+// One bad sector makes a whole read fail, so read it again sector by sector. Sectors that can't be read are
+// zeroed, and if bad is given their bits get set. Returns the number of these sectors.
 static ULONG reread_sectors(device_extension* Vcb, device* dev, uint64_t address, uint8_t* buf, uint32_t length, RTL_BITMAP* bad) {
     ULONG num_bad = 0;
 
@@ -706,7 +706,7 @@ static NTSTATUS __stdcall scrub_read_completion(PDEVICE_OBJECT DeviceObject, PIR
 
     UNUSED(DeviceObject);
 
-    stripe->iosb = Irp->IoStatus; // first: the last one to count down lets the stripes be freed
+    stripe->iosb = Irp->IoStatus; // do this first, as the stripes can be freed after the last one decrements the count
 
     if (InterlockedDecrement(&context->stripes_left) == 0)
         KeSetEvent(&context->Event, 0, false);
@@ -714,7 +714,7 @@ static NTSTATUS __stdcall scrub_read_completion(PDEVICE_OBJECT DeviceObject, PIR
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-// Writes the part of a stripe's buffer that has been repaired.
+// Writes the repaired part of a stripe's buffer to disk.
 static NTSTATUS write_repaired(device_extension* Vcb, chunk* c, ULONG i, scrub_context_stripe* stripe, uint32_t off, uint32_t length) {
     NTSTATUS Status;
 
@@ -903,8 +903,8 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
             return STATUS_SUCCESS;
         }
 
-        // If there are csum errors on all stripes, check sector by sector. Only what has been repaired is written: what
-        // can't be read now may be readable another time.
+        // If there are checksum errors on all stripes, check sector by sector. Only write what has been
+        // repaired, as what we can't read now might be readable another time.
 
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
             if (c->devices[i]->devobj) {
@@ -983,7 +983,7 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
     }
 
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
-        if (c->devices[i]->devobj && context->stripes[i].csum_error) { // (only these have bad_csums)
+        if (c->devices[i]->devobj && context->stripes[i].csum_error) { // only these have bad_csums
             ULONG j;
 
             if (csum) {
@@ -1441,8 +1441,8 @@ end:
     return Status;
 }
 
-// With unread given it's data without checksums, of which only what can't be read is known to be bad: that's added to the
-// list, for repair_unread.
+// If unread is given, this is data without checksums. We can then only tell that something is wrong if it
+// can't be read, in which case we add it to the list for repair_unread.
 static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64_t offset, uint32_t size, void* csum, LIST_ENTRY* unread) {
     ULONG i;
     scrub_context context;
@@ -1637,7 +1637,7 @@ static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64
 
     KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);
 
-    // a bad sector is damage like any other; without the disk there's nothing to scrub
+    // treat a bad sector like any other damage. If the disk is missing there's nothing to scrub.
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
         if (!NT_SUCCESS(context.stripes[i].iosb.Status)) {
             Status = context.stripes[i].iosb.Status;
@@ -1743,7 +1743,7 @@ static NTSTATUS scrub_data_extent(device_extension* Vcb, chunk* c, uint64_t offs
     return STATUS_SUCCESS;
 }
 
-// Whether an address is in a page file that's in use: Windows writes to those without any lock of ours.
+// Whether an address belongs to a pagefile in use. Windows writes to these without taking any of our locks.
 static bool is_in_page_file(device_extension* Vcb, uint64_t addr) {
     bool found = false;
 
@@ -1771,12 +1771,13 @@ static bool is_in_page_file(device_extension* Vcb, uint64_t addr) {
     return found;
 }
 
-/* Writes what couldn't be read of data without checksums again, from another copy that can be read. Such data is written to in
- * place: a sector is written with tree_lock held exclusively, so that nobody writes between our reading a copy and writing it.
- * A failing disk may take seconds to say that it can't read a sector: that is waited for with the lock held shared. */
+// Rewrites unreadable data without checksums using another copy. This sort of data is written in place, so we
+// hold tree_lock exclusively for each sector, to stop anybody writing to it between reading the copy and
+// writing it out. A failing disk might take seconds to report a read error, so for that we only hold the lock
+// shared.
 static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_ENTRY* unread) {
     ULONG sectorsize = Vcb->superblock.sectorsize;
-    uint16_t copies = 1; // stripes next to each other with the same data
+    uint16_t copies = 1; // number of adjacent stripes with the same data
     uint8_t* buf;
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -1879,9 +1880,9 @@ typedef struct {
     bool missing;
     RTL_BITMAP error;
     ULONG* errorarr;
-    RTL_BITMAP unread; // sectors of buf that couldn't be read, and are zeros
+    RTL_BITMAP unread; // sectors of buf that couldn't be read, and are zeroed
     ULONG* unreadarr;
-    RTL_BITMAP fixed; // sectors of buf to be written
+    RTL_BITMAP fixed; // sectors of buf to write
     ULONG* fixedarr;
 } scrub_context_raid56_stripe;
 
@@ -1905,7 +1906,7 @@ static NTSTATUS __stdcall scrub_read_completion_raid56(PDEVICE_OBJECT DeviceObje
 
     UNUSED(DeviceObject);
 
-    stripe->iosb = Irp->IoStatus; // first: the last one to count down lets the stripes be freed
+    stripe->iosb = Irp->IoStatus; // do this first, as the stripes can be freed after the last one decrements the count
 
     if (InterlockedDecrement(&context->stripes_left) == 0)
         KeSetEvent(&context->Event, 0, false);
@@ -2025,7 +2026,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
                     lost = true;
             }
 
-            // The parity covers free space too: what's missing there has to be rebuilt along with the rest.
+            // Parity covers free space as well, so if that's missing we have to reconstruct it too.
             if (lost) {
                 bad_stripe = stripe;
                 bad_off = off;
@@ -2092,7 +2093,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
 
                 get_sector_csum(Vcb, &context->parity_scratch[i << Vcb->sector_shift], hash);
 
-                // (without a checksum, it's here because it couldn't be read)
+                // if there's no checksum, we're here because it couldn't be read
                 if (RtlCheckBit(&context->has_csum, bad_off) ?
                     RtlCompareMemory(hash, (uint8_t*)context->csum + (Vcb->csum_size * bad_off), Vcb->csum_size) == Vcb->csum_size :
                     !RtlCheckBit(&context->unknown, bad_off) && !RtlCheckBit(&context->stripes[parity].unread, stripeoff + i)) {
@@ -2125,7 +2126,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
             }
         }
 
-        // A tree node has been dealt with as a whole, repaired or not, and so has its parity.
+        // Tree nodes are handled as a whole, including their parity, whether or not we could repair them.
         if (bad_node)
             i += node_sectors - 1;
     }
@@ -2270,7 +2271,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                     lost = true;
             }
 
-            // The parity covers free space too: what's missing there has to be rebuilt along with the rest.
+            // Parity covers free space as well, so if that's missing we have to reconstruct it too.
             if (lost) {
                 if (num_errors == 0) {
                     bad_stripe1 = stripe;
@@ -2289,7 +2290,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             stripe = (stripe + 1) % c->chunk_item->num_stripes;
         }
 
-        // A tree node is rebuilt as a whole, and free space beside it may be unreadable further on.
+        // Tree nodes are reconstructed as a whole. Later sectors might include unreadable free space.
         if (bad_node && num_errors == 1) {
             stripe = (parity1 + 2) % c->chunk_item->num_stripes;
             off = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 2)) + i;
@@ -2475,7 +2476,8 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                 bool has_csum = RtlCheckBit(&context->has_csum, bad_off1);
                 bool good1 = false, good2 = false;
 
-                // Without a checksum, the sector is here because it couldn't be read or its disk is missing.
+                // If there's no checksum, we're here because the sector couldn't be read or its disk is
+                // missing.
                 if (c->devices[parity1]->devobj) {
                     if (has_csum)
                         good1 = check_sector_csum(Vcb, &context->parity_scratch[i << Vcb->sector_shift], (uint8_t*)context->csum + (bad_off1 * Vcb->csum_size));
@@ -2492,7 +2494,8 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
 
                 if (!has_csum && good1 && good2 &&
                     RtlCompareMemory(&context->parity_scratch[i << Vcb->sector_shift], scratch, Vcb->superblock.sectorsize) != Vcb->superblock.sectorsize) {
-                    // The parities disagree. It can't be told which is right, but for free space it's enough that they agree again.
+                    // The two parities disagree. We can't tell which one is right, but as this is free space
+                    // they only have to match again.
                     good1 = false;
 
                     if (RtlCheckBit(&context->alloc, bad_off1))
@@ -2569,7 +2572,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             }
 
             ExFreePool(scratch);
-        } else if (num_errors == 2 && c->devices[parity1]->devobj && c->devices[parity2]->devobj) { // (a missing disk's data is one of the errors)
+        } else if (num_errors == 2 && c->devices[parity1]->devobj && c->devices[parity2]->devobj) { // one of the errors is the missing disk's data
             uint16_t x = 0, y = 0, k;
             uint64_t addr;
             uint32_t len = (RtlCheckBit(&context->is_tree, bad_off1) || RtlCheckBit(&context->is_tree, bad_off2)) ? Vcb->superblock.nodesize : Vcb->superblock.sectorsize;
@@ -2664,7 +2667,8 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                     parities_read && !RtlCheckBit(&context->unknown, bad_off1)) {
                     bool is_alloc = RtlCheckBit(&context->alloc, bad_off1);
 
-                    // Free space beside a tree node is rebuilt with it, but only what couldn't be read: it may hold new data already.
+                    // Free space next to a tree node gets reconstructed along with it. Only do this for
+                    // sectors that couldn't be read, as the others might already contain new data.
                     for (j = 0; j < (is_alloc ? 1 : len_sectors); j++) {
                         if (is_alloc || RtlCheckBit(&context->stripes[bad_stripe1].unread, stripeoff + i + j)) {
                             RtlCopyMemory(&context->stripes[bad_stripe1].buf[(num * c->chunk_item->stripe_len) + ((i + j) << Vcb->sector_shift)],
@@ -2701,7 +2705,8 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                     parities_read && !RtlCheckBit(&context->unknown, bad_off2)) {
                     bool is_alloc = RtlCheckBit(&context->alloc, bad_off2);
 
-                    // Free space beside a tree node is rebuilt with it, but only what couldn't be read: it may hold new data already.
+                    // Free space next to a tree node gets reconstructed along with it. Only do this for
+                    // sectors that couldn't be read, as the others might already contain new data.
                     for (j = 0; j < (is_alloc ? 1 : len_sectors); j++) {
                         if (is_alloc || RtlCheckBit(&context->stripes[bad_stripe2].unread, stripeoff + i + j)) {
                             RtlCopyMemory(&context->stripes[bad_stripe2].buf[(num * c->chunk_item->stripe_len) + ((i + j) << Vcb->sector_shift)],
@@ -2735,7 +2740,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             }
         }
 
-        // A tree node has been dealt with as a whole, repaired or not, and so has its parity.
+        // Tree nodes are handled as a whole, including their parity, whether or not we could repair them.
         if (bad_node)
             i += node_sectors - 1;
     }
@@ -2804,7 +2809,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    // in a metadata chunk it stays empty, but it's asked for the free space there
+    // for metadata chunks this stays empty, but it still gets checked for free space
     RtlInitializeBitMap(&context.has_csum, csumarr, num_sectors);
     RtlClearAllBits(&context.has_csum);
 
@@ -2896,7 +2901,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
                     searchkey.type = BTRFS_EXTENT_CSUM_KEY;
                     searchkey.offset = extent_start;
 
-                    Vcb->tree_load_failed = false; // (whoever else reads a tree meanwhile may set it: that does no harm)
+                    Vcb->tree_load_failed = false; // somebody else reading a tree might set this as well, which is harmless
 
                     Status = find_item(Vcb, Vcb->checksum_root, &tp2, &searchkey, false, NULL);
                     b2 = NT_SUCCESS(Status);
@@ -2905,7 +2910,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
                         traverse_ptr next_tp2;
 
                         if (tp2.item->key.type == BTRFS_EXTENT_CSUM_KEY) {
-                            // An item covers neighbouring extents too, so it can begin before this one.
+                            // Items also cover neighbouring extents, so this one might begin before ours.
                             uint64_t csum_start = max(extent_start, tp2.item->key.offset);
                             uint64_t csum_end = min(extent_end, tp2.item->key.offset + ((uint64_t)(tp2.item->size / Vcb->csum_size) << Vcb->sector_shift));
 
@@ -2927,7 +2932,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
                             tp2 = next_tp2;
                     }
 
-                    // It isn't known then whether the data or its parity is right.
+                    // Without these we can't tell whether the data or its parity is correct.
                     if ((!NT_SUCCESS(Status) && Status != STATUS_NOT_FOUND) || Vcb->tree_load_failed) {
                         ERR("couldn't load all checksums of the extent at %I64x\n", tp.item->key.objectid);
                         RtlSetBits(&context.unknown, (ULONG)((extent_start - run_start) >> Vcb->sector_shift), (ULONG)((extent_end - extent_start) >> Vcb->sector_shift));
@@ -3094,7 +3099,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);
         }
 
-        // a bad sector is damage like any other; without the disk there's nothing to scrub
+        // treat a bad sector like any other damage. If the disk is missing there's nothing to scrub.
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
             if (!context.stripes[i].missing && !NT_SUCCESS(context.stripes[i].iosb.Status)) {
                 Status = context.stripes[i].iosb.Status;
@@ -3137,7 +3142,7 @@ end4:
             }
         }
 
-        if (!NT_SUCCESS(Status)) // then the buffers aren't what should be on the disks
+        if (!NT_SUCCESS(Status)) // in this case the buffers aren't what should be on disk
             break;
 
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
@@ -3518,7 +3523,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
 end:
     ExReleaseResourceLite(&Vcb->tree_lock);
 
-    if (NT_SUCCESS(Status) && !IsListEmpty(&unread)) // (the chunk isn't dropped while its list_entry_balance is set)
+    if (NT_SUCCESS(Status) && !IsListEmpty(&unread)) // the chunk can't be dropped while its list_entry_balance is set
         Status = repair_unread(Vcb, c, type, &unread);
 
     while (!IsListEmpty(&unread)) {
@@ -3655,7 +3660,7 @@ NTSTATUS start_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode) {
     if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), processor_mode))
         return STATUS_PRIVILEGE_NOT_HELD;
 
-    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true); // (see start_balance_thread)
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true); // see start_balance_thread
 
     if (Vcb->removing || Vcb->locked) {
         WARN("cannot start scrub while locked or dismounted\n");
@@ -3680,7 +3685,7 @@ NTSTATUS start_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode) {
         goto end;
     }
 
-    // the last one has gone, but may be about to say so
+    // the last scrub is over, but its thread might not quite have finished
     KeWaitForSingleObject(&Vcb->scrub.finished, Executive, KernelMode, false, NULL);
 
     Vcb->scrub.stopping = false;
@@ -3689,9 +3694,10 @@ NTSTATUS start_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode) {
     KeInitializeEvent(&Vcb->scrub.event, NotificationEvent, !Vcb->scrub.paused);
     KeClearEvent(&Vcb->scrub.finished);
 
-    // query_scrub says "running" only while chunks are left, and the thread counts them only after
-    // it has written out what is pending: until then a query would find the scrub stopped already,
-    // and return what the last one found. One chunk left until the thread has counted them.
+    // query_scrub only says "running" if there are chunks left, and the thread doesn't count these until it
+    // has written out what's pending. Until then, a query would have reported the scrub as already stopped,
+    // with the results of the previous one. So say that there's one chunk left until the thread has counted
+    // them.
     ExAcquireResourceExclusiveLite(&Vcb->scrub.stats_lock, true);
     Vcb->scrub.chunks_left = 1;
     ExReleaseResourceLite(&Vcb->scrub.stats_lock);

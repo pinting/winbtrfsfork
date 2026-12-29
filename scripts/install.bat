@@ -53,7 +53,7 @@ shift
 goto next_arg
 :args_done
 
-rem whose files: the user that runs this, not the one that UAC may ask for
+rem the SID of the user running this, which isn't always the user that approves the UAC prompt
 if not defined USER_SID for /f %%S in ('powershell -NoProfile -Command "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"') do set "USER_SID=%%S"
 if not defined USER_SID (
     echo Error: no SID for the current user.
@@ -74,7 +74,7 @@ if errorlevel 1 (
 
 call :install
 set "RC=%errorlevel%"
-rem the window that UAC opened closes at the end
+rem otherwise the window opened by UAC would close at the end
 if defined ELEVATED pause
 exit /b %RC%
 
@@ -91,7 +91,8 @@ for %%F in (%SETUP_FILES% btrfs.exe uninstall.bat) do (
     )
 )
 
-rem uninstalled, but still running: what is installed now would go with the old service
+rem The driver has been uninstalled but is still running. Without this, the new files would be
+rem removed along with the old service.
 sc config btrfs start= system >nul 2>&1
 if errorlevel 1072 if not errorlevel 1073 (
     echo Error: WinBtrfs was uninstalled, but is only removed at the next restart.
@@ -99,7 +100,7 @@ if errorlevel 1072 if not errorlevel 1073 (
     exit /b 1
 )
 
-rem what Enter means: what is set already
+rem defaults, used if the user presses Enter
 set "DEFAULT_UID=1000"
 set /a "DEFAULT_FILE_MODE=0644, DEFAULT_DIR_MODE=0755"
 set "DEFAULT_REMOVABLE=0"
@@ -108,7 +109,8 @@ call :reg_dword DEFAULT_UID "%SERVICE%\Mappings" %USER_SID%
 call :reg_dword DEFAULT_FILE_MODE "%SERVICE%" DefaultFileMode
 call :reg_dword DEFAULT_DIR_MODE "%SERVICE%" DefaultDirMode
 call :reg_dword DEFAULT_REMOVABLE "%SERVICE%" AllowRemovable
-rem (-1, which the driver sets itself: the permissions of the folder it is created in)
+rem -1 means that new files inherit their permissions from the parent directory. This is the
+rem driver's default.
 if %DEFAULT_FILE_MODE% LSS 0 set /a "DEFAULT_FILE_MODE=0644"
 if %DEFAULT_DIR_MODE% LSS 0 set /a "DEFAULT_DIR_MODE=0755"
 call :ask_uid %DEFAULT_UID% btrfs || exit /b 1
@@ -127,15 +129,15 @@ call :install_driver
 set "RC=%errorlevel%"
 call :remove_dir "%SETUP_DIR%" %SETUP_FILES% btrfs-setup.inf btrfs.cat
 if not "%RC%"=="0" exit /b %RC%
-rem where it was installed before
+rem earlier versions were installed here
 call :remove_dir "%SystemDrive%\opt\winbtrfs\amd64" btrfs.sys shellbtrfs.dll ubtrfs.dll mkbtrfs.exe
 call :remove_dir "%SystemDrive%\opt\winbtrfs" btrfs.inf btrfs-vol.inf btrfs.cat uninstall.bat
 
-rem the user, and Administrators, who own what elevated programs create
+rem the user, and Administrators, as they own whatever elevated programs create
 for %%K in (Mappings GroupMappings) do for %%S in (%USER_SID% S-1-5-32-544) do (
     reg add "%SERVICE%\%%K" /v %%S /t REG_DWORD /d %LINUX_UID% /f >nul || exit /b 1
 )
-rem (WinBtrfs' own default, Users are group 100, which it adds only if there is no GroupMappings)
+rem This is the driver's default for Users, but it only adds it if GroupMappings doesn't exist.
 reg add "%SERVICE%\GroupMappings" /v S-1-5-32-545 /t REG_DWORD /d 100 /f >nul || exit /b 1
 
 reg add "%SERVICE%" /v DefaultFileMode /t REG_DWORD /d %FILE_MODE% /f >nul || exit /b 1
@@ -156,7 +158,8 @@ echo WinBtrfs installation complete. Restart Windows to start the driver.
 echo Uninstaller saved to %INSTALL_DIR%\uninstall-winbtrfs.bat
 exit /b 0
 
-rem Windows must not go on with what it remembers of a volume that Linux has changed meanwhile (src\power.c).
+rem After hibernation, Windows would carry on with outdated data if Linux had changed the volume in
+rem the meantime. See src\power.c.
 :check_hibernation
 reg query "HKLM\SYSTEM\CurrentControlSet\Control\Power" /v HibernateEnabled 2>nul | findstr /C:"0x1" >nul
 if not errorlevel 1 (
@@ -165,13 +168,14 @@ if not errorlevel 1 (
 )
 exit /b 0
 
-rem Puts the driver and its tools into Windows, from a folder that only administrators can write to.
+rem Installs the driver and its tools, from a directory that only administrators can write to.
 :install_driver
 if not exist "%SETUP_DIR%" mkdir "%SETUP_DIR%"
 for %%F in (%SETUP_FILES%) do copy /Y "%SRC_DIR%%%F" "%SETUP_DIR%\%%F" >nul || exit /b 1
 
-rem Windows takes the volume devices' driver (btrfs-vol.inf) only with a catalog signed by somebody
-rem it trusts: a certificate made here, whose private key is deleted once the catalog is signed
+rem Windows only accepts the driver for the volume devices (btrfs-vol.inf) if its catalog is signed
+rem by a trusted certificate. Create one here, and delete its private key once the catalog has been
+rem signed.
 echo Signing the driver package...
 powershell -NoProfile -Command ^
     "$ErrorActionPreference = 'Stop'; $dir = $env:SETUP_DIR; $subject = 'CN=WinBtrfs on ' + $env:COMPUTERNAME;" ^
@@ -190,16 +194,19 @@ if errorlevel 1 (
 )
 
 echo Installing WinBtrfs driver via INF...
-rem left over from uninstall.bat if no administrator has logged on since: it would remove the device at the next logon
+rem This is left over from uninstall.bat if no administrator has logged on since. It would remove
+rem the device at the next logon.
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v WinBtrfs /f >nul 2>&1
 pnputil /add-driver "%SETUP_DIR%\btrfs-vol.inf" >nul
 if errorlevel 1 (
     echo Error: Windows refused btrfs-vol.inf.
     exit /b 1
 )
-rem as a device driver's, the INF would have Windows ask for a restart right here: it needn't be one
+rem Remove these lines, as otherwise Windows would treat this as a device driver and ask for a
+rem restart.
 findstr /V /B "Class CatalogFile" "%SETUP_DIR%\btrfs.inf" > "%SETUP_DIR%\btrfs-setup.inf" || exit /b 1
-rem (no quotes around the path: with them InstallHinfSection does nothing, and says so nowhere)
+rem Don't put quotes around the path. InstallHinfSection would then do nothing, without giving an
+rem error.
 rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 128 %SETUP_DIR%\btrfs-setup.inf
 
 sc query btrfs >nul 2>&1
@@ -215,7 +222,7 @@ for %%F in (drivers\btrfs.sys shellbtrfs.dll ubtrfs.dll mkbtrfs.exe) do (
 )
 exit /b 0
 
-rem Removes the folder %1 with the files that are named after it, unless something else is in it.
+rem Removes the directory %1 along with the files listed after it, unless it contains anything else.
 :remove_dir
 set "OLD_DIR=%~1"
 if not exist "%OLD_DIR%" exit /b 0
@@ -228,7 +235,7 @@ if not "%~1"=="" (
 rmdir "%OLD_DIR%" >nul 2>&1
 exit /b 0
 
-rem Asks for LINUX_UID; %1 is what Enter means.
+rem Asks for LINUX_UID. %1 is the default.
 :ask_uid
 if not defined LINUX_UID (
     echo Files created on %~2 will belong to a Linux user, with permissions as on Linux.
@@ -243,7 +250,7 @@ if errorlevel 1 (
 )
 exit /b 0
 
-rem Asks for %1, the permissions of new %3, in octal as chmod takes them; %2 is what Enter means.
+rem Asks for %1, the permissions for new %3, in octal as for chmod. %2 is the default.
 :ask_mode
 set /a "MODE=((%~2>>6)&7)*100+((%~2>>3)&7)*10+(%~2&7)"
 set "MODE=00%MODE%"
@@ -260,7 +267,7 @@ if errorlevel 1 (
 )
 exit /b 0
 
-rem Sets ALLOW_REMOVABLE to 1 or 0; %1 is what Enter means.
+rem Asks whether to set ALLOW_REMOVABLE to 1 or 0. %1 is the default.
 :ask_removable
 if defined ALLOW_REMOVABLE exit /b 0
 set "ALLOW_REMOVABLE=%~1"
@@ -273,15 +280,15 @@ set ANSWER | findstr /I /R /X /C:"ANSWER=y" /C:"ANSWER=yes" >nul && set "ALLOW_R
 set ANSWER | findstr /I /R /X /C:"ANSWER=n" /C:"ANSWER=no" >nul && set "ALLOW_REMOVABLE=0"
 exit /b 0
 
-rem Sets %1 to the number %3 of the registry key %2, if there is one.
+rem Sets %1 to the DWORD value %3 of the registry key %2, if it exists.
 :reg_dword
 for /f "tokens=3" %%V in ('reg query "%~2" /v "%~3" 2^>nul ^| findstr /C:"REG_DWORD"') do set /a "%~1=%%V"
 exit /b 0
 
-rem Only administrators may change what is in %1, which elevated programs use (the driver
-rem package it signs and installs, the uninstaller): a folder made in C:\ lets every user write
-rem in it, and rename it with its parent. Its parent keeps what it gives its other folders, but
-rem not the right to rename them.
+rem Allows only administrators to change the contents of %1. Elevated programs use the driver
+rem package and the uninstaller in there. By default every user can write to a directory created in
+rem C:\, or rename its parent. The parent keeps the permissions that it passes on to other
+rem directories, but users lose the right to rename them.
 :lock_dir
 for %%P in ("%~1\..") do set "LOCK_PARENT=%%~fP"
 set "LOCK_DIR=%~1"
@@ -297,17 +304,17 @@ icacls "%LOCK_PARENT%" /setowner *S-1-5-32-544 /Q >nul || exit /b 1
 icacls "%LOCK_PARENT%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX *S-1-5-11:(OI)(CI)(IO)M *S-1-3-0:(OI)(CI)(IO)F /Q >nul || exit /b 1
 icacls "%LOCK_DIR%" /setowner *S-1-5-32-544 /T /C /Q >nul || exit /b 1
 icacls "%LOCK_DIR%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q >nul || exit /b 1
-rem what is in it takes the folder's rights only (an empty folder: nothing to do)
+rem make everything in it inherit these permissions, this fails harmlessly if it's empty
 icacls "%LOCK_DIR%\*" /reset /T /C /Q >nul 2>&1
 exit /b 0
 
-rem Sets RESTART if Windows isn't running with test signing yet.
+rem Sets RESTART if test signing isn't active yet.
 :test_signing
 set "RESTART="
 reg query "HKLM\SYSTEM\CurrentControlSet\Control" /v SystemStartOptions 2>nul | findstr /I /C:"TESTSIGNING" >nul
 if errorlevel 1 set "RESTART=1"
 if defined RESTART (
-    rem (0: protection is on; -1, which "if errorlevel" takes for success, that it is off)
+    rem 0 means that protection is on, and -1 that it's off. "if errorlevel" treats -1 as success.
     manage-bde -status %SystemDrive% -protectionaserrorlevel >nul 2>&1 && (
         echo Error: BitLocker protects %SystemDrive% and would ask for its recovery key after this change.
         echo Suspend it until the next restart, then run install.bat again:

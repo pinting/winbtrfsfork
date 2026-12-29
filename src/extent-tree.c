@@ -28,10 +28,11 @@ uint64_t get_extent_data_ref_hash2(uint64_t root, uint64_t objid, uint64_t offse
     return ((uint64_t)high_crc << 31) ^ (uint64_t)low_crc;
 }
 
-/* A file's reference to an extent that doesn't fit into the extent's item has one of its own, whose key is a hash. Another
- * reference to the same extent can have the same hash, among the thousands that deduplication makes: that one has the next
- * offset that was free, as Linux does it. So it's what is in the item that says whose it is. If there is none for this
- * reference, *place is the offset for a new one. */
+// Looks for a file's reference to an extent. If this doesn't fit into the extent item it has an item of its
+// own, with a hash as the key. After heavy deduplication an extent can have thousands of references, and some
+// of them might have the same hash. In this case Linux and we use the next free offset, so we have to look
+// inside each item to see which reference it is. If this one doesn't exist, *place is set to the offset to
+// use for a new item.
 #define MAX_SAME_HASH 64
 
 static NTSTATUS find_data_ref(device_extension* Vcb, uint64_t address, uint64_t root, uint64_t inode, uint64_t offset,
@@ -57,7 +58,7 @@ static NTSTATUS find_data_ref(device_extension* Vcb, uint64_t address, uint64_t 
         const struct btrfs_key* key = &tp->item->key;
         bool end;
 
-        if (keycmp(tp->item->key, searchkey) != -1) { // (find_item gives the item before, if there is none)
+        if (keycmp(tp->item->key, searchkey) != -1) { // if there's no such item, find_item returns the one before
             struct btrfs_extent_data_ref* edr = (struct btrfs_extent_data_ref*)tp->item->data;
 
             if (key->objectid != address || key->type != BTRFS_EXTENT_DATA_REF_KEY || key->offset - hash >= MAX_SAME_HASH)
@@ -87,7 +88,7 @@ static NTSTATUS find_data_ref(device_extension* Vcb, uint64_t address, uint64_t 
     }
 }
 
-// Adds an item for a reference that has none yet (see find_data_ref). It takes edr over if it succeeds.
+// Adds an item for a new reference (see find_data_ref). On success this takes ownership of edr.
 NTSTATUS insert_data_ref(device_extension* Vcb, uint64_t address, struct btrfs_extent_data_ref* edr, PIRP Irp) {
     traverse_ptr tp;
     uint64_t place;
@@ -2608,8 +2609,8 @@ NTSTATUS decrease_extent_refcount_shared_block(device_extension* Vcb, uint64_t a
     return STATUS_SUCCESS;
 }
 
-/* How often something refers to an extent, 0 if it doesn't. What can't be read is an error, not 0: the count that a commit
- * writes is made from it. */
+// Returns the number of references to an extent, or 0 if there aren't any. If the item can't be read this
+// returns an error rather than 0, as commits calculate the new count from this.
 static NTSTATUS find_extent_data_refcount(device_extension* Vcb, uint64_t address, uint64_t size, uint64_t root, uint64_t objid,
                                           uint64_t offset, uint32_t* count, PIRP Irp) {
     NTSTATUS Status;
@@ -3002,8 +3003,9 @@ static __inline LIST_ENTRY* changed_index_slot(chunk* c, uint64_t address) {
     return &c->changed_index[(address >> 12) % CHANGED_INDEX_SIZE];
 }
 
-/* c->changed_extents_lock is held exclusively, or tree_lock is. Random writes make a hundred thousand of them between
- * two commits, each of which was looked for from the beginning of the list: now by address, once there are many. */
+// Called with either c->changed_extents_lock or tree_lock held exclusively. Random writes can create a
+// hundred thousand of these between commits, and searching the list for each one is slow, so index them by
+// address once there are many.
 void add_changed_extent(chunk* c, changed_extent* ce) {
     InsertTailList(&c->changed_extents, &ce->list_entry);
     c->num_changed_extents++;
@@ -3017,7 +3019,7 @@ void add_changed_extent(chunk* c, changed_extent* ce) {
         return;
 
     c->changed_index = alloc_patiently(PagedPool, sizeof(LIST_ENTRY) * CHANGED_INDEX_SIZE);
-    if (!c->changed_index) // then it's slower
+    if (!c->changed_index) // works without this, only slower
         return;
 
     for (unsigned int i = 0; i < CHANGED_INDEX_SIZE; i++) {
@@ -3031,7 +3033,7 @@ void add_changed_extent(chunk* c, changed_extent* ce) {
     }
 }
 
-// The caller frees it, or adds it to another chunk; its address mustn't change before.
+// The caller either frees this or adds it to another chunk. Don't change its address before calling this.
 void remove_changed_extent(chunk* c, changed_extent* ce) {
     RemoveEntryList(&ce->list_entry);
     c->num_changed_extents--;
@@ -3090,7 +3092,7 @@ changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t siz
     return ce;
 }
 
-// Keeps count of the space that the next commit frees, as it is no file's any more.
+// Keeps track of how much space the next commit will free.
 static void note_extent_count(device_extension* Vcb, uint64_t size, uint64_t before, uint64_t after) {
     if (before != 0 && after == 0)
         InterlockedExchangeAdd64(&Vcb->data_to_free, (LONG64)size);

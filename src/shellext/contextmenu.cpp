@@ -503,7 +503,7 @@ static uint64_t __inline sector_align(uint64_t n, uint64_t a) {
     return n;
 }
 
-// Whether path is the folder or lies in it: a copy of it that's made there would have itself to be copied.
+// Whether path is folder or is inside it, as copying a folder into itself would never finish.
 static bool is_in_folder(const wstring& path, const wstring& folder) {
     auto full = [](const wstring& p) {
         const WCHAR* s = p.empty() ? L"." : p.c_str();
@@ -940,7 +940,7 @@ void BtrfsContextMenu::reflink_copy(HWND hwnd, const WCHAR* fn, const WCHAR* dir
         FILE_DISPOSITION_INFO fdi;
 
         fdi.DeleteFile = true;
-        NtSetInformationFile(dest, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation); // (not a folder with files in it)
+        NtSetInformationFile(dest, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation); // fails if it's a folder that isn't empty
 
         throw;
     }
@@ -1617,14 +1617,14 @@ static void reflink_copy2(const wstring& srcfn, const wstring& destdir, const ws
         FILE_DISPOSITION_INFO fdi;
 
         fdi.DeleteFile = true;
-        NtSetInformationFile(dest, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation); // (not a folder with files in it)
+        NtSetInformationFile(dest, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation); // fails if it's a folder that isn't empty
 
         throw;
     }
 }
 
-// For btrfs.exe: clones a file, or a folder with all that's in it, as destdir (which ends with a backslash) + destname,
-// and says what went wrong.
+// Used by btrfs.exe. Clones a file, or a folder and its contents, to destdir + destname, and returns any
+// error. destdir has to end with a backslash.
 extern "C" BOOL CALLBACK ReflinkFileW(LPCWSTR source, LPCWSTR destdir, LPCWSTR destname, LPWSTR error, ULONG error_len) {
     try {
         reflink_copy2(source, destdir, destname);

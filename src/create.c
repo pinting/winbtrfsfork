@@ -31,7 +31,7 @@ extern tFsRtlCancellableWaitForSingleObject fFsRtlCancellableWaitForSingleObject
 
 static const WCHAR datastring[] = L"::$DATA";
 
-// Whether a stream's name ends in its type, in whatever case.
+// Whether a stream's name ends in :$DATA, ignoring case.
 bool ends_with_data_suffix(const UNICODE_STRING* name) {
     static const WCHAR suf[] = L":$DATA";
     const ULONG len = (sizeof(suf) / sizeof(WCHAR)) - 1;
@@ -101,9 +101,9 @@ static const GUID GUID_ECP_ATOMIC_CREATE = { 0x4720bd83, 0x52ac, 0x4104, { 0xa1,
 static const GUID GUID_ECP_QUERY_ON_CREATE = { 0x1aca62e9, 0xabb4, 0x4ff2, { 0xbb, 0x5c, 0x1c, 0x79, 0x02, 0x5e, 0x41, 0x7f } };
 static const GUID GUID_ECP_CREATE_REDIRECTION = { 0x188d6bd6, 0xa126, 0x4fa8, { 0xbd, 0xf2, 0x1c, 0xcd, 0xf8, 0x96, 0xf3, 0xe0 } };
 
-// an open that waits for the holder of an oplock, or that failed when it was the file's last
+// an open that is waiting for an oplock break, or that failed while being the last user of the file
 typedef struct {
-    file_ref* fileref;      // waited for (STATUS_PENDING), or to be deleted (else)
+    file_ref* fileref;      // if STATUS_PENDING the file we're waiting for, otherwise the file to delete
     NTSTATUS Status;
     KEVENT event;
 } open_context;
@@ -209,7 +209,7 @@ NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uin
     dir_child* dc;
     bool locked = false;
 
-    if (fcb->type != BTRFS_FT_DIR) // only folders have the lists that are searched here
+    if (fcb->type != BTRFS_FT_DIR) // only directories have the lists we search here
         return STATUS_OBJECT_PATH_NOT_FOUND;
 
     if (!case_sensitive) {
@@ -256,7 +256,8 @@ NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uin
         goto end;
     }
 
-    // (only now: Linux makes files with names that Windows doesn't allow, and an ID leads to them)
+    // Don't check this any earlier. Linux can create files with names that Windows doesn't allow, and these
+    // can still be opened by ID.
     Status = check_file_name_valid(filename, false, false);
 
     if (NT_SUCCESS(Status))
@@ -569,7 +570,7 @@ NTSTATUS load_dir_children(_Requires_lock_held_(_Curr_->tree_lock) device_extens
 
 cont:
         Status = advance_item(Vcb, &tp, &end, Irp);
-        if (!NT_SUCCESS(Status)) // names are missing: nobody may take the directory for complete
+        if (!NT_SUCCESS(Status)) // some names are missing, so don't let anybody think the directory is complete
             return Status;
 
         if (end)
@@ -651,7 +652,7 @@ static void free_hardlink(hardlink* hl) {
     ExFreePool(hl);
 }
 
-// adds one of the names of a file, as it is on the disk, to its list
+// reads one of a file's names from disk and adds it to its list
 static NTSTATUS load_hardlink(fcb* fcb, POOL_TYPE pooltype, uint64_t parent, uint64_t index, char* name, uint16_t len) {
     NTSTATUS Status;
     ULONG stringlen;
@@ -708,7 +709,8 @@ static NTSTATUS load_hardlink(fcb* fcb, POOL_TYPE pooltype, uint64_t parent, uin
     return STATUS_SUCCESS;
 }
 
-// The inode's fcb, if there is one: a deleted one only if there's no other. Under fcb_lock.
+// Returns the inode's fcb if there is one. Only returns a deleted one if there's no other. Called with
+// fcb_lock held.
 static fcb* find_open_fcb(root* subvol, uint64_t inode, uint32_t hash) {
     LIST_ENTRY* list = fcb_hash_list(subvol, hash);
     fcb* deleted_fcb = NULL;
@@ -791,8 +793,9 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
     if (tp.item->size > 0)
         RtlCopyMemory(&fcb->inode_item, tp.item->data, min(sizeof(struct btrfs_inode_item), tp.item->size));
 
-    // What it is is up to the inode: a folder's entry can be wrong, and who opens it by ID has none.
-    switch (fcb->inode_item.mode & __S_IFMT) { // (a number, not flags: the bits of one type are in others)
+    // The inode determines the type. The type in the directory entry can be wrong, and there isn't one when
+    // opening by ID.
+    switch (fcb->inode_item.mode & __S_IFMT) { // a number rather than flags, as the types share bits
         case __S_IFREG:
             fcb->type = BTRFS_FT_REG_FILE;
             break;
@@ -819,7 +822,7 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
                 fcb->type = BTRFS_FT_REG_FILE;
     }
 
-    // (an empty file can have extents: space that has been allocated beyond its end)
+    // an empty file can still have extents, if space was allocated past its end
     no_data = fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK;
 
     if (!no_data && fcb->inode_item.size > MAX_FILE_SIZE) {
@@ -832,7 +835,7 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
         bool end;
 
         Status = advance_item(Vcb, &tp, &end, Irp);
-        if (!NT_SUCCESS(Status)) { // the extents left out would be read as zeros
+        if (!NT_SUCCESS(Status)) { // any missing extents would be read as zeroes
             reap_fcb(fcb);
             return Status;
         }
@@ -1178,7 +1181,7 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
 
     acquire_fcb_lock_exclusive(Vcb);
 
-    if (subvol->fcbs_version != fcbs_version) { // somebody else may have opened it meanwhile
+    if (subvol->fcbs_version != fcbs_version) { // somebody else might have opened it in the meantime
         struct _fcb* fcb2 = find_open_fcb(subvol, inode, hash);
 
         if (fcb2) {
@@ -1262,7 +1265,7 @@ static NTSTATUS open_fcb_stream(_Requires_lock_held_(_Curr_->tree_lock) _Require
 
     fcb->subvol = parent->subvol;
     fcb->inode = parent->inode;
-    fcb->type = BTRFS_FT_REG_FILE; // it's data, whatever it belongs to: who asks whether something is a folder needn't know of streams
+    fcb->type = BTRFS_FT_REG_FILE; // Streams are always data, even those of a directory. This means that code checking for directories doesn't have to know about streams.
     fcb->ads = true;
     fcb->adshash = crc32;
     fcb->adsxattr = xattr;
@@ -1311,11 +1314,14 @@ static NTSTATUS open_fcb_stream(_Requires_lock_held_(_Curr_->tree_lock) _Require
     return STATUS_SUCCESS;
 }
 
-/* The stream's fileref, for whoever opens it by the file's name sf. It is the only one that the stream has, and hangs on the
- * name by which it was opened first. sf takes it over if nobody has the stream open, or if that name has been deleted: else
- * the stream would seem to be deleted by the file's other names, too. All names have the same fcb, and so the same
- * dir_children_lock, which has to be held exclusively, or shared with fileref_lock held exclusively. A name that has let go
- * of its stream is freed with tree_lock held exclusively only: others may look at it still. */
+// Returns the fileref of a stream being opened through the filename sf. A stream only has one fileref, whose
+// parent is the filename that it was first opened by. If nobody has the stream open or if that filename has
+// been deleted, change the parent to sf. Otherwise the stream would appear to have been deleted for the
+// file's other names as well.
+//
+// All of a file's names share an fcb, and so also dir_children_lock. This has to be held exclusively, or
+// shared with fileref_lock held exclusively. The old parent only gets freed with tree_lock held exclusively,
+// as others might still be looking at it.
 static file_ref* reference_stream_fileref(_In_ device_extension* Vcb, _In_ dir_child* dc, _In_ file_ref* sf) {
     file_ref* fr = dc->fileref;
     file_ref* old = fr->parent;
@@ -1403,7 +1409,7 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
         if (!case_sensitive)
             ExFreePool(name_uc.Buffer);
 
-        if (dc->fileref) { // (it stays as long as tree_lock is held)
+        if (dc->fileref) { // valid for as long as tree_lock is held
             if (locked)
                 ExAcquireResourceExclusiveLite(&sf->fcb->nonpaged->dir_children_lock, true);
 
@@ -1430,7 +1436,7 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
         for (le = list->Flink; le != list; le = le->Flink) {
             struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry_hash);
 
-            // (a deleted one that someone still has open isn't the one that has its name now)
+            // skip a deleted stream that's still open, as another one might have its name now
             if (fcb2->inode == fcb->inode && fcb2->ads && !fcb2->deleted && fcb2->adshash == fcb->adshash && fcb2->adsxattr.Length == fcb->adsxattr.Length &&
                 RtlCompareMemory(fcb2->adsxattr.Buffer, fcb->adsxattr.Buffer, fcb->adsxattr.Length) == fcb->adsxattr.Length) {
                 duff_fcb = fcb;
@@ -1537,7 +1543,7 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
 
             ExAcquireResourceExclusiveLite(&sf->fcb->nonpaged->dir_children_lock, true);
 
-            dc->type = fcb->type; // (see open_fcb)
+            dc->type = fcb->type; // see open_fcb
 
             if (!dc->fileref) {
                 sf2->parent = (struct _file_ref*)sf;
@@ -1566,7 +1572,8 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
     return STATUS_SUCCESS;
 }
 
-// Whether a create asks for the reparse point itself: then a name with a stream means the stream of the link's own file.
+// Whether a create wants the reparse point itself. If so, a stream name refers to a stream of the link rather
+// than of its target.
 static bool opens_reparse_point(PIRP Irp) {
     PIO_STACK_LOCATION IrpSp;
 
@@ -1894,8 +1901,9 @@ uint32_t inherit_mode(fcb* parfcb, bool is_dir) {
     return mode;
 }
 
-/* The permissions of what's created from Windows: those that the volume's options give (DefaultFileMode, DefaultDirMode),
- * or else the directory's, less the right to execute a file. As on Linux, the setgid bit goes on to subdirectories. */
+// Returns the mode for something created from Windows. This comes from the volume's options (DefaultFileMode,
+// DefaultDirMode) if set, or else from the parent directory, without the execute bits for files. As on Linux,
+// subdirectories inherit the setgid bit.
 uint32_t new_mode(fcb* parfcb, bool is_dir) {
     uint32_t mode = inherit_mode(parfcb, is_dir);
 
@@ -2132,9 +2140,9 @@ end:
     return Status;
 }
 
-// The access a newly created file or stream is opened with: what its creator asked for, the parent's
-// access check having allowed the create. MAXIMUM_ALLOWED asks for all of it - passed on as it is,
-// it left a handle without any access.
+// Returns the access granted when creating a file or stream. The access check on the parent has already
+// allowed the create, so this is whatever was asked for. MAXIMUM_ALLOWED has to be converted to full access,
+// as otherwise the handle wouldn't have any access at all.
 static ACCESS_MASK new_file_access(ACCESS_MASK desired) {
     if (desired & MAXIMUM_ALLOWED)
         return (desired & ~MAXIMUM_ALLOWED) | FILE_ALL_ACCESS;
@@ -2142,7 +2150,7 @@ static ACCESS_MASK new_file_access(ACCESS_MASK desired) {
     return desired;
 }
 
-// The creator has a new file open before anyone else can find it: the sharing is for it to say.
+// Sets the share access for a new file. Nobody else can have opened it yet, so this can't conflict.
 static void share_new_file(PIRP Irp, file_ref* fileref) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
@@ -2383,7 +2391,7 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 
     fileref->fcb = fcb;
 
-    // (if not to be opened, it's only made for a stream, and the size is meant for that one)
+    // if open is false the file is only being created for its stream, and the size is meant for that
     if (open && Irp->Overlay.AllocationSize.QuadPart > 0 && !write_fcb_compressed(fcb) && fcb->type != BTRFS_FT_DIR) {
         Status = extend_file(fcb, fileref, Irp->Overlay.AllocationSize.QuadPart, true, NULL, rollback);
 
@@ -2465,8 +2473,8 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     if (existing_fileref) {
         ExReleaseResourceLite(&parfileref->fcb->nonpaged->dir_children_lock);
 
-        /* Not left to our caller, who goes on with the other file, and forgets what we have done: the space allocated above
-         * stayed allocated for good. */
+        // Do the rollback here rather than leaving it to the caller, which carries on with the other file.
+        // Otherwise the space allocated above would never be freed.
         do_rollback(Vcb, rollback);
         reap_fileref(Vcb, fileref);
 
@@ -2501,9 +2509,10 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     if (open)
         share_new_file(Irp, fileref);
 
-    /* Only now: the fcb is on the dirty list since mark_fcb_dirty above, and a failure before this point (the
-     * name taken meanwhile, add_dir_child out of memory) reaps the fileref but leaves the fcb there. Not deleted,
-     * the next commit wrote its inode with no directory entry: btrfs check "link count wrong". */
+    // Don't clear this any earlier. The fcb has been on the dirty list since mark_fcb_dirty above, and stays
+    // there if we fail before this point, e.g. because the name has been taken in the meantime. If it weren't
+    // marked as deleted, the next commit would write an inode without a directory entry (btrfs check: "link
+    // count wrong").
     fcb->deleted = false;
 
     fileref->parent = parfileref;
@@ -2528,8 +2537,9 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     return STATUS_SUCCESS;
 }
 
-/* Whether the caller may add something to fcb: a file or folder to a folder, or a stream to a file. Who restores a backup
- * may with the privilege for it, which the I/O manager has looked at already. */
+// Whether the caller is allowed to add a file or subdirectory to a directory, or a stream to a file. Somebody
+// with the restore privilege is allowed to when restoring a backup, which the I/O manager has already
+// checked.
 static bool may_create_in(fcb* fcb, ACCESS_MASK access, ULONG options, PIRP Irp, NTSTATUS* Status) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     ACCESS_STATE* as = IrpSp->Parameters.Create.SecurityContext->AccessState;
@@ -2574,7 +2584,8 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     if (parfileref->fcb == Vcb->dummy_fcb)
         return STATUS_ACCESS_DENIED;
 
-    // a stream is never a directory: refused before a missing base file is created for it, which then stayed
+    // A stream can't be a directory. Refuse this before creating a missing base file, or we'd leave that
+    // behind.
     if (options & FILE_DIRECTORY_FILE) {
         WARN("tried to create directory as stream\n");
         return STATUS_NOT_A_DIRECTORY;
@@ -2608,7 +2619,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
         Status = file_create2(Irp, Vcb, &fpus2, parfileref, options, NULL, 0, &newpar, case_sensitive, false, rollback);
 
-        // (a collision is no failure: someone else has just created the file, and newpar is that one)
+        // A collision isn't an error. Somebody else has just created the file, and newpar refers to that one.
         if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_COLLISION) {
             ERR("file_create2 returned %08lx\n", Status);
             ExFreePool(fpus2.Buffer);
@@ -2625,9 +2636,9 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
         return Status;
     }
 
-    // From here on parfileref is the stream's file, with a reference of ours. It goes to the caller in
-    // *pparfileref on success only: the failures below give it up themselves, and the caller - which frees
-    // what *pparfileref names - freed it a second time.
+    // From here on parfileref is the stream's file, and we hold a reference to it. Only pass it back through
+    // *pparfileref on success. If we fail we drop the reference ourselves, and the caller would otherwise
+    // drop it a second time.
     parfileref = newpar;
 
     if (parfileref->fcb->type != BTRFS_FT_REG_FILE && parfileref->fcb->type != BTRFS_FT_SYMLINK && parfileref->fcb->type != BTRFS_FT_DIR) {
@@ -2636,7 +2647,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
         return STATUS_INVALID_PARAMETER;
     }
 
-    // (neither its attributes nor its permissions are against whoever has just made the file)
+    // if we've just created the file, its attributes and permissions don't apply to us
     if (!made && parfileref->fcb->atts & FILE_ATTRIBUTE_READONLY && !(IrpSp->Flags & SL_IGNORE_READONLY_ATTRIBUTE)) {
         free_fileref(parfileref);
         return STATUS_ACCESS_DENIED;
@@ -2672,7 +2683,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     fcb->subvol = parfileref->fcb->subvol;
     fcb->inode = parfileref->fcb->inode;
     fcb->hash = parfileref->fcb->hash;
-    fcb->type = BTRFS_FT_REG_FILE; // (see open_fcb_stream)
+    fcb->type = BTRFS_FT_REG_FILE; // see open_fcb_stream
 
     fcb->ads = true;
 
@@ -2810,7 +2821,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
     ExAcquireResourceExclusiveLite(&parfileref->fcb->nonpaged->dir_children_lock, true);
 
-    // (as open_fileref has it, the file's folder decides for its streams too)
+    // as in open_fileref, the file's parent determines this for its streams as well
     if (parfileref->parent && parfileref->parent->fcb->case_sensitive)
         case_sensitive = true;
 
@@ -2903,8 +2914,9 @@ static __inline bool called_from_lxss() {
 #define called_from_lxss() false
 #endif
 
-// An open that fails after all gives up its share of the file, and its reference. Was the file deleted meanwhile, by
-// someone who had it open as well, then it's for the last one to delete it: drv_create does, with the lock for it.
+// Removes the share access and drops the reference of an open that has failed. If the file was deleted by
+// somebody else in the meantime, the last user has to delete it. drv_create does this, as it has the lock
+// needed.
 static void unshare_file(PFILE_OBJECT FileObject, file_ref* fileref, open_context* ctx) {
     bool last;
 
@@ -2921,10 +2933,10 @@ static void unshare_file(PFILE_OBJECT FileObject, file_ref* fileref, open_contex
         free_fileref(fileref);
 }
 
-/* Undoes a successful open_file3 or file_create, when the create fails after all: the I/O manager sends
- * no close for a create that fails, and the counts taken stayed for good. With Vcb->open_files above
- * zero, a dismounted or removed volume was never freed, nor the device it was mounted on (harness F17:
- * fcb_load_csums failing under Driver Verifier's low-resources simulation). */
+// Undoes a successful open_file3 or file_create if the create goes on to fail. The I/O manager doesn't send a
+// close in this case, so we have to drop the references here. Otherwise Vcb->open_files would never get to
+// zero, and a dismounted or removed volume would never be freed, nor the device it was mounted on (harness
+// F17, fcb_load_csums failing under Driver Verifier's low resources simulation).
 static void undo_open(device_extension* Vcb, PFILE_OBJECT FileObject, open_context* ctx) {
     ccb* ccb = FileObject->FsContext2;
     file_ref* fileref = ccb->fileref;
@@ -3010,7 +3022,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
     } else
         parfileref = related;
 
-    // (by a handle to a folder or file that is deleted already)
+    // can happen through a handle to something that has already been deleted
     if (parfileref->deleted || parfileref->fcb->deleted) {
         Status = STATUS_FILE_DELETED;
         goto end;
@@ -3083,7 +3095,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
 
         Status = create_stream(Vcb, &fileref, &streampar, &fpus, &stream, Irp, options, pool_type, IrpSp->Flags & SL_CASE_SENSITIVE, rollback);
         if (Status == STATUS_OBJECT_NAME_COLLISION) {
-            // created meanwhile by someone else: the caller opens that one (it took it to be in existing_fileref)
+            // somebody else created it in the meantime, so the caller opens that one instead
             *existing_fileref = fileref;
             goto end;
         } else if (!NT_SUCCESS(Status)) {
@@ -3091,7 +3103,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
             goto end;
         }
 
-        // the stream's file, with a reference that is ours to give up (the directory's stays in parfileref)
+        // drop our reference to the stream's file. parfileref still has the one to the directory.
         free_fileref(streampar);
     } else {
         Status = check_file_name_valid(&fpus, false, false);
@@ -3183,7 +3195,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
                 fileref->deleted = true;
                 fileref->fcb->deleted = true;
 
-                undo_open(Vcb, FileObject, ctx); // (frees fileref, the ccb's)
+                undo_open(Vcb, FileObject, ctx); // frees fileref, which now belongs to the ccb
                 return Status;
             }
         }
@@ -3478,7 +3490,7 @@ static NTSTATUS fcb_load_csums(_Requires_lock_held_(_Curr_->tree_lock) device_ex
     for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
-        // (those with checksums were loaded by an attempt that ran out of memory later on)
+        // others already had their checksums loaded by an earlier attempt that ran out of memory
         if (!ext->ignore && !ext->csum && ext->extent_data.type == BTRFS_FILE_EXTENT_REG) {
             uint64_t len;
 
@@ -3506,8 +3518,8 @@ static NTSTATUS fcb_load_csums(_Requires_lock_held_(_Curr_->tree_lock) device_ex
     return STATUS_SUCCESS;
 }
 
-// Empties a file that others may have open, so with its lock: they may be writing. The cache has to hear of it as well,
-// or what the file held before would be there again when it grows.
+// Truncates a file to zero. Others might have it open and be writing to it, so take its lock. We have to tell
+// the cache too, or the old contents would reappear when the file grows.
 static NTSTATUS empty_file(device_extension* Vcb, PIRP Irp, file_ref* fileref, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     fcb* fcb = fileref->fcb;
@@ -3556,7 +3568,7 @@ static NTSTATUS empty_file(device_extension* Vcb, PIRP Irp, file_ref* fileref, L
             Status = GetExceptionCode();
         }
 
-        FileObject->SectionObjectPointer = NULL; // (until it's open)
+        FileObject->SectionObjectPointer = NULL; // not set until the open succeeds
 
         if (!NT_SUCCESS(Status))
             ERR("CcSetFileSizes threw exception %08lx\n", Status);
@@ -3587,7 +3599,8 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
         LARGE_INTEGER time;
         struct btrfs_timespec now;
 
-        // whoever overwrites a hidden or system file has to say so; others can become hidden or system files
+        // The caller has to specify the hidden and system attributes if the file already has them. The
+        // opposite is allowed, i.e. overwriting a normal file can make it hidden or system.
         if (!fileref->fcb->ads && fileref->fcb->atts & ~IrpSp->Parameters.Create.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
             return STATUS_ACCESS_DENIED;
 
@@ -3679,7 +3692,7 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                         Status = delete_fileref(dc->fileref, NULL, NULL, rollback);
 
                         if (fr2)
-                            free_fileref(fr2); // (it's reaped later)
+                            free_fileref(fr2); // gets freed later
 
                         if (!NT_SUCCESS(Status)) {
                             ERR("delete_fileref returned %08lx\n", Status);
@@ -3833,8 +3846,8 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
     return STATUS_SUCCESS;
 }
 
-// With FILE_OPEN_REQUIRING_OPLOCK or FILE_RESERVE_OPFILTER an open holds the oplock already that the caller asks for
-// next, so that nobody gets at the file in between. If there's an oplock in the way, the open fails.
+// FILE_OPEN_REQUIRING_OPLOCK and FILE_RESERVE_OPFILTER make an open hold the oplock that the caller is about
+// to request, so that nobody can get at the file in between. The open fails if there's a conflicting oplock.
 static NTSTATUS reserve_oplock(PIRP Irp, file_ref* fileref) {
     NTSTATUS Status;
     fcb* fcb = fileref->fcb;
@@ -3853,8 +3866,8 @@ static NTSTATUS reserve_oplock(PIRP Irp, file_ref* fileref) {
     return NT_SUCCESS(Status) ? STATUS_SUCCESS : Status;
 }
 
-// The holder of the oplock has answered (or the open was cancelled). This runs in the holder's thread, which may have
-// locks of the driver: drv_create waits for it, and then opens the file.
+// Called when the oplock's holder has acknowledged the break, or the open has been cancelled. This runs in
+// the holder's thread, which might hold locks of ours, so all we do is wake up drv_create.
 static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
     open_context* ctx = Context;
 
@@ -3862,9 +3875,10 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
     KeSetEvent(&ctx->event, 0, false);
 }
 
-// Waits until the holder of an oplock has answered: oplock_complete says so in ctx. No lock of ours is held. If the thread is
-// to end, the request is cancelled: then the routine is called at once. CancelSynchronousIo does it by a kernel APC, and waits
-// for that: so APCs are let through. (Not for reads and writes: the filter manager keeps them off around those.)
+// Waits for the oplock's holder to acknowledge the break, which oplock_complete records in ctx. Called
+// without holding any locks. If the thread is being terminated we cancel the request, which calls the
+// completion routine immediately. CancelSynchronousIo uses a kernel APC and waits for it, so APCs have to be
+// enabled. This doesn't work for reads and writes, as the filter manager disables APCs for those.
 static void wait_for_answer(open_context* ctx, PIRP Irp) {
     FsRtlExitFileSystem();
 
@@ -3875,14 +3889,17 @@ static void wait_for_answer(open_context* ctx, PIRP Irp) {
 
     FsRtlEnterFileSystem();
 
-    IoGetCurrentIrpStackLocation(Irp)->Control &= ~SL_PENDING_RETURNED; // (FsRtl's; the request goes on here)
+    IoGetCurrentIrpStackLocation(Irp)->Control &= ~SL_PENDING_RETURNED; // set by FsRtl, but the request carries on here
 }
 
-// Tells the holder of an oplock on fcb about Irp, and waits for the answer. No lock is held. If handle, it's only for who
-// has the file open in case it's needed again: they're asked to close it. If this fails, the request has been cancelled
-// before there was an answer: it mustn't go on, as the holder may still have changes to write.
-// FsRtl mustn't wait by itself: once a level 1, batch or filter oplock is out of its way, it goes on without its own lock,
-// and Windows crashes if somebody has got another oplock meanwhile. With a completion routine it returns instead.
+// Notifies the holder of an oplock on fcb about Irp, and waits for the acknowledgement. Called without
+// holding any locks. If handle is true, this only asks those keeping the file open for later use to close it.
+// On failure the request was cancelled before being acknowledged, and mustn't continue, as the holder might
+// still have changes to write.
+//
+// We can't let FsRtl do the waiting. Once a level 1, batch or filter oplock is out of the way it continues
+// without its own lock, and crashes if somebody has acquired another oplock in the meantime. If given a
+// completion routine, it returns instead.
 NTSTATUS wait_for_oplock(fcb* fcb, PIRP Irp, bool handle) {
     open_context ctx;
     NTSTATUS Status;
@@ -3908,7 +3925,7 @@ static bool is_link(fcb* fcb) {
     return fcb->type == BTRFS_FT_SYMLINK || fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT;
 }
 
-// Has Windows go on where the link leads: STATUS_REPARSE, unless the link can't be read.
+// Returns STATUS_REPARSE so that Windows continues with the link's target, unless the link can't be read.
 static NTSTATUS follow_link(fcb* fcb, UNICODE_STRING* fn, PIRP Irp) {
     REPARSE_DATA_BUFFER* data;
     NTSTATUS Status;
@@ -3939,7 +3956,7 @@ static NTSTATUS follow_link(fcb* fcb, UNICODE_STRING* fn, PIRP Irp) {
     return STATUS_REPARSE;
 }
 
-// The file, or a folder that it's in, goes when its last handle is closed.
+// Whether the file or a parent directory will be deleted when its last handle is closed.
 static bool is_delete_pending(file_ref* fileref) {
     for (file_ref* fr = fileref; fr; fr = fr->parent) {
         if (fr->delete_on_close)
@@ -3950,7 +3967,7 @@ static bool is_delete_pending(file_ref* fileref) {
 }
 
 static NTSTATUS check_sharing(fcb* fcb, ACCESS_MASK access, USHORT share, PFILE_OBJECT FileObject) {
-    // A program that has mapped the file can write to it when it has closed its handles, too.
+    // A program with the file mapped can still write to it after closing its handles.
     if (!(share & FILE_SHARE_WRITE) && access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE | DELETE) &&
         fcb->type != BTRFS_FT_DIR && MmDoesFileHaveUserWritableReferences(&fcb->nonpaged->segment_object))
         return STATUS_SHARING_VIOLATION;
@@ -3958,11 +3975,11 @@ static NTSTATUS check_sharing(fcb* fcb, ACCESS_MASK access, USHORT share, PFILE_
     return IoCheckShareAccess(access, share, FileObject, &fcb->share_access, false);
 }
 
-// What FILE_CREATE is told if there is something of that name already.
+// Returns the error for FILE_CREATE when the name already exists.
 static NTSTATUS refuse_to_create(file_ref* fileref, UNICODE_STRING* fn, ULONG options, PIRP Irp) {
     NTSTATUS Status;
 
-    // (programs try again then, as the name is about to be free)
+    // programs retry in this case, as the name is about to become available
     if (is_delete_pending(fileref))
         return STATUS_DELETE_PENDING;
 
@@ -3972,7 +3989,7 @@ static NTSTATUS refuse_to_create(file_ref* fileref, UNICODE_STRING* fn, ULONG op
     if (!is_link(fileref->fcb) || options & FILE_OPEN_REPARSE_POINT)
         return STATUS_OBJECT_NAME_COLLISION;
 
-    // the new file is made where the link leads, if there is none
+    // create the new file at the link's target, if that doesn't exist yet
     Status = follow_link(fileref->fcb, fn, Irp);
 
     return Status == STATUS_REPARSE || out_of_resources(Status) ? Status : STATUS_OBJECT_NAME_COLLISION;
@@ -3984,7 +4001,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     NTSTATUS Status;
     file_ref* sf;
     bool readonly, underway = false, is_batch_oplock, is_handle_oplock = false;
-    ACCESS_MASK shared; // what the others who have the file open must allow
+    ACCESS_MASK shared; // what the others with the file open have to allow
     bool empties = RequestedDisposition == FILE_SUPERSEDE || RequestedDisposition == FILE_OVERWRITE || RequestedDisposition == FILE_OVERWRITE_IF;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
@@ -3999,7 +4016,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
             goto end;
         }
 
-        // Whoever opens it this way changes it, whatever access they've asked for.
+        // These options modify the file, whatever access was asked for.
         {
             ACCESS_STATE* as = IrpSp->Parameters.Create.SecurityContext->AccessState;
             file_ref* sd_fileref = (fileref->fcb->ads || fileref->fcb == Vcb->dummy_fcb) ? fileref->parent : fileref;
@@ -4096,7 +4113,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     if (is_link(fileref->fcb) && !(options & FILE_OPEN_REPARSE_POINT)) {
         Status = follow_link(fileref->fcb, fn, Irp);
 
-        // (what was asked for isn't the link itself, but where it leads)
+        // the caller wants the link's target rather than the link itself
         if (Status == STATUS_REPARSE || out_of_resources(Status))
             goto end;
 
@@ -4104,7 +4121,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     }
 
     if (fileref->fcb->type == BTRFS_FT_DIR && !fileref->fcb->ads) {
-        if (options & FILE_NON_DIRECTORY_FILE) { // (also a junction or a link to a folder that is opened itself)
+        if (options & FILE_NON_DIRECTORY_FILE) { // this includes opening a junction or directory symlink itself
             Status = STATUS_FILE_IS_A_DIRECTORY;
             goto end;
         }
@@ -4114,11 +4131,11 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         goto end;
     }
 
-    // Whoever empties the file writes to it, whatever access they've asked for.
+    // Truncating the file is a write, whatever access was asked for.
     shared = *granted_access | (empties ? FILE_WRITE_DATA : 0);
 
-    // From the look at the sharing and the oplocks until this open counts, nobody else may open the file (which can have
-    // other names), get an oplock or close it.
+    // From checking the share access and oplocks until this open is counted, nobody else may open the file
+    // (by any of its names), acquire an oplock or close it.
     ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
 
     for (sf = fileref; sf; sf = sf->parent) {
@@ -4128,8 +4145,9 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         }
     }
 
-    // Batch and filter oplocks come before the share check. IoCheckShareAccess notes the sharing in the file
-    // object, and with that there FsRtl doesn't break a filter oplock, though the file is opened for writing.
+    // Check batch and filter oplocks before the share access. IoCheckShareAccess records the share access in
+    // the file object, and after that FsRtl doesn't break filter oplocks even if the file is being opened for
+    // writing.
     is_batch_oplock = FsRtlCurrentBatchOplock(fcb_oplock(fileref->fcb));
 
     if (!is_batch_oplock) {
@@ -4152,7 +4170,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         PIO_SECURITY_CONTEXT sc = IrpSp->Parameters.Create.SecurityContext;
         ACCESS_MASK desired = sc->DesiredAccess;
 
-        // FsRtl goes by the access asked for: an open that empties the file writes, whatever it asks for.
+        // FsRtl looks at the access asked for, but truncating the file is always a write.
         if (empties)
             sc->DesiredAccess |= FILE_WRITE_DATA;
 
@@ -4163,11 +4181,11 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
 
     if (Status == STATUS_PENDING) {
         ExReleaseResourceLite(fileref->fcb->Header.Resource);
-        ctx->fileref = fileref; // (keeps the reference)
+        ctx->fileref = fileref; // keeps the reference
         return Status;
     }
 
-    // FILE_COMPLETE_IF_OPLOCKED: the open doesn't wait for the holder, but the caller is told
+    // FILE_COMPLETE_IF_OPLOCKED: don't wait for the oplock's holder, but let the caller know
     underway = Status == STATUS_OPLOCK_BREAK_IN_PROGRESS;
 
     if (!NT_SUCCESS(Status)) {
@@ -4180,7 +4198,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         goto unlock;
     }
 
-    // (with the lock: while someone purges the file's cache, it can't be truncated either)
+    // needs the lock, as we also can't truncate a file while its cache is being purged
     if (empties && fileref->fcb->Header.FileSize.QuadPart > 0) {
         LARGE_INTEGER zero;
 
@@ -4193,7 +4211,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
 
     Status = check_sharing(fileref->fcb, shared, IrpSp->Parameters.Create.ShareAccess, FileObject);
 
-    // (once it's open, it counts with the access that it has)
+    // once the file is open, use the access that was granted
     if (NT_SUCCESS(Status))
         Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, true);
 
@@ -4216,7 +4234,7 @@ unlock:
     Status = open_file3(Vcb, Irp, *granted_access, fileref, rollback);
 
     if (!NT_SUCCESS(Status)) {
-        unshare_file(FileObject, fileref, ctx); // (frees fileref)
+        unshare_file(FileObject, fileref, ctx); // frees fileref
         return Status;
     }
 
@@ -4226,14 +4244,14 @@ unlock:
     Status = reserve_oplock(Irp, fileref);
 
     if (!NT_SUCCESS(Status)) {
-        clear_rollback(rollback); // the file stays as it is now, overwritten or not
-        undo_open(Vcb, FileObject, ctx); // (frees fileref)
+        clear_rollback(rollback); // keep the changes to the file, whether or not it was overwritten
+        undo_open(Vcb, FileObject, ctx); // frees fileref
     }
 
     return Status;
 
 end:
-    // (STATUS_REPARSE is a success too, but nothing was opened: Windows goes on to the link's target)
+    // STATUS_REPARSE counts as success, but nothing was opened, as Windows continues with the link's target
     if (!NT_SUCCESS(Status) || Status == STATUS_REPARSE)
         free_fileref(fileref);
 
@@ -4281,7 +4299,7 @@ NTSTATUS open_fileref_by_inode(_Requires_exclusive_lock_held_(_Curr_->fcb_lock) 
             while (le != &Vcb->dirty_filerefs) {
                 fr = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
 
-                if (fr->fcb == fcb && !fr->deleted) { // (a file that was moved left a deleted one behind)
+                if (fr->fcb == fcb && !fr->deleted) { // moving a file leaves a deleted fileref behind
                     ExReleaseResourceLite(&Vcb->dirty_filerefs_lock);
                     increase_fileref_refcount(fr);
                     free_fcb(fcb);
@@ -4666,7 +4684,7 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
             RtlCopyMemory(&id, fn.Buffer, sizeof(uint64_t));
             inode = id & 0xffffffffff;
 
-            // (a handle of the volume has no fileref: it does for an ID that says which subvolume it is of)
+            // a volume handle has no fileref, but we don't need one if the ID says which subvolume it's for
             if (!related && (id >> 40 == 0 || inode == 0)) {
                 WARN("short file ID %I64x says nothing without a related fileref\n", id);
                 Status = STATUS_INVALID_PARAMETER;
@@ -4675,7 +4693,8 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
 
             subvol = related ? related->fcb->subvol : NULL;
 
-            // the upper bits are the subvolume's (see make_file_id); without them, it's the one of the handle given
+            // the upper bits identify the subvolume (see make_file_id). If they're not set, use the subvolume
+            // of the handle.
             if (id >> 40 != 0 && inode != 0) {
                 subvol = NULL;
 
@@ -4788,7 +4807,7 @@ loaded:
         if (!NT_SUCCESS(Status)) {
             ERR("get_reparse_block returned %08lx\n", Status);
 
-            if (out_of_resources(Status)) { // what was asked for isn't the link itself, but where it leads
+            if (out_of_resources(Status)) { // the caller wants the link's target rather than the link itself
                 free_fileref(fileref);
                 goto exit;
             }
@@ -4855,7 +4874,7 @@ loaded:
                 Status = reserve_oplock(Irp, ((struct _ccb*)FileObject->FsContext2)->fileref);
 
                 if (!NT_SUCCESS(Status)) {
-                    clear_rollback(rollback); // the new file stays
+                    clear_rollback(rollback); // keep the new file
                     undo_open(Vcb, FileObject, ctx);
                 }
             }
@@ -4890,7 +4909,8 @@ exit:
             fcb2 = ccb2->fileref->parent->fcb;
         }
 
-        // Only who gets at the data needs its checksums: most opens are for a file's attributes, or to rename or delete it.
+        // We only need the checksums if the data is going to be accessed. Most opens are to read attributes,
+        // or to rename or delete the file.
         Status2 = STATUS_SUCCESS;
 
         if (!fcb2->csum_loaded && (granted_access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE) ||
@@ -4933,7 +4953,7 @@ static NTSTATUS verify_vcb(device_extension* Vcb, PIRP Irp) {
             } else if (!NT_SUCCESS(Status)) {
                 ERR("IOCTL_STORAGE_CHECK_VERIFY returned %08lx\n", Status);
 
-                // the disk itself is gone, not its medium
+                // the disk itself is gone, rather than just its medium
                 if ((Status == STATUS_NO_SUCH_DEVICE || Status == STATUS_DEVICE_DOES_NOT_EXIST || Status == STATUS_DEVICE_REMOVED) &&
                     (Vcb->superblock.num_devices == 1 || !Vcb->options.allow_degraded))
                     lost = true;
@@ -4957,7 +4977,7 @@ end:
     ExReleaseResourceLite(&Vcb->tree_lock);
 
     if (lost) {
-        volume_lost(Vcb); // (may free Vcb)
+        volume_lost(Vcb); // might free Vcb
         return Status;
     }
 
@@ -4983,8 +5003,9 @@ end:
     return Status;
 }
 
-// Whether the volume's device lets this user read or write it, also if the handle is opened with fewer rights: administrators
-// lock and dismount volumes by such handles (fsutil), and their privileges are off unless a program turns them on.
+// Whether this user is allowed to read or write the volume's device, even if the handle was opened with less
+// access. Administrators lock and dismount volumes through such handles (fsutil), and their privileges are
+// disabled unless the program enables them.
 static bool may_access_device(PDEVICE_OBJECT device, ACCESS_STATE* access_state, KPROCESSOR_MODE processor_mode) {
     NTSTATUS Status;
     PSECURITY_DESCRIPTOR sd = NULL;
@@ -5020,10 +5041,10 @@ static bool has_manage_volume_privilege(ACCESS_STATE* access_state, KPROCESSOR_M
     return SePrivilegeCheck(&privset, &access_state->SubjectSecurityContext, processor_mode) ? true : false;
 }
 
-// deletes a file whose deletion was left to an open that failed: see unshare_file
+// Deletes a file whose deletion was left to an open that then failed. See unshare_file.
 static void delete_abandoned(device_extension* Vcb, file_ref* fileref, PIRP Irp) {
     fcb* fcb = fileref->fcb;
-    bool is_subvol = fileref->parent && fcb->subvol != fileref->parent->fcb->subvol; // (needs tree_lock exclusively)
+    bool is_subvol = fileref->parent && fcb->subvol != fileref->parent->fcb->subvol; // needs tree_lock held exclusively
 
     ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
 
@@ -5054,7 +5075,7 @@ static void delete_abandoned(device_extension* Vcb, file_ref* fileref, PIRP Irp)
     free_fileref(fileref);
 }
 
-// Programs that format, check or copy a whole volume count on being alone with it, if they've asked for that.
+// Programs that format, check or copy a whole volume rely on exclusive access if they've asked for it.
 static NTSTATUS share_volume(device_extension* Vcb, PFILE_OBJECT FileObject, ACCESS_MASK access, USHORT share) {
     fcb* fcb = Vcb->volume_fcb;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -5082,7 +5103,7 @@ static NTSTATUS share_volume(device_extension* Vcb, PFILE_OBJECT FileObject, ACC
     return Status;
 }
 
-// (whose medium has to be looked at with every open: see verify_vcb)
+// if so, we have to check the medium on every open. See verify_vcb.
 static bool has_removable_device(device_extension* Vcb) {
     bool found = false;
 
@@ -5096,7 +5117,7 @@ static bool has_removable_device(device_extension* Vcb) {
     return found;
 }
 
-// Whether the file, or a folder it's in, is about to be deleted.
+// Whether the file or a parent directory is about to be deleted.
 static bool is_going_away(file_ref* fileref) {
     for (file_ref* fr = fileref; fr; fr = fr->parent) {
         if (fr->delete_on_close || fr->deleted)
@@ -5106,7 +5127,7 @@ static bool is_going_away(file_ref* fileref) {
     return is_delete_pending(fileref);
 }
 
-// Looks a file up for fast_io_query_open. STATUS_NOT_SUPPORTED: it has to be opened for that.
+// Looks up a file for fast_io_query_open. STATUS_NOT_SUPPORTED means that it has to be opened normally.
 static NTSTATUS query_by_name(device_extension* Vcb, PIRP Irp, FILE_NETWORK_OPEN_INFORMATION* info) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     PIO_SECURITY_CONTEXT security = IrpSp->Parameters.Create.SecurityContext;
@@ -5147,7 +5168,7 @@ static NTSTATUS query_by_name(device_extension* Vcb, PIRP Irp, FILE_NETWORK_OPEN
         Status = fill_in_file_network_open_information(info, fileref->fcb, fileref, &length);
         ExReleaseResourceLite(fileref->fcb->Header.Resource);
     } else
-        Status = STATUS_NOT_SUPPORTED; // (a privilege may help)
+        Status = STATUS_NOT_SUPPORTED; // a privilege might allow it
 
     free_fileref(fileref);
 
@@ -5170,7 +5191,7 @@ static bool can_query_by_name(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                     !((ccb*)related->FsContext2)->fileref || name->Length < sizeof(WCHAR) || name->Buffer[0] == '\\'))
         return false;
 
-    // (the volume itself has no name)
+    // the volume itself has no name
     if (name->Length < sizeof(WCHAR) || name->Length % sizeof(WCHAR) || name->Buffer[(name->Length / sizeof(WCHAR)) - 1] == '\\')
         return false;
 
@@ -5183,7 +5204,8 @@ static bool can_query_by_name(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
            !ExIsResourceAcquiredExclusiveLite(&Vcb->tree_lock);
 }
 
-// Programs ask for a file's size and dates by its name more often than they open one: this spares opening and closing it.
+// Programs query a file's size and times by name more often than they open one. This avoids having to open
+// and close it.
 _Function_class_(FAST_IO_QUERY_OPEN)
 BOOLEAN __stdcall fast_io_query_open(PIRP Irp, FILE_NETWORK_OPEN_INFORMATION* info, PDEVICE_OBJECT DeviceObject) {
     device_extension* Vcb;
@@ -5421,7 +5443,7 @@ again:
 
         ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
 
-        // Windows leaves this to the file system; the cache manager and fast I/O go by it
+        // Windows leaves setting this to the filesystem. The cache manager and fast I/O check it.
         if (IrpSp->Parameters.Create.Options & FILE_WRITE_THROUGH)
             IrpSp->FileObject->Flags |= FO_WRITE_THROUGH;
 
@@ -5441,8 +5463,8 @@ again:
         if (!skip_lock)
             ExReleaseResourceLite(&Vcb->tree_lock);
 
-        // A file can't be emptied while it's mapped. Virus scanners map a file for an instant, when someone else has written
-        // to it: that's no reason to refuse it.
+        // A file can't be truncated while it's mapped. Virus scanners briefly map files after they've been
+        // written, which isn't a good reason to refuse this, so retry.
         if (Status == STATUS_USER_MAPPED_FILE && !skip_lock && mapped_tries++ < 10) {
             LARGE_INTEGER delay;
 
@@ -5455,12 +5477,12 @@ again:
             goto again;
         }
 
-        // Someone has an oplock on the file: the open starts over, without locks, when they have answered. What the
-        // file is then, whether it's still there and who else has it open is all looked up again.
+        // Somebody has an oplock on the file. Once they've acknowledged the break, start the open again from
+        // the beginning without holding any locks, as everything about the file might have changed.
         if (Status == STATUS_PENDING) {
             bool removing;
 
-            InterlockedIncrement(&Vcb->open_files); // so that no close frees the volume meanwhile
+            InterlockedIncrement(&Vcb->open_files); // so that a close can't free the volume in the meantime
             ExReleaseResourceLite(&Vcb->load_lock);
             locked = false;
 
@@ -5484,7 +5506,7 @@ again:
             goto again;
         }
 
-        // a new or emptied file's write-through handle: that is on the disk already when the call returns
+        // if a write-through handle creates or truncates a file, that has to be on disk when the call returns
         if ((Status == STATUS_SUCCESS || Status == STATUS_OPLOCK_BREAK_IN_PROGRESS) && !skip_lock && top_level &&
             IrpSp->Parameters.Create.Options & FILE_WRITE_THROUGH && !(IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) && Irp->IoStatus.Information != FILE_OPENED)
             commit_for_flush(Vcb, NULL, false, Irp);

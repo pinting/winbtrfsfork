@@ -15,21 +15,25 @@
  * You should have received a copy of the GNU Lesser General Public Licence
  * along with WinBtrfsFork.  If not, see <http://www.gnu.org/licenses/>. */
 
-/* Hibernation. Windows saves its memory and goes on with it later, with fast startup at every "shut down" too. If a volume
- * is mounted then, Linux may change it meanwhile, and Windows goes on with trees and free space that aren't true any more:
- * its next commit destroys the file system.
- *
- * So volumes are mounted read-only as long as Windows can hibernate. (Not refused: Windows would offer to format them.)
- * The one that Windows itself runs from isn't: it needs to write there, and has no hibernation file on Btrfs.
- * What was mounted before hibernation was turned on, and what is cached of the others, is dismounted before Windows leaves
- * its working state, and the first access afterwards mounts what's on the disk by then. A driver isn't told whether it's
- * going to be a sleep or a hibernation, but a sleep can turn into one. If Windows can't hibernate, volumes stay mounted, and
- * check_after_wakeup looks whether they have changed. */
+// Hibernation
+//
+// When Windows hibernates it saves its memory, and carries on from there later. With fast startup this also
+// happens whenever it "shuts down". If Linux changes a mounted volume in the meantime, Windows resumes with
+// outdated trees and free space, and its next commit destroys the filesystem.
+//
+// So we mount volumes readonly whenever Windows is able to hibernate. We don't refuse to mount them, as
+// Windows would then offer to format them. The exception is the volume that Windows itself is running from,
+// as this has to be writable, and Windows can't put a hibernation file on Btrfs.
+//
+// Volumes that were mounted before hibernation was turned on, and anything cached from the others, are
+// dismounted before Windows leaves the working state. The next access mounts whatever is on disk by then.
+// Drivers aren't told whether it's going to be sleep or hibernation, and sleep can turn into hibernation. If
+// Windows can't hibernate volumes stay mounted, and check_after_wakeup checks whether they've changed.
 
 #include "btrfs_drv.h"
 
-#define DISMOUNT_TIMEOUT    120     // s
-#define MOUNT_TIMEOUT       10000   // ms
+#define DISMOUNT_TIMEOUT    120     // in seconds
+#define MOUNT_TIMEOUT       10000   // in ms
 
 extern PDEVICE_OBJECT master_devobj;
 
@@ -37,13 +41,13 @@ static PCALLBACK_OBJECT power_state;
 static PVOID power_registration;
 static PIO_WORKITEM dismount_item;
 static KEVENT dismount_finished;
-static FAST_MUTEX dismount_mutex;   // for the two below and dismount_finished
+static FAST_MUTEX dismount_mutex;   // protects the two below and dismount_finished
 static bool dismount_running;
-static bool dismount_again;         // Windows is leaving once more, and dismount_running was set already
-static LONG leaving;                // from then until Windows is back in its working state
+static bool dismount_again;         // Windows is leaving the working state again, and dismount_running was already set
+static LONG leaving;                // set until Windows is back in the working state
 static LONG mounts_running;
 
-// SYSTEM_POWER_CAPABILITIES, which the headers for drivers don't have; only the first fields matter here
+// SYSTEM_POWER_CAPABILITIES, which isn't in the driver headers. We only need the first few fields.
 typedef struct {
     BOOLEAN buttons[3];
     BOOLEAN s1_to_s3[3];
@@ -62,7 +66,8 @@ static void sleep_ms(ULONG ms) {
     KeDelayExecutionThread(KernelMode, false, &time);
 }
 
-// What powercfg /h has set. The file itself isn't there yet when the first volumes are mounted at boot.
+// Checks what was set through powercfg /h. The hibernation file itself doesn't exist yet when the first
+// volumes are mounted during boot.
 static bool hibernation_enabled() {
     NTSTATUS Status;
     UNICODE_STRING us;
@@ -94,7 +99,7 @@ static bool hibernation_enabled() {
     return enabled;
 }
 
-// Whether Windows can hibernate, which fast startup needs as well. If it can't be told, yes.
+// Whether Windows can hibernate, which is also needed for fast startup. Returns true if we can't tell.
 bool can_hibernate() {
     power_capabilities caps;
     NTSTATUS Status;
@@ -104,7 +109,7 @@ bool can_hibernate() {
 
         Status = ZwPowerInformation(SystemPowerCapabilities, NULL, 0, &caps, sizeof(caps));
 
-        // (a moment without memory shouldn't make a volume read-only)
+        // retry if out of memory, as that shouldn't make a volume readonly
         if (!out_of_resources(Status) || i == 10)
             break;
 
@@ -119,8 +124,8 @@ bool can_hibernate() {
     return caps.s4 && (caps.hiberfile_present || hibernation_enabled());
 }
 
-/* Nothing is mounted while Windows is leaving: it would be in its memory again. If this returns true, end_mount has to
- * follow. */
+// Stops anything from being mounted while Windows is leaving the working state, as it would be in memory
+// again. If this returns true, end_mount has to be called afterwards.
 bool begin_mount() {
     InterlockedIncrement(&mounts_running);
 
@@ -139,13 +144,13 @@ void end_mount() {
 static void dismount_all() {
     unsigned int num = 0;
 
-    // those that had begun before
+    // wait for those already in progress
     for (unsigned int ms = 0; InterlockedCompareExchange(&mounts_running, 0, 0) != 0 && ms < MOUNT_TIMEOUT; ms += 10) {
         sleep_ms(10);
     }
 
     FsRtlEnterFileSystem();
-    IoSetTopLevelIrp((PIRP)FSRTL_FSP_TOP_LEVEL_IRP); // the writes of the cache aren't requests of their own
+    IoSetTopLevelIrp((PIRP)FSRTL_FSP_TOP_LEVEL_IRP); // writes from the cache aren't separate requests
 
     for (device_extension* Vcb = next_volume(NULL); Vcb; Vcb = next_volume(Vcb)) {
         NTSTATUS Status;
@@ -157,7 +162,7 @@ static void dismount_all() {
 
         if (NT_SUCCESS(Status))
             num++;
-        else // (Windows runs from it, or has its paging file there)
+        else // Windows is running from it, or it contains a pagefile
             WARN("dismount_volume returned %08lx\n", Status);
     }
 
@@ -191,8 +196,9 @@ static void __stdcall dismount_routine(PDEVICE_OBJECT DeviceObject, PVOID con) {
     } while (again);
 }
 
-/* Windows calls this before it tells any device, with the disks still running, and goes on when it returns. The volumes are
- * dismounted by another thread, so that one which hangs can't keep the machine from going to sleep. */
+// Windows calls this before notifying any devices, while the disks are still running, and waits for it to
+// return. We use a separate thread for dismounting, so that a volume which hangs can't stop the machine from
+// going to sleep.
 _Function_class_(CALLBACK_FUNCTION)
 static void __stdcall power_state_changed(PVOID con, PVOID arg1, PVOID arg2) {
     LARGE_INTEGER timeout;
@@ -283,7 +289,7 @@ void uninit_power() {
     ExUnregisterCallback(power_registration);
     ObDereferenceObject(power_state);
 
-    // (it may have taken longer than its time limit)
+    // it might have taken longer than the timeout
     KeWaitForSingleObject(&dismount_finished, Executive, KernelMode, false, NULL);
 
     IoFreeWorkItem(dismount_item);

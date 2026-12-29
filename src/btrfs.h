@@ -100,7 +100,7 @@ static const uint64_t superblock_addrs[] = { 0x10000, 0x4000000, 0x4000000000, 0
 #define BTRFS_INODE_DIRSYNC     0x400
 #define BTRFS_INODE_COMPRESS    0x800
 
-#define BTRFS_INODE_SETTABLE    0xfff // those above
+#define BTRFS_INODE_SETTABLE    0xfff // all of the above
 
 #define BTRFS_INODE_RO_VERITY   0x1
 

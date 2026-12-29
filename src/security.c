@@ -468,9 +468,9 @@ static NTSTATUS get_top_level_sd(fcb* fcb) {
         goto end;
     }
 
-    // As on an NTFS root: what's created below inherits with SE_DACL_AUTO_INHERITED, so that Windows
-    // can tell inherited ACEs from explicit ones. Without it, protecting a child's DACL ("icacls
-    // /inheritance:r") kept the inherited ACEs, Users' among them, as explicit ones.
+    // As for an NTFS root. SE_DACL_AUTO_INHERITED gets passed on to whatever is created below, and allows
+    // Windows to tell inherited ACEs from explicit ones. Without it, protecting a child's DACL ("icacls
+    // /inheritance:r") kept the inherited ACEs as explicit ones, including those for Users.
     sd.Control |= SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
 
     // FIXME - SACL_SECURITY_INFORMATION
@@ -538,7 +538,7 @@ NTSTATUS fcb_get_sd(fcb* fcb, struct _fcb* parent, bool look_for_xattr, PIRP Irp
         uint16_t xattr_len;
 
         if (get_xattr(fcb->Vcb, fcb->subvol, fcb->inode, EA_NTACL, EA_NTACL_HASH, &xattr_sd, &xattr_len, Irp) && xattr_sd) {
-            // it's what's on the disk, so it can be anything
+            // this was read from disk, so might be invalid
             if (RtlValidRelativeSecurityDescriptor(xattr_sd, xattr_len, 0)) {
                 fcb->sd = (SECURITY_DESCRIPTOR*)xattr_sd;
                 return STATUS_SUCCESS;
@@ -1031,8 +1031,9 @@ NTSTATUS fcb_get_new_sd(fcb* fcb, file_ref* parfileref, ACCESS_STATE* as) {
     PACL acl;
     ULONG flags = SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT;
 
-    // An ACL that the caller gives is the whole of it, as on NTFS: with these flags, what the directory hands down
-    // would be added, and a file made for its owner only could be read by others.
+    // If the caller provides an ACL, use only that, as NTFS does. With these flags the directory's
+    // inheritable ACEs would be added as well, and others might be able to read a file that was meant to be
+    // private.
     if (as->SecurityDescriptor) {
         if (NT_SUCCESS(RtlGetDaclSecurityDescriptor(as->SecurityDescriptor, &present, &acl, &defaulted)) && present && !defaulted)
             flags &= ~SEF_DACL_AUTO_INHERIT;
@@ -1081,10 +1082,11 @@ static bool parent_grants(fcb* parent, PSECURITY_SUBJECT_CONTEXT subjcont, ACCES
     return ret;
 }
 
-// Whether the caller has the access they want to an existing file. As on NTFS, a directory can grant two things for what
-// is in it: who may delete its children (FILE_DELETE_CHILD) needs no DELETE of the file itself, and who may list it sees
-// the files' attributes. previous is what's been granted already: Windows puts there what the privileges for backing up
-// and restoring give. The subject context is locked by the caller.
+// Whether the caller has the requested access to an existing file. As on NTFS, there are two rights that a
+// directory grants for its contents. FILE_DELETE_CHILD allows files to be deleted without needing DELETE on
+// the file, and the right to list a directory allows reading the attributes of its files. previous is what
+// has already been granted, such as by Windows for the backup and restore privileges. The caller has to lock
+// the subject context.
 bool check_file_access(fcb* fcb, struct _fcb* parent, PSECURITY_SUBJECT_CONTEXT subjcont, ACCESS_MASK desired, ACCESS_MASK previous,
                        KPROCESSOR_MODE mode, ACCESS_MASK* granted, NTSTATUS* Status) {
     ACCESS_MASK wanted = desired & MAXIMUM_ALLOWED ? DELETE | FILE_READ_ATTRIBUTES : desired & (DELETE | FILE_READ_ATTRIBUTES);

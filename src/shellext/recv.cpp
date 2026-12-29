@@ -38,14 +38,15 @@ static const string_view EA_EA = "user.EA";
 static const string_view EA_CASE_SENSITIVE = "user.casesensitive";
 static const string_view XATTR_USER = "user.";
 
-// Windows sees user.* xattrs as streams, but for those that WinBtrfs keeps something of its own in.
+// Windows sees user.* xattrs as streams, except for the ones that WinBtrfs uses itself.
 static bool is_stream(const string& name) {
     return name.length() > XATTR_USER.length() && name.substr(0, XATTR_USER.length()) == XATTR_USER &&
         name != EA_DOSATTRIB && name != EA_EA && name != EA_REPARSE && name != EA_CASE_SENSITIVE;
 }
 
-// The path without a slash at its end, and in the form that Windows takes as it is: longer than MAX_PATH, and with names
-// that it would change or see a device in ("name.", "aux.c"). Only backslashes separate names in it.
+// Returns path without its trailing slash, in the form that Windows doesn't modify. This allows paths longer
+// than MAX_PATH, and names that Windows would change ("name.") or treat as a device ("aux.c"). These paths
+// can only use backslashes.
 static wstring long_path(const wstring& path) {
     wstring ret = path;
 
@@ -71,7 +72,7 @@ static wstring long_path(const wstring& path) {
     return ret;
 }
 
-// a path in the stream, relative to the subvolume
+// Converts a path in the stream, which is relative to the subvolume.
 static wstring stream_path(const char* path, ULONG len) {
     auto ret = utf8_to_utf16(string(path, len));
 
@@ -376,7 +377,8 @@ void BtrfsRecv::cmd_mkfile(btrfs_cmd_header* cmd, uint8_t* data) {
 
     Status = NtFsControlFile(dir, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_MKNOD, bmn, (ULONG)bmnsize, nullptr, 0);
 
-    // Another file can have the number: the parent may have been received by Linux, which doesn't keep them.
+    // Another file might already have this inode number, as the parent could have been received by Linux,
+    // which doesn't preserve them.
     if (Status == STATUS_OBJECT_NAME_COLLISION) {
         bmn->inode = 0;
         Status = NtFsControlFile(dir, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_MKNOD, bmn, (ULONG)bmnsize, nullptr, 0);
@@ -958,7 +960,8 @@ void BtrfsRecv::cmd_clone(btrfs_cmd_header* cmd, uint8_t* data) {
                 throw string_error(IDS_RECV_SETENDOFFILE_FAILED, GetLastError(), format_message(GetLastError()).c_str());
         }
 
-        // The last sector of a file is cloned whole: that's the only clone whose length needn't be a multiple of a sector.
+        // The last sector of a file gets cloned as a whole, as this is the only case where the length doesn't
+        // have to be a multiple of the sector size.
         Status = NtQueryVolumeInformationFile(dest, &iosb, &ffsi, sizeof(ffsi), FileFsSizeInformation);
         if (!NT_SUCCESS(Status))
             throw ntstatus_error(Status);
@@ -1061,7 +1064,7 @@ void BtrfsRecv::cmd_chmod(btrfs_cmd_header* cmd, uint8_t* data) {
     if (modelen < sizeof(uint32_t))
         throw string_error(IDS_RECV_SHORT_PARAM, funcname, L"mode", modelen, sizeof(uint32_t));
 
-    // (the setuid bit takes WRITE_OWNER)
+    // setting the setuid bit needs WRITE_OWNER
     h = CreateFileW((subvolpath + pathu).c_str(), WRITE_DAC | WRITE_OWNER, 0, nullptr, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS | FILE_OPEN_REPARSE_POINT | FILE_FLAG_POSIX_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE)
@@ -1230,9 +1233,9 @@ void BtrfsRecv::close_handles() {
     lastwritefile = dir = master = INVALID_HANDLE_VALUE;
 }
 
-// Deletes the subvolume that hasn't been received completely, if there is one.
+// Deletes the subvolume if it hasn't been completely received.
 void BtrfsRecv::discard() {
-    close_handles(); // they aren't shared for deletion
+    close_handles(); // these were opened without allowing deletion
 
     if (subvolpath != L"") {
         ULONG attrib = GetFileAttributesW(subvolpath.c_str());
@@ -1244,7 +1247,8 @@ void BtrfsRecv::discard() {
     }
 }
 
-// Marks the subvolume as received, if there is one: it stays, whatever comes after it in the file.
+// Marks the current subvolume as received, if there is one. It gets kept, even if there's an error later in
+// the file.
 void BtrfsRecv::finish_subvol() {
     NTSTATUS Status;
     IO_STATUS_BLOCK iosb;
@@ -1266,7 +1270,7 @@ void BtrfsRecv::finish_subvol() {
     num_received++;
 }
 
-// Reads len bytes, or what is left of the stream, and returns how many. A pipe gives them in pieces.
+// Reads len bytes, or up to the end of the stream, and returns the number read. Pipes return data in pieces.
 static ULONG read_stream(HANDLE f, void* data, ULONG len) {
     ULONG got = 0;
 
@@ -1291,7 +1295,7 @@ static ULONG read_stream(HANDLE f, void* data, ULONG len) {
     return got;
 }
 
-// Receives one stream, up to its end command; returns false if there is none.
+// Receives one stream, up to its end command. Returns false if there isn't one.
 bool BtrfsRecv::do_recv(HANDLE f, uint64_t* pos, uint64_t size, const win_handle& parent) {
     try {
         btrfs_stream_header header;
@@ -1375,7 +1379,7 @@ bool BtrfsRecv::do_recv(HANDLE f, uint64_t* pos, uint64_t size, const win_handle
 
                 switch (cmd.cmd) {
                     case BTRFS_SEND_C_SUBVOL:
-                        finish_subvol(); // (btrfs send -e puts several into one stream)
+                        finish_subvol(); // btrfs send -e puts several subvolumes in one stream
                         cmd_subvol(&cmd, data, parent);
                     break;
 
@@ -1483,13 +1487,13 @@ bool BtrfsRecv::do_recv(HANDLE f, uint64_t* pos, uint64_t size, const win_handle
     return true;
 }
 
-// Receives the streams of a file or a pipe, or only the first one.
+// Receives all the streams in a file or pipe, or only the first one if once is set.
 void BtrfsRecv::recv_all(HANDLE f, bool once) {
     LARGE_INTEGER size;
     uint64_t pos = 0;
 
     if (GetFileType(f) != FILE_TYPE_DISK)
-        size.QuadPart = INT64_MAX; // a pipe: it's over when it is
+        size.QuadPart = INT64_MAX; // we don't know the length of a pipe
     else if (!GetFileSizeEx(f, &size))
         throw string_error(IDS_RECV_GETFILESIZEEX_FAILED, GetLastError(), format_message(GetLastError()).c_str());
 
@@ -1543,7 +1547,7 @@ DWORD BtrfsRecv::recv_thread() {
 
         recv_all(f, false);
     } catch (const exception& e) {
-        if (!hwnd) { // RecvSubvolW says what went wrong
+        if (!hwnd) { // RecvSubvolW displays the error
             running = false;
             throw;
         }
@@ -1689,7 +1693,7 @@ void BtrfsRecv::Receive(HANDLE stream, const wstring& path, bool once, void (CAL
     recv_all(stream, once);
 }
 
-// For btrfs.exe: receives what a file or a pipe has, and says what went wrong.
+// Used by btrfs.exe. Receives streams from a file or pipe, and returns any error.
 extern "C" BOOL CALLBACK ReceiveStreamW(HANDLE stream, LPCWSTR path, BOOL once, void (CALLBACK* on_subvol)(LPCWSTR name, BOOL snapshot),
                                         LPWSTR error, ULONG error_len) {
     try {

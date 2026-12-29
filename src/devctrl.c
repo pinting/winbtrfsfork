@@ -49,7 +49,7 @@ static NTSTATUS query_filesystems(void* data, ULONG length) {
     device_extension* Vcb;
     btrfs_filesystem* bfs = NULL;
     ULONG itemsize;
-    USHORT namelen; // of the last device: the buffer is mapped from user mode, so nothing is read back from it
+    USHORT namelen; // namelen of the last device. The buffer is mapped from user mode, so never read this back from it.
 
     Vcb = next_volume(NULL);
 
@@ -281,8 +281,8 @@ NTSTATUS __stdcall drv_device_control(IN PDEVICE_OBJECT DeviceObject, IN PIRP Ir
         goto end;
     }
 
-    // A file or directory doesn't answer for its volume, as on NTFS: GetVolumePathName takes one that does for a mount
-    // point.
+    // As on NTFS, refuse this for files and directories. GetVolumePathName would otherwise treat them as
+    // mount points.
     if (IrpSp->FileObject && IrpSp->FileObject->FsContext && IrpSp->FileObject->FsContext != Vcb->volume_fcb) {
         Status = STATUS_INVALID_PARAMETER;
         goto end;

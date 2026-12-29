@@ -745,7 +745,7 @@ void error_message(HWND hwnd, const char* msg) {
     MessageBoxW(hwnd, wmsg.c_str(), title.c_str(), MB_ICONERROR);
 }
 
-// Passes an error on to btrfs.exe.
+// Returns an error to btrfs.exe.
 void return_error(const exception& e, LPWSTR error, ULONG len) {
     auto msg = utf8_to_utf16(e.what());
 

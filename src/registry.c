@@ -628,7 +628,7 @@ static void read_mappings(PUNICODE_STRING regpath) {
             }
 
             i = i + 1;
-        } while (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW); // (that one is too long to be a mapping)
+        } while (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW); // if it doesn't fit it can't be a mapping
 
         ExFreePool(kvfi);
     }
@@ -707,7 +707,7 @@ static void read_group_mappings(PUNICODE_STRING regpath) {
             }
 
             i = i + 1;
-        } while (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW); // (that one is too long to be a mapping)
+        } while (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW); // if it doesn't fit it can't be a mapping
 
         ExFreePool(kvfi);
     } else if (dispos == REG_CREATED_NEW_KEY) {
@@ -757,7 +757,7 @@ static void get_registry_value(HANDLE h, WCHAR* string, ULONG type, void* val, U
     if ((Status == STATUS_BUFFER_TOO_SMALL || Status == STATUS_BUFFER_OVERFLOW) && kvfilen > 0) {
         kvfi = ExAllocatePoolWithTag(PagedPool, kvfilen, ALLOC_TAG);
 
-        if (!kvfi) { // the caller's handle: read_registry goes on with it, and closes it
+        if (!kvfi) { // don't close the handle, as it belongs to read_registry, which still needs it
             ERR("out of memory\n");
             return;
         }
@@ -882,7 +882,7 @@ void read_registry(PUNICODE_STRING regpath, bool refresh) {
 
                 if (!log_device.Buffer) {
                     ERR("out of memory\n");
-                    log_device.Length = log_device.MaximumLength = 0; // (a length without a buffer was compared, or opened, later)
+                    log_device.Length = log_device.MaximumLength = 0; // otherwise we'd have a length without a buffer
                     ExFreePool(kvfi);
                     ZwClose(h);
                     return;
@@ -960,7 +960,7 @@ void read_registry(PUNICODE_STRING regpath, bool refresh) {
 
                 if (!log_file.Buffer) {
                     ERR("out of memory\n");
-                    log_file.Length = log_file.MaximumLength = 0; // (a length without a buffer was compared, or opened, later)
+                    log_file.Length = log_file.MaximumLength = 0; // otherwise we'd have a length without a buffer
                     ExFreePool(kvfi);
                     ZwClose(h);
                     return;

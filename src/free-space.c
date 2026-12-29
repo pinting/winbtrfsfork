@@ -782,7 +782,7 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
     if (Status == STATUS_NOT_FOUND) {
         TRACE("generating free space cache for chunk %I64x\n", c->offset);
 
-        forget_space(c); // what was loaded before something turned out to be wrong with it
+        forget_space(c); // discard what had been loaded before we found the problem
 
         searchkey.objectid = c->offset;
         searchkey.type = BTRFS_EXTENT_ITEM_KEY;
@@ -816,7 +816,7 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
             }
 
             Status = advance_item(Vcb, &tp, &end, Irp);
-            if (!NT_SUCCESS(Status)) // the extents left out would be taken for free space
+            if (!NT_SUCCESS(Status)) // missing extents would be treated as free space
                 return Status;
         } while (!end);
 
@@ -841,7 +841,7 @@ NTSTATUS load_cache_chunk(device_extension* Vcb, chunk* c, PIRP Irp) {
     Status = load_free_space_cache(Vcb, c, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("load_free_space_cache returned %08lx\n", Status);
-        forget_space(c); // the next try would add everything once more
+        forget_space(c); // otherwise the next attempt would add all of these again
         return Status;
     }
 
@@ -927,8 +927,8 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
 
     *changed = false;
 
-    // It might be slightly higher than what we end up writing, but doing it this way is much
-    // quicker and simpler.
+    // This might be slightly more than what we end up writing, but it's much quicker and simpler to
+    // calculate.
     num_entries = c->space.num + c->deleting.num;
 
     new_cache_size = sizeof(uint64_t) + (num_entries * sizeof(struct btrfs_free_space_entry));
@@ -1278,7 +1278,8 @@ NTSTATUS allocate_cache(device_extension* Vcb, bool* changed, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-/* What will be free after this commit: c->space and c->deleting together, by address, one range at a time. */
+// Goes through what will be free after this commit, i.e. c->space and c->deleting combined, one range at a
+// time in order of address.
 typedef struct {
     space_list* lists[2];
     LIST_ENTRY* next[2];
@@ -1802,7 +1803,7 @@ static NTSTATUS update_chunk_cache_tree_bitmaps(device_extension* Vcb, chunk* c,
             if (len == r.size) {
                 next_free_range(&r);
                 fsi_count++;
-            } else { // the rest is for the next bitmap
+            } else { // leave the rest for the next bitmap
                 r.address += len;
                 r.size -= len;
             }
@@ -1865,7 +1866,7 @@ static NTSTATUS update_chunk_cache_tree(device_extension* Vcb, chunk* c, PIRP Ir
         return Status;
     }
 
-    // A new chunk has no items yet: what was found then is the last one of the chunk before it.
+    // A new chunk has no items yet, so find_item returned the last one of the previous chunk.
     while (tp.item->key.objectid < c->offset) {
         traverse_ptr next_tp;
 

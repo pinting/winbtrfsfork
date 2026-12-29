@@ -308,7 +308,7 @@ NTSTATUS lzo_decompress(uint8_t* inbuf, uint32_t inlen, uint8_t* outbuf, uint32_
         outlen -= stream.outlen;
     } while (inoff < inlen && outlen > 0);
 
-    // the caller gets nothing that was in this memory before
+    // zero what's left, so that the caller doesn't get old memory contents
     if (outlen > 0)
         RtlZeroMemory(&outbuf[outoff], outlen);
 
@@ -886,10 +886,11 @@ typedef struct {
     uint64_t address;
 } comp_part;
 
-// The most parts compressed at once: their buffers, and the one they're joined into, are allocated for them.
+// Maximum number of parts compressed at once. We allocate buffers for all of them, plus one to join them
+// together.
 #define COMPRESS_BATCH_PARTS 32
 
-// Takes len bytes of free data space, from a chunk there is or from a new one.
+// Allocates len bytes of free data space, from an existing chunk or a new one.
 static NTSTATUS alloc_compressed_space(device_extension* Vcb, unsigned int len, chunk** pc, uint64_t* address,
                                        LIST_ENTRY* rollback) {
     NTSTATUS Status;
@@ -954,10 +955,10 @@ static NTSTATUS alloc_compressed_space(device_extension* Vcb, unsigned int len, 
     return Status;
 }
 
-/* Compresses [start_data, end_data) - at most COMPRESS_BATCH_PARTS parts of COMPRESSED_EXTENT_SIZE,
- * each its own extent - and writes it. The parts go together into one piece of free space if there's
- * one, written with one I/O; otherwise each goes wherever there's room for it, so a write needs no more
- * contiguous free space than a part takes. */
+// Compresses and writes [start_data, end_data), up to COMPRESS_BATCH_PARTS parts of COMPRESSED_EXTENT_SIZE,
+// each as a separate extent. If there's enough contiguous free space, they're written together in a single
+// I/O. Otherwise each part goes wherever there's room for it, so we never need more contiguous space than for
+// one part.
 static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_data, uint64_t end_data, void* data,
                                        PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
@@ -989,7 +990,7 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
             ERR("add_calc_job_comp returned %08lx\n", Status);
 
             for (unsigned int j = 0; j < i; j++) {
-                calc_thread_main(fcb->Vcb, parts[j].cj); // no thread may have taken it
+                calc_thread_main(fcb->Vcb, parts[j].cj); // in case no thread has picked it up
                 KeWaitForSingleObject(&parts[j].cj->event, Executive, KernelMode, false, NULL);
                 ExFreePool(parts[j].cj);
             }
@@ -1047,9 +1048,9 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
         ExFreePool(parts[i].cj);
     }
 
-    /* If the first 128 KB of a file is incompressible, give up compressing the file - unless compression
-     * was asked for it by name, with the btrfs.compression property: then the start of the file (a disk
-     * image's header, say) says little about the rest. */
+    // If the first 128 KB of a file is incompressible, give up on compressing it. Don't do this if
+    // compression was requested through the btrfs.compression property, as the beginning of e.g. a disk image
+    // doesn't tell us much about the rest.
 
     if (start_data == 0 && parts[0].compression_type == BTRFS_COMPRESS_NONE && !fcb->Vcb->options.compress_force &&
         fcb->prop_compression == PropCompression_None) {
@@ -1134,7 +1135,7 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
             off += parts[i].outlen;
         }
 
-        // (also if there was an error: the parts are freed below)
+        // do this even after an error, as the parts get freed below
         Status2 = finish_write_batch(fcb->Vcb, &batch);
 
         if (NT_SUCCESS(Status))

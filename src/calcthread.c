@@ -82,7 +82,7 @@ void calc_thread_main(device_extension* Vcb, calc_job* cj) {
 
         cj2->not_started -= num;
 
-        if (cj2->not_started > 0) { // (only checksums are in pieces)
+        if (cj2->not_started > 0) { // only checksum jobs are split into pieces
             cj2->in = src + ((size_t)num * Vcb->superblock.sectorsize);
             cj2->out = (uint8_t*)dest + ((size_t)num * Vcb->csum_size);
         }
@@ -169,8 +169,8 @@ static enum calc_thread_type get_csum_job_type(uint16_t csum_type) {
     }
 }
 
-/* Calculates the checksums of the sectors. Waking other threads up and waiting for them takes as long as the checksums of
- * a good many sectors, so that is only done for more than those. */
+// Calculates the checksums of the given sectors. Waking other threads and waiting for them takes as long as
+// calculating quite a few checksums, so only do this if there are more than that.
 void do_calc_job(device_extension* Vcb, uint8_t* data, uint32_t sectors, void* csum) {
     enum calc_thread_type type = get_csum_job_type(Vcb->superblock.csum_type);
     bool fast = type == calc_thread_crc32c || type == calc_thread_xxhash;

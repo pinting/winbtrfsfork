@@ -217,9 +217,9 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
         switch (de->dir_entry_type) {
             case DirEntryType_File:
             {
-                // Of what was made after the last commit, before a commit failed, there may be no more than the name
-                // (see roll_back). The same goes for a file whose part of the tree can't be read: the others in the
-                // directory have to be listed all the same.
+                // After a failed commit, anything created since the previous one might only exist as a name
+                // (see roll_back). The same applies to files whose part of the tree can't be read. The
+                // directory's other files still have to be listed.
                 bool unknown = !r || (fcb->Vcb->rolled_back && r->treeholder.address == 0);
 
                 if (!unknown) {
@@ -650,8 +650,9 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
     return STATUS_NO_MORE_FILES;
 }
 
-/* Where a listing goes on: at the first name whose index isn't below offset. hash is that of the name that the last call
- * ended with. If it's still there, it's found by that, otherwise the folder is gone through from its beginning. */
+// Finds where to resume a listing, i.e. the first name with an index of at least offset. hash is that of the
+// last name returned. If that name still exists we can start from there, otherwise we have to search from the
+// beginning.
 static dir_child* find_dir_position(fcb* fcb, uint64_t offset, uint32_t hash) {
     LIST_ENTRY* le = &fcb->dir_children_index;
 
@@ -791,7 +792,7 @@ static NTSTATUS list_directory(PIRP Irp) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (fcb->type != BTRFS_FT_DIR) { // the right to list a folder is the one to read a file or a stream
+    if (fcb->type != BTRFS_FT_DIR) { // FILE_LIST_DIRECTORY is the same bit as FILE_READ_DATA, so a file or stream can get this far
         WARN("not a directory\n");
         return STATUS_INVALID_PARAMETER;
     }
@@ -1069,7 +1070,8 @@ static NTSTATUS query_directory(PIRP Irp) {
     if (!ccb)
         return STATUS_INVALID_PARAMETER;
 
-    // The search pattern and the position belong to the handle. Two threads could free the same pattern otherwise.
+    // Protects the handle's search pattern and position, as otherwise two threads could free the same
+    // pattern.
     KeWaitForSingleObject(&ccb->query_dir_mutex, Executive, KernelMode, false, NULL);
 
     Status = list_directory(Irp);

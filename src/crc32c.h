@@ -13,7 +13,7 @@ uint32_t __stdcall calc_crc32c_hw(uint32_t seed, uint8_t* msg, uint32_t msglen);
 uint32_t __stdcall calc_crc32c_sw(uint32_t seed, uint8_t* msg, uint32_t msglen);
 
 #ifdef _AMD64_
-void init_crc32c_parallel(void); // needs SSE 4.2, too
+void init_crc32c_parallel(void); // also needs SSE 4.2
 uint32_t __stdcall calc_crc32c_parallel(uint32_t seed, uint8_t* msg, uint32_t msglen);
 #endif
 

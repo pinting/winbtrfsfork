@@ -67,7 +67,7 @@ NTSTATUS NTAPI NtWriteFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcR
 NTSTATUS NTAPI NtReadFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer,
                           ULONG Length, PLARGE_INTEGER ByteOffset, PULONG Key);
 
-BOOLEAN NTAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength); // RtlGenRandom, of advapi32
+BOOLEAN NTAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength); // RtlGenRandom in advapi32
 #ifdef __cplusplus
 }
 #endif
@@ -676,7 +676,7 @@ static NTSTATUS write_roots(HANDLE h, LIST_ENTRY* roots, uint32_t node_size,
     return STATUS_SUCCESS;
 }
 
-// Random UUIDs (version 4). It's by them that file systems and their devices are told apart.
+// Generates random (version 4) UUIDs, which identify filesystems and devices.
 static bool get_uuids(uint8_t* uuids, unsigned int num) {
     if (!SystemFunction036(uuids, num * BTRFS_UUID_SIZE))
         return false;
@@ -1295,7 +1295,7 @@ static NTSTATUS open_volume(PUNICODE_STRING name, HANDLE* h) {
 
     InitializeObjectAttributes(&attr, name, OBJ_CASE_INSENSITIVE, NULL, NULL);
 
-    // (it's the lock that makes sure nobody else has it open: see lock_volume)
+    // opened shared, as lock_volume is what makes sure that nobody else has it open
     return NtOpenFile(h, FILE_GENERIC_READ | FILE_GENERIC_WRITE, &attr, &iosb,
                       FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_ALERT);
 }
@@ -1316,12 +1316,13 @@ static NTSTATUS try_lock(HANDLE h, unsigned int tries, DWORD wait) {
     return Status;
 }
 
-/* As long as programs have files open on the volume, it can't be locked, and without the lock it can't be written to.
- * Many of them, such as virus scanners, are done in a moment; from the others it's taken away, as its contents are to go
- * anyway. It's mounted anew then, and has to be opened anew. If this fails, *h is NULL or not locked.
- *
- * Many programs also have a look at a volume that has just been mounted. They have to be given the time for it: to
- * dismount it again at once would only bring them back. */
+// The volume can only be written to while it's locked, and it can't be locked while programs have files open
+// on it. Many of these, such as virus scanners, will close them in a moment. For the rest we dismount the
+// volume, as its contents are going to be replaced anyway. It then gets mounted again, and we have to open it
+// again. If this fails, *h is either NULL or not locked.
+//
+// Many programs also look at volumes that have just been mounted. Give them time to do so, as dismounting it
+// again straight away would only bring them back.
 static NTSTATUS lock_volume(PUNICODE_STRING name, HANDLE* h) {
     NTSTATUS Status;
     IO_STATUS_BLOCK iosb;
@@ -1361,7 +1362,7 @@ static bool is_label_valid(PUNICODE_STRING label) {
 
     utf8len = WideCharToMultiByte(CP_UTF8, 0, label->Buffer, label->Length / sizeof(WCHAR), NULL, 0, NULL, NULL);
 
-    return utf8len > 0 && utf8len < BTRFS_LABEL_SIZE; // (it ends with a zero)
+    return utf8len > 0 && utf8len < BTRFS_LABEL_SIZE; // includes a terminating zero
 }
 
 static bool is_power_of_two(ULONG i) {
@@ -1482,7 +1483,7 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
         Label = &empty_label;
     }
 
-    // What can be wrong is found out before anything on the volume is touched.
+    // Check for errors before changing anything on the volume.
 
     if (!is_label_valid(Label)) {
         NtClose(h);
@@ -1491,7 +1492,7 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
 
     size = gli.Length.QuadPart & ~(uint64_t)(sector_size - 1);
 
-    if (size / 10 < 10 * (uint64_t)node_size + 0x20000) { // a chunk gets a tenth, and has to hold all trees
+    if (size / 10 < 10 * (uint64_t)node_size + 0x20000) { // a chunk gets a tenth of the volume, and has to be large enough for all of the trees
         NtClose(h);
         return STATUS_DISK_FULL;
     }

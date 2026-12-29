@@ -15,39 +15,43 @@
  * You should have received a copy of the GNU Lesser General Public Licence
  * along with WinBtrfsFork.  If not, see <http://www.gnu.org/licenses/>. */
 
-/* A write that has to be on the disk before the program goes on would need a commit, which writes a path of blocks in half
- * a dozen trees. Instead, what it changed in the one file is noted in the log: a small tree of trees that only the
- * superblock refers to, on the disk in the format that Linux uses for the same purpose. The superblock with the log is the
- * last commit's, so the volume is that of the last commit and the log says what has been written since. The next commit
- * makes the log superfluous; after a power cut, the next mount takes it in (replay_log).
- *
- * Plain writes to a file that the last commit knows are logged, and new files as a whole, with their names. Whatever else
- * changes a file calls mark_fcb_dirty outside of a write, which sets log_full, and then there's a commit as before (or a new
- * file is logged anew). So a change that nobody thought of here is slow, but not lost.
- *
- * Programs for Windows count on it that with a forced write, all names are safe that were changed before it. If there's one
- * that can't be logged - of a folder, or one that was deleted or renamed - it takes a commit, whatever file it is of.
- *
- * The log's blocks aren't in the extent tree. They are taken from the chunks' free space, and the next commit gives them
- * back in the same way as anything else that it frees: usable once its superblock, without the log, is on the disk. That
- * is also why nothing that the log refers to can be overwritten before.
- *
- * The leaves are kept in memory as they are on the disk. All of this is used with tree_lock held exclusively. */
+// Forced writes need the data to be on disk before the program continues. Doing this through a commit is
+// slow, as it writes a path of blocks in about six different trees. Instead, we write what has changed in
+// this one file to the log. This is a small tree of trees which only the superblock refers to, using the same
+// on-disk format as Linux. The superblock written with the log is otherwise that of the last commit, so the
+// disk has the last commit plus a log of what has been written since. The next commit makes the log obsolete,
+// and after a power cut the next mount replays it (see replay_log).
+//
+// We log normal writes to files known to the last commit, and new files as a whole including their names.
+// Anything else that changes a file calls mark_fcb_dirty outside of a write, which sets log_full. We then
+// have to do a full commit, or for a new file log all of it again. This means that a change we haven't
+// thought of here is slow, but doesn't get lost.
+//
+// Windows programs assume that a forced write also makes every earlier name change safe, regardless of the
+// file. So if there's a name we can't log, i.e. that of a directory or one that was deleted or renamed, we
+// need a commit.
+//
+// The log's blocks aren't in the extent tree. They come out of the chunks' free space, and the next commit
+// returns them the same way as anything else that it frees, meaning they become usable once its superblock
+// (without a log) has been written. For the same reason nothing that the log refers to can get overwritten
+// before then.
+//
+// The leaves are kept in memory in their on-disk format. Everything here needs tree_lock held exclusively.
 
 #include "btrfs_drv.h"
 #include "crc32c.h"
 #include <ntstrsafe.h>
 
-#define MAX_LOG_BLOCKS 48 // more than that, and a commit is due
-#define MAX_LOG_RANGES 512 // of one file, between two forced writes
-#define LOG_METADATA_LEFT 0x800000 // (8 MB) of free space in the metadata chunks is the commit's
+#define MAX_LOG_BLOCKS 48 // if there are more than this, do a commit
+#define MAX_LOG_RANGES 512 // for one file, between two forced writes
+#define LOG_METADATA_LEFT 0x800000 // 8 MB of free metadata space reserved for the commit
 #define MAX_LOG_CSUM_ITEM 2048
 #define MAX_NAME_LEN 255
-#define MAX_LOG_NAMES 1024 // that are looked at for a forced write
+#define MAX_LOG_NAMES 1024 // maximum number of names to check on a forced write
 
 typedef struct _log_block {
     LIST_ENTRY list_entry;
-    uint64_t address; // 0: none yet
+    uint64_t address; // 0 if not allocated yet
     bool dirty;
     uint8_t* data; // nodesize bytes
 } log_block;
@@ -56,13 +60,13 @@ typedef struct {
     LIST_ENTRY list_entry;
     uint64_t root;
     LIST_ENTRY leaves;
-    log_block* node; // above the leaves, if there are several
+    log_block* node; // node above the leaves, if there's more than one
 } log_tree;
 
 typedef struct {
     LIST_ENTRY list_entry;
     uint64_t address;
-    bool replaced; // the last superblock doesn't need it any more, once the next one is written
+    bool replaced; // no longer needed once the next superblock has been written
 } log_space;
 
 typedef struct {
@@ -87,7 +91,7 @@ static __inline uint32_t body_size(device_extension* Vcb) {
     return Vcb->superblock.nodesize - (uint32_t)sizeof(struct btrfs_header);
 }
 
-// where the data of the items ends that are before item i, counted from the end of the header
+// Returns the offset, from the end of the header, where the data of the items preceding item i ends.
 static __inline uint32_t data_end(device_extension* Vcb, log_block* b, uint32_t i) {
     return i == 0 ? body_size(Vcb) : leaf_items(b)[i - 1].offset;
 }
@@ -128,7 +132,7 @@ static void free_log_block(device_extension* Vcb, log_block* b) {
     Vcb->log.num_blocks--;
 }
 
-// The block's place isn't needed once a superblock that doesn't refer to it is on the disk.
+// Marks the space of a block as unused, as of the next superblock that doesn't refer to it.
 static void replace_log_space(device_extension* Vcb, uint64_t address) {
     if (address == 0)
         return;
@@ -149,7 +153,7 @@ static void delete_log_item(device_extension* Vcb, log_block* b, uint32_t i) {
     uint8_t* body = b->data + sizeof(struct btrfs_header);
     uint32_t size = items[i].size, low = items[h->nritems - 1].offset;
 
-    // the data of the items behind it is below its own
+    // the data of later items is stored below this one's
     RtlMoveMemory(body + low + size, body + low, items[i].offset - low);
 
     for (uint32_t j = i + 1; j < h->nritems; j++) {
@@ -160,12 +164,12 @@ static void delete_log_item(device_extension* Vcb, log_block* b, uint32_t i) {
     h->nritems--;
     b->dirty = true;
 
-    // no remains of old data go to the disk
+    // don't write leftover data to disk
     low = data_end(Vcb, b, h->nritems);
     RtlZeroMemory(&items[h->nritems], low - (h->nritems * sizeof(struct btrfs_item)));
 }
 
-// There has to be room for it.
+// The caller has to make sure that there's enough room.
 static void insert_log_item(device_extension* Vcb, log_block* b, uint32_t i, const struct btrfs_key* key, const void* data, uint32_t size) {
     struct btrfs_header* h = leaf_header(b);
     struct btrfs_item* items = leaf_items(b);
@@ -219,12 +223,12 @@ static log_tree* get_log_tree(device_extension* Vcb, uint64_t root) {
     lt->node = NULL;
     InitializeListHead(&lt->leaves);
     InsertTailList(&lt->leaves, &leaf->list_entry);
-    InsertTailList(le, &lt->list_entry); // (before le: the trees are in order)
+    InsertTailList(le, &lt->list_entry); // inserts before le, as the trees are in order
 
     return lt;
 }
 
-// The first item that isn't before the key, or the end of the leaf that the key belongs to.
+// Finds the first item not before key, or the end of the leaf that key belongs in.
 static void find_log_item(log_tree* lt, const struct btrfs_key* key, log_pos* pos) {
     log_block* leaf = CONTAINING_RECORD(lt->leaves.Flink, log_block, list_entry);
     uint32_t from = 0, to;
@@ -254,7 +258,7 @@ static void find_log_item(log_tree* lt, const struct btrfs_key* key, log_pos* po
     pos->item = from;
 }
 
-// Goes on to the next leaf if pos is at the end of one. False at the end of the tree.
+// If pos is at the end of a leaf, moves it to the next one. Returns false at the end of the tree.
 static bool at_log_item(log_pos* pos) {
     while (pos->item >= leaf_header(pos->leaf)->nritems) {
         if (pos->leaf->list_entry.Flink == &pos->lt->leaves)
@@ -267,7 +271,7 @@ static bool at_log_item(log_pos* pos) {
     return true;
 }
 
-// The one before pos, if there is one.
+// Moves pos to the previous item, if there is one.
 static bool previous_log_item(log_pos* pos) {
     while (pos->item == 0) {
         if (pos->leaf->list_entry.Blink == &pos->lt->leaves)
@@ -307,8 +311,8 @@ static NTSTATUS add_log_item(device_extension* Vcb, log_tree* lt, const struct b
         return STATUS_SUCCESS;
     }
 
-    // What is behind the place goes to a new leaf; at the end of a leaf that's nothing, and the item itself does. In the
-    // middle, the leaf is halved, by bytes.
+    // Everything after this position goes into a new leaf. If we're at the end of a leaf there isn't
+    // anything, so the new item goes there instead. Otherwise split the leaf in half by size.
     n = leaf_header(pos.leaf)->nritems;
     half = n;
 
@@ -325,7 +329,7 @@ static NTSTATUS add_log_item(device_extension* Vcb, log_tree* lt, const struct b
         half = max(half, 1);
     }
 
-    if (half == 0) // an item that is too large for a leaf
+    if (half == 0) // item is too large for a leaf
         return STATUS_INTERNAL_ERROR;
 
     right = new_log_block(Vcb);
@@ -350,7 +354,7 @@ static NTSTATUS add_log_item(device_extension* Vcb, log_tree* lt, const struct b
     }
 
     if (leaf_space(Vcb, pos.leaf) < size + sizeof(struct btrfs_item))
-        return STATUS_INSUFFICIENT_RESOURCES; // (a commit, then)
+        return STATUS_INSUFFICIENT_RESOURCES; // the caller does a commit instead
 
     insert_log_item(Vcb, pos.leaf, pos.item, key, data, size);
 
@@ -361,7 +365,7 @@ static uint64_t extent_item_length(const struct btrfs_file_extent_item* ed) {
     return ed->type == BTRFS_FILE_EXTENT_INLINE ? ed->ram_bytes : ed->num_bytes;
 }
 
-// Takes the item at pos out, and a leaf that has become empty. False if nothing comes behind it.
+// Removes the item at pos, and its leaf if that's now empty. Returns false if there's nothing after it.
 static bool drop_log_item(device_extension* Vcb, log_pos* pos) {
     log_block* leaf = pos->leaf;
     bool last = leaf->list_entry.Flink == &pos->lt->leaves;
@@ -383,7 +387,7 @@ static bool drop_log_item(device_extension* Vcb, log_pos* pos) {
     return !last;
 }
 
-// Takes out all that the log has of a file, but for its checksums, which do no harm.
+// Removes everything the log has for a file, except for its checksums, which are harmless.
 static void remove_logged_file(device_extension* Vcb, log_tree* lt, uint64_t inode) {
     const struct btrfs_key key = { inode, 0, 0 };
     log_pos pos;
@@ -397,8 +401,9 @@ static void remove_logged_file(device_extension* Vcb, log_tree* lt, uint64_t ino
     }
 }
 
-/* Takes the file's extents in the range out of the log. One that is only partly in the range extends the range: what is
- * in the log has to be what the file has there, and extents that have been split or cut since are logged anew. */
+// Removes the file's extents within the range from the log. If an extent is only partly within the range, the
+// range gets extended. The log has to match what the file has now, so any extents that have since been split
+// or truncated have to be logged again.
 static void remove_logged_extents(device_extension* Vcb, log_tree* lt, uint64_t inode, uint64_t* start, uint64_t* end) {
     const struct btrfs_key key = { inode, BTRFS_EXTENT_DATA_KEY, 0 };
     bool again;
@@ -439,8 +444,8 @@ static void remove_logged_extents(device_extension* Vcb, log_tree* lt, uint64_t 
     } while (again);
 }
 
-/* Checksums belong to a place on the disk. Nothing is written there a second time before the next commit, so those that are
- * in the log already are right, and only the others are added. */
+// Checksums belong to an address on disk, which won't be written again before the next commit. So any already
+// in the log are still correct, and we only have to add the others.
 static NTSTATUS log_checksums(device_extension* Vcb, log_tree* lt, uint64_t address, uint64_t sectors, const uint8_t* csum) {
     const uint64_t most = min(MAX_LOG_CSUM_ITEM, body_size(Vcb) / 4) / Vcb->csum_size;
 
@@ -491,7 +496,7 @@ static NTSTATUS log_checksums(device_extension* Vcb, log_tree* lt, uint64_t addr
     return STATUS_SUCCESS;
 }
 
-// a part of the file without data, in so many words: replaying it has to remove what the last commit has there
+// Logs an explicit hole, so that replaying the log removes whatever the last commit has there.
 static NTSTATUS log_hole(device_extension* Vcb, log_tree* lt, uint64_t inode, uint64_t start, uint64_t end) {
     const struct btrfs_key key = { inode, BTRFS_EXTENT_DATA_KEY, start };
     struct btrfs_file_extent_item ed;
@@ -504,7 +509,7 @@ static NTSTATUS log_hole(device_extension* Vcb, log_tree* lt, uint64_t inode, ui
     return add_log_item(Vcb, lt, &key, &ed, sizeof(ed));
 }
 
-// Logs what the file has in the range.
+// Logs the file's contents within the range.
 static NTSTATUS log_range(log_tree* lt, fcb* fcb, uint64_t start, uint64_t end) {
     device_extension* Vcb = fcb->Vcb;
     uint64_t file_end = sector_align(fcb->inode_item.size, Vcb->superblock.sectorsize), done;
@@ -515,7 +520,8 @@ static NTSTATUS log_range(log_tree* lt, fcb* fcb, uint64_t start, uint64_t end) 
     if (start >= end)
         return STATUS_SUCCESS;
 
-    // The range may begin or end within an extent, which is logged as a whole. That can reach others that are in the log.
+    // Extents are always logged as a whole. If the range starts or ends partway through one, the larger range
+    // might overlap others already in the log.
     while (true) {
         uint64_t old_start, old_end;
 
@@ -559,7 +565,7 @@ static NTSTATUS log_range(log_tree* lt, fcb* fcb, uint64_t start, uint64_t end) 
         if (ext->offset >= end)
             break;
 
-        if (ed->type == BTRFS_FILE_EXTENT_INLINE && fcb->created && ext->offset == 0) { // (it's all that the file has)
+        if (ed->type == BTRFS_FILE_EXTENT_INLINE && fcb->created && ext->offset == 0) { // nothing else in the file in this case
             const struct btrfs_key inline_key = { fcb->inode, BTRFS_EXTENT_DATA_KEY, 0 };
 
             return add_log_item(Vcb, lt, &inline_key, ed, ext->datalen);
@@ -577,7 +583,7 @@ static NTSTATUS log_range(log_tree* lt, fcb* fcb, uint64_t start, uint64_t end) 
         if (ed->disk_num_bytes != 0) {
             chunk* c = get_chunk_from_address(Vcb, ed->disk_bytenr);
 
-            // the last commit has to know the chunk, or the log would refer to nowhere
+            // if the last commit doesn't know this chunk, the log can't refer to it
             if (!c || c->created || c->reloc || c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6))
                 return STATUS_NOT_SUPPORTED;
 
@@ -606,7 +612,7 @@ static NTSTATUS log_range(log_tree* lt, fcb* fcb, uint64_t start, uint64_t end) 
     return STATUS_SUCCESS;
 }
 
-/* Notes that a write changes this part of the file. The file's Resource is held exclusively. */
+// Records that a write has changed this part of the file. Called with the file's Resource held exclusively.
 void add_log_range(fcb* fcb, uint64_t start, uint64_t end) {
     log_ranges* lr = &fcb->log_ranges;
     uint32_t i, j;
@@ -614,7 +620,7 @@ void add_log_range(fcb* fcb, uint64_t start, uint64_t end) {
     if (fcb->log_full || start >= end)
         return;
 
-    // the first one that ends there or behind it, from the back as most files grow there
+    // Find the first range ending at start or after it. Search backwards, as most files grow at the end.
     for (i = lr->num; i > 0 && lr->range[i - 1].end >= start; i--) { }
 
     for (j = i; j < lr->num && lr->range[j].start <= end; j++) {
@@ -622,7 +628,7 @@ void add_log_range(fcb* fcb, uint64_t start, uint64_t end) {
         end = max(end, lr->range[j].end);
     }
 
-    if (i == j) { // none that it touches
+    if (i == j) { // doesn't touch any existing range
         if (lr->num == lr->max) {
             uint32_t most = lr->max == 0 ? 8 : lr->max * 2;
             log_range_t* range = most <= MAX_LOG_RANGES ? ExAllocatePoolWithTag(PagedPool, most * sizeof(log_range_t), ALLOC_TAG) : NULL;
@@ -652,7 +658,7 @@ void add_log_range(fcb* fcb, uint64_t start, uint64_t end) {
     lr->range[i].end = end;
 }
 
-// The commit has written the file: nothing of it is left to log.
+// Called when the file has been written by a commit, so that there's nothing left to log.
 void forget_log_ranges(fcb* fcb) {
     fcb->log_full = false;
     fcb->log_changed = false;
@@ -700,8 +706,8 @@ void free_log(device_extension* Vcb) {
     }
 }
 
-/* A commit begins: its superblock will have no log. The blocks go to the chunks' lists of what it frees, and stay as they
- * are until that superblock is on the disk. */
+// Called at the beginning of a commit, whose superblock won't have a log. The blocks go into the chunks'
+// deleting lists, and mustn't be overwritten until that superblock is on disk.
 NTSTATUS end_log(device_extension* Vcb) {
     free_log_trees(Vcb);
     Vcb->log.broken = false;
@@ -747,7 +753,7 @@ static NTSTATUS note_log_space(device_extension* Vcb, uint64_t address) {
     return STATUS_SUCCESS;
 }
 
-// Whether the metadata chunks have so much free space that the log's blocks can't be what the next commit lacks.
+// Whether there's enough free metadata space that the log can't take away what the next commit needs.
 static bool room_for_log(device_extension* Vcb) {
     uint64_t left = 0;
 
@@ -844,7 +850,7 @@ static NTSTATUS queue_log_block(device_extension* Vcb, LIST_ENTRY* writes, log_b
     return STATUS_SUCCESS;
 }
 
-// Makes the node above a tree's leaves, if it needs one, and says where the tree begins.
+// Creates the node above a tree's leaves if it needs one, and returns the address of the root.
 static NTSTATUS queue_log_tree(device_extension* Vcb, LIST_ENTRY* writes, log_tree* lt, log_block** root, bool* changed) {
     bool several = lt->leaves.Flink->Flink != &lt->leaves;
     struct btrfs_key_ptr* ptr;
@@ -889,7 +895,7 @@ static NTSTATUS queue_log_tree(device_extension* Vcb, LIST_ENTRY* writes, log_tr
 
     *root = lt->node;
 
-    // (a leaf that has become empty and gone leaves the others as they are: then the number differs)
+    // if an empty leaf has been removed, the others don't change but the count does
     ptr = (struct btrfs_key_ptr*)(lt->node->data + sizeof(struct btrfs_header));
 
     for (LIST_ENTRY* le = lt->leaves.Flink; le != &lt->leaves; le = le->Flink) {
@@ -920,7 +926,7 @@ static NTSTATUS queue_log_tree(device_extension* Vcb, LIST_ENTRY* writes, log_tr
     return queue_log_block(Vcb, writes, lt->node, 1);
 }
 
-// Queues all blocks that have changed, up to the tree that has the others' roots.
+// Queues all changed blocks for writing, including those of the tree containing the other trees' roots.
 static NTSTATUS queue_log(device_extension* Vcb, LIST_ENTRY* writes) {
     log_block* top = Vcb->log.top;
     NTSTATUS Status;
@@ -989,7 +995,8 @@ static void log_is_written(device_extension* Vcb) {
         }
     }
 
-    // What the superblock before this one referred to can be used again. If that fails, the next commit gives it back.
+    // The space used by the superblock before this one can be used again. If this fails, the next commit
+    // frees it.
     le = Vcb->log.space.Flink;
     while (le != &Vcb->log.space) {
         log_space* ls = CONTAINING_RECORD(le, log_space, list_entry);
@@ -1047,7 +1054,7 @@ static NTSTATUS write_log(device_extension* Vcb) {
     return STATUS_SUCCESS;
 }
 
-// Whether this is the only name of a file without peculiarities, neither of which the last commit knows.
+// Whether this is an ordinary file which the last commit doesn't know about, and this is its only name.
 static bool is_new_file(const file_ref* fileref) {
     const fcb* fcb = fileref->fcb;
 
@@ -1057,7 +1064,7 @@ static bool is_new_file(const file_ref* fileref) {
            !fcb->subvol->dropped;
 }
 
-// Whether the log can have all names that have changed since the last commit.
+// Whether the log can contain every name that has changed since the last commit.
 static bool can_log_names(device_extension* Vcb) {
     unsigned int num = 0;
 
@@ -1067,7 +1074,7 @@ static bool can_log_names(device_extension* Vcb) {
         if (++num > MAX_LOG_NAMES)
             return false;
 
-        // (one that came and went again has never been on the disk)
+        // a file that was created and deleted again has never been on disk
         if (!(fileref->created && fileref->deleted) && !is_new_file(fileref))
             return false;
     }
@@ -1075,7 +1082,7 @@ static bool can_log_names(device_extension* Vcb) {
     return true;
 }
 
-// Whether all that the program could rely on after a commit is in what would be logged.
+// Whether what we'd log contains everything that a program could rely on after a commit.
 static bool can_log(device_extension* Vcb, fcb* fcb) {
     if (!Vcb->log.possible || Vcb->log.broken || Vcb->options.no_log || Vcb->balance.thread)
         return false;
@@ -1109,7 +1116,7 @@ static NTSTATUS log_xattr(log_tree* lt, const fcb* fcb, const char* name, uint16
 
     find_log_item(lt, &key, &pos);
 
-    // two names with the same hash share an item: too rare to be worth it
+    // names with the same hash share an item, which is too rare to be worth handling
     if (size > body_size(fcb->Vcb) / 2 || (at_log_item(&pos) && keycmp(leaf_items(pos.leaf)[pos.item].key, key) == 0))
         return STATUS_NOT_SUPPORTED;
 
@@ -1131,7 +1138,7 @@ static NTSTATUS log_xattr(log_tree* lt, const fcb* fcb, const char* name, uint16
     return Status;
 }
 
-// What a commit would store besides the file's data: permissions, attributes and the like.
+// Logs what a commit would store in addition to the file's data, i.e. permissions, attributes and so on.
 static NTSTATUS log_xattrs(log_tree* lt, const fcb* fcb) {
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -1166,7 +1173,7 @@ static NTSTATUS log_xattrs(log_tree* lt, const fcb* fcb) {
     return Status;
 }
 
-// Logs a new file as it is now, in place of what the log may have of it.
+// Logs a new file in its current state, replacing anything already in the log for it.
 static NTSTATUS log_new_file(log_tree* lt, const file_ref* fileref) {
     const ANSI_STRING* name = &fileref->dc->utf8;
     const uint32_t ref_size = (uint32_t)sizeof(struct btrfs_inode_ref) + name->Length;
@@ -1210,7 +1217,7 @@ static NTSTATUS log_new_file(log_tree* lt, const file_ref* fileref) {
     return Status;
 }
 
-// Has the log contain all new files, and none that is no more.
+// Makes sure that the log has all new files, and none that no longer exist.
 static NTSTATUS log_names(device_extension* Vcb, bool* changed) {
     for (LIST_ENTRY* le = Vcb->dirty_filerefs.Flink; le != &Vcb->dirty_filerefs; le = le->Flink) {
         file_ref* fileref = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
@@ -1261,7 +1268,7 @@ static NTSTATUS log_file(device_extension* Vcb, fcb* fcb) {
     return Status;
 }
 
-// Linux wouldn't have a tree in its log that has nothing in it.
+// Linux never has an empty tree in its log.
 static bool has_empty_tree(device_extension* Vcb) {
     for (LIST_ENTRY* le = Vcb->log.trees.Flink; le != &Vcb->log.trees; le = le->Flink) {
         const log_tree* lt = CONTAINING_RECORD(le, log_tree, list_entry);
@@ -1273,9 +1280,9 @@ static bool has_empty_tree(device_extension* Vcb) {
     return false;
 }
 
-/* Has what was written to the file be on the disk, and all names, without a commit. STATUS_NOT_SUPPORTED: it takes one.
- * After any other failure it takes one, too: the log in memory may be anything then, and Vcb->log.broken says so until the
- * commit. */
+// Makes sure that everything written to the file is on disk, and all names, without doing a commit. Returns
+// STATUS_NOT_SUPPORTED if this needs a commit. This is also the case for any other error, as the log in
+// memory could then be in any state. Vcb->log.broken is set until the commit in that case.
 NTSTATUS log_writes(device_extension* Vcb, fcb* fcb) {
     NTSTATUS Status;
     bool changed = false;
@@ -1289,7 +1296,7 @@ NTSTATUS log_writes(device_extension* Vcb, fcb* fcb) {
 
     Status = log_names(Vcb, &changed);
 
-    if (NT_SUCCESS(Status) && fcb->created && !fcb->logged) // (nothing in the list was its name)
+    if (NT_SUCCESS(Status) && fcb->created && !fcb->logged) // its name wasn't in the list
         Status = STATUS_NOT_SUPPORTED;
 
     if (NT_SUCCESS(Status) && fcb->log_changed) {
@@ -1313,15 +1320,17 @@ NTSTATUS log_writes(device_extension* Vcb, fcb* fcb) {
     return Status;
 }
 
-/* The other direction: a mount takes in what the log has. It's read and checked as a whole first. Linux logs more than we
- * do - folders, attributes, deletions - and what isn't known here with certainty is left to it: the volume is read-only
- * then, and the log stays. */
+// Replaying the log when mounting
+//
+// We read and check the whole log first. Linux logs more than we do, such as directories, attributes and
+// deletions. If there's anything that we don't know for certain how to handle, we leave the log for Linux to
+// replay, and mount the volume readonly.
 
 typedef struct {
     LIST_ENTRY list_entry;
     root* subvol;
     struct btrfs_key key;
-    bool new_file; // that the last commit doesn't know (of an INODE_ITEM)
+    bool new_file; // for an INODE_ITEM, the last commit doesn't have this file
     uint32_t size;
     uint8_t data[1];
 } replay_item;
@@ -1333,20 +1342,20 @@ typedef struct {
     uint64_t inode;
     root* subvol;
     chunk* c;
-    bool known; // to the last commit
-    bool several; // inodes refer to it
+    bool known; // exists in the last commit
+    bool several; // more than one inode refers to it
 } replay_extent;
 
 typedef struct {
-    LIST_ENTRY items; // of all files, in the order of the log
+    LIST_ENTRY items; // all files' items, in log order
     LIST_ENTRY csums;
-    LIST_ENTRY blocks; // replay_extents: where the log itself is
+    LIST_ENTRY blocks; // replay_extents, the log's own blocks
     LIST_ENTRY extents;
 } replay;
 
 static void free_replay_list(LIST_ENTRY* list) {
     while (!IsListEmpty(list)) {
-        ExFreePool(RemoveHeadList(list)); // (list_entry comes first in both)
+        ExFreePool(RemoveHeadList(list)); // list_entry is the first member in both
     }
 }
 
@@ -1412,7 +1421,8 @@ static NTSTATUS add_replay_item(LIST_ENTRY* list, root* subvol, const tree_data*
     return STATUS_SUCCESS;
 }
 
-/* Copies the items of one of the log's trees, and notes where its blocks are. subvol is NULL for the tree of the trees. */
+// Copies the items of one of the log's trees, and records the addresses of its blocks. subvol is NULL for the
+// tree containing the roots.
 static NTSTATUS read_log_tree(device_extension* Vcb, uint64_t address, root* subvol, LIST_ENTRY* items, replay* rp, PIRP Irp) {
     struct btrfs_key searchkey = { 0, 0, 0 };
     root* r = new_log_root(BTRFS_TREE_LOG_OBJECTID, address, Vcb->superblock.generation);
@@ -1435,7 +1445,7 @@ static NTSTATUS read_log_tree(device_extension* Vcb, uint64_t address, root* sub
             Status = advance_item(Vcb, &tp, &end, Irp);
     }
 
-    if (Status == STATUS_NOT_FOUND) // (empty)
+    if (Status == STATUS_NOT_FOUND) // empty
         Status = STATUS_SUCCESS;
 
     for (LIST_ENTRY* le = Vcb->trees.Flink; le != &Vcb->trees && NT_SUCCESS(Status); le = le->Flink) {
@@ -1505,7 +1515,7 @@ static NTSTATUS read_log(device_extension* Vcb, replay* rp, PIRP Irp) {
     return Status;
 }
 
-// What the last commit has under this key. NULL, with STATUS_SUCCESS: nothing.
+// Looks up key in the last commit. If it doesn't exist, td is set to NULL and we return STATUS_SUCCESS.
 static NTSTATUS find_exact(device_extension* Vcb, root* r, const struct btrfs_key* key, tree_data** td, PIRP Irp) {
     traverse_ptr tp;
     NTSTATUS Status = find_item(Vcb, r, &tp, key, false, Irp);
@@ -1527,8 +1537,8 @@ static bool is_free_space(chunk* c, uint64_t address, uint64_t length) {
     return s && s->address <= address && s->address + s->size >= address + length;
 }
 
-/* Finds out what the log's extent is to the last commit: one that it has, or free space, of which it's taken here so that
- * nothing else gets it. Anything else, and the log isn't of this volume. */
+// Works out whether an extent in the log is one that the last commit already has, or free space, in which
+// case we allocate it here so that nothing else can. If it's neither, the log doesn't belong to this volume.
 static NTSTATUS claim_replay_extent(device_extension* Vcb, replay_extent* re, bool data, PIRP Irp) {
     const struct btrfs_key key = { re->address, BTRFS_EXTENT_ITEM_KEY, re->length };
     tree_data* td = NULL;
@@ -1584,7 +1594,7 @@ static replay_extent* find_replay_extent(replay* rp, uint64_t address, uint64_t 
     return NULL;
 }
 
-/* The checksums for so many sectors. found is false if the log doesn't have all of them. */
+// Gets the checksums for this many sectors. found is set to false if the log doesn't have all of them.
 static NTSTATUS get_replay_csums(device_extension* Vcb, replay* rp, uint64_t address, uint64_t sectors, void** pcsum, bool* found) {
     uint64_t have = 0;
     uint8_t* csum = ExAllocatePoolWithTag(PagedPool, (SIZE_T)(sectors * Vcb->csum_size), ALLOC_TAG);
@@ -1629,7 +1639,7 @@ static bool data_has_csums(const struct btrfs_inode_item* ii, const struct btrfs
     return !(ii->flags & BTRFS_INODE_NODATASUM) && ed->type == BTRFS_FILE_EXTENT_REG && ed->disk_num_bytes != 0;
 }
 
-// Whether the DIR_ITEM of a folder has the name: those with the same hash are one behind the other.
+// Whether a directory's DIR_ITEM contains the name. Names with the same hash are stored one after the other.
 static bool has_name(const tree_data* td, const char* name, uint16_t name_len) {
     const uint8_t* p = td->data;
     uint32_t left = td->size;
@@ -1639,7 +1649,7 @@ static bool has_name(const tree_data* td, const char* name, uint16_t name_len) {
         uint32_t size = (uint32_t)sizeof(struct btrfs_dir_item) + di->name_len + di->data_len;
 
         if (size > left)
-            return true; // (damaged: nothing is added to that)
+            return true; // the item is damaged, so don't add anything to it
 
         if (di->name_len == name_len && RtlCompareMemory(&di[1], name, name_len) == name_len)
             return true;
@@ -1651,7 +1661,8 @@ static bool has_name(const tree_data* td, const char* name, uint16_t name_len) {
     return left > 0;
 }
 
-// Whether a new file's name can be made: its folder is there, and has nothing of that name.
+// Whether a new file's name can be created, i.e. whether its directory exists and doesn't already have that
+// name.
 static NTSTATUS check_new_name(device_extension* Vcb, replay* rp, const replay_item* ri, PIRP Irp) {
     const struct btrfs_inode_ref* ref = (const struct btrfs_inode_ref*)ri->data;
     const struct btrfs_key folder = { ri->key.offset, BTRFS_INODE_ITEM_KEY, 0 };
@@ -1716,7 +1727,7 @@ static NTSTATUS check_logged_inode(device_extension* Vcb, replay_item* ri, PIRP 
     if (!NT_SUCCESS(Status))
         return Status;
 
-    if (!td) { // its name is in the log, too: see check_log
+    if (!td) { // its name has to be in the log as well, see check_log
         ri->new_file = true;
 
         return (ii->mode & __S_IFMT) == __S_IFREG && ii->nlink == 1 && ri->key.offset == 0 && ri->key.objectid > BTRFS_FIRST_FREE_OBJECTID &&
@@ -1728,7 +1739,7 @@ static NTSTATUS check_logged_inode(device_extension* Vcb, replay_item* ri, PIRP 
 
     old = (const struct btrfs_inode_item*)td->data;
 
-    // (a file that has become shorter may have extents behind its end that the log doesn't speak of)
+    // if a file has got shorter, there might be extents past its end that the log doesn't mention
     if ((ii->mode & __S_IFMT) != __S_IFREG || ii->mode != old->mode || ii->uid != old->uid || ii->gid != old->gid ||
         ii->nlink != old->nlink || ii->nlink == 0 || ii->generation != old->generation || ii->size < old->size)
         return STATUS_NOT_SUPPORTED;
@@ -1805,7 +1816,7 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
             Status = check_new_name(Vcb, rp, ri, Irp);
             names++;
         } else if (inode->new_file && ri->key.type == BTRFS_XATTR_ITEM_KEY)
-            Status = STATUS_SUCCESS; // (check_tree_item has seen it)
+            Status = STATUS_SUCCESS; // already validated by check_tree_item
         else if (inode->new_file && ri->key.type == BTRFS_EXTENT_DATA_KEY && from == 0 &&
                  is_whole_inline_file(ri, (struct btrfs_inode_item*)inode->data)) {
             Status = STATUS_SUCCESS;
@@ -1813,7 +1824,7 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
         } else if (!inode->new_file && (ri->key.type == BTRFS_INODE_REF_KEY || ri->key.type == BTRFS_INODE_EXTREF_KEY)) {
             tree_data* td;
 
-            // Linux adds the file's names. If the last commit has the same, they are nothing new.
+            // Linux logs the file's names as well. These are fine if the last commit has the same ones.
             Status = find_exact(Vcb, ri->subvol, &ri->key, &td, Irp);
 
             if (NT_SUCCESS(Status) && (!td || td->size != ri->size || RtlCompareMemory(td->data, ri->data, ri->size) != ri->size))
@@ -1836,7 +1847,7 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
     return inode && inode->new_file && names != 1 ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
 }
 
-// Takes the log's space, and sees whether there are checksums for all data that is new.
+// Allocates the space used by the log, and checks that there are checksums for all new data.
 static NTSTATUS claim_log(device_extension* Vcb, replay* rp, PIRP Irp) {
     replay_item* inode = NULL;
     NTSTATUS Status;
@@ -1899,20 +1910,20 @@ static NTSTATUS replay_extent_item(device_extension* Vcb, replay* rp, fcb* fcb, 
 
     if (ed->disk_num_bytes == 0) {
         Status = excise_extents(Vcb, fcb, ri->key.offset, ri->key.offset + ed->num_bytes, Irp, NULL);
-        return Status; // (what isn't there is a hole)
+        return Status; // anything missing is a hole
     }
 
     re = find_replay_extent(rp, ed->disk_bytenr, ed->disk_num_bytes);
 
     if (data_has_csums(ii, ed)) {
-        // (of an extent that the last commit has, the checksum tree may have them already)
+        // if the last commit has the extent, its checksums might already be in the checksum tree
         Status = get_replay_csums(Vcb, rp, ed->disk_bytenr + (plain ? ed->offset : 0),
                                   (plain ? ed->num_bytes : ed->disk_num_bytes) >> Vcb->sector_shift, &csum, &found);
         if (!NT_SUCCESS(Status))
             return Status;
     }
 
-    // Its reference first: the old extent may be the same one, a part of which has been written since.
+    // Add this reference first, as the old extent might be the same one, partially overwritten since.
     if (re->known)
         Status = update_changed_extent_ref(Vcb, re->c, ed->disk_bytenr, ed->disk_num_bytes, fcb->subvol->id, fcb->inode,
                                            ri->key.offset - ed->offset, 1, no_csum, false, Irp, NULL);
@@ -1951,7 +1962,7 @@ static NTSTATUS insert_copy(device_extension* Vcb, root* r, uint64_t inode, uint
     return Status;
 }
 
-// Adds a new file's name to its folder in the tree.
+// Adds a new file's name to its directory in the tree.
 static NTSTATUS replay_name_items(device_extension* Vcb, const replay_item* ri, PIRP Irp) {
     const struct btrfs_inode_ref* ref = (const struct btrfs_inode_ref*)ri->data;
     const struct btrfs_key key = { ri->key.offset, BTRFS_DIR_ITEM_KEY, calc_crc32c(0xfffffffe, (uint8_t*)&ref[1], ref->name_len) };
@@ -1994,7 +2005,7 @@ static NTSTATUS replay_name_items(device_extension* Vcb, const replay_item* ri, 
     Status = insert_copy(Vcb, ri->subvol, ri->key.offset, BTRFS_DIR_INDEX_KEY, ref->index, di, size, Irp);
 
     if (NT_SUCCESS(Status) && same_hash) {
-        Status = find_item(Vcb, ri->subvol, &tp, &key, false, Irp); // (the leaf may be another one now)
+        Status = find_item(Vcb, ri->subvol, &tp, &key, false, Irp); // the leaf might have changed
 
         if (NT_SUCCESS(Status))
             Status = delete_tree_item(Vcb, &tp);
@@ -2008,7 +2019,7 @@ static NTSTATUS replay_name_items(device_extension* Vcb, const replay_item* ri, 
     return Status;
 }
 
-// Adds it to the folder as it is in memory, where the root always is.
+// Adds the name to the directory in memory. The root is always loaded.
 static NTSTATUS replay_name(device_extension* Vcb, const replay_item* ri, PIRP Irp) {
     const struct btrfs_inode_ref* ref = (const struct btrfs_inode_ref*)ri->data;
     ANSI_STRING utf8 = { ref->name_len, ref->name_len, (char*)&ref[1] };
@@ -2051,7 +2062,7 @@ static NTSTATUS replay_name(device_extension* Vcb, const replay_item* ri, PIRP I
     if (!NT_SUCCESS(Status))
         goto end;
 
-    // its place is the one that it had, not the next
+    // it keeps its original index, rather than getting the next one
     ExAcquireResourceExclusiveLite(&folder->nonpaged->dir_children_lock, true);
     RemoveEntryList(&dc->list_entry_index);
     dc->index = ref->index;
@@ -2078,7 +2089,7 @@ end:
     return Status;
 }
 
-// Makes a new file, but for the extents that aren't in the tree itself: replay_file adds those.
+// Creates a new file, except for its regular extents, which replay_file adds.
 static NTSTATUS replay_new_file(device_extension* Vcb, replay* rp, replay_item* inode, PIRP Irp) {
     root* r = inode->subvol;
     NTSTATUS Status;
@@ -2144,7 +2155,7 @@ static NTSTATUS replay_file(device_extension* Vcb, replay* rp, replay_item* inod
 
         fcb->inode_item = *ii;
 
-        // counted anew: Linux leaves that to whoever takes the log in
+        // calculate this again, as Linux doesn't update it when logging
         for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
             extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
@@ -2167,8 +2178,8 @@ static NTSTATUS replay_file(device_extension* Vcb, replay* rp, replay_item* inod
     return Status;
 }
 
-/* Called by the mount, which has tree_lock, for a volume whose superblock has a log. Afterwards the volume is as if the
- * log's changes had been committed, or read-only and as it was on the disk. */
+// Called when mounting a volume whose superblock has a log, with tree_lock held. Afterwards the volume is
+// either as if the log's changes had been committed, or readonly and unchanged.
 void replay_log(device_extension* Vcb, PIRP Irp) {
     replay rp;
     NTSTATUS Status;
@@ -2201,7 +2212,7 @@ void replay_log(device_extension* Vcb, PIRP Irp) {
         }
 
         if (NT_SUCCESS(Status))
-            Status = do_write(Vcb, Irp); // (which makes the volume read-only if it fails)
+            Status = do_write(Vcb, Irp); // this makes the volume readonly if it fails
 
         if (NT_SUCCESS(Status))
             WARN("took in the changes that were in the log\n");

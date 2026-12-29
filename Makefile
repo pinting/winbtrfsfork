@@ -14,8 +14,8 @@ BUILD_TYPE ?= Release
 BUILD := build/$(BUILD_TYPE)
 CERT := build/test-signing
 
-# The driver is built by Clang (see clang-mingw64.cmake), the rest by GCC. The compilers of some
-# distributions lack things it needs, which src/mingw-compat.h adds.
+# The driver is compiled with Clang (see clang-mingw64.cmake), and everything else with GCC.
+# src/mingw-compat.h adds things that are missing from the compilers of some distributions.
 FLAGS := -idirafter /usr/x86_64-w64-mingw32/include/ddk -include $(CURDIR)/src/mingw-compat.h
 
 .PHONY: all clean

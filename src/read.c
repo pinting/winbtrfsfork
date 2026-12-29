@@ -43,7 +43,7 @@ typedef struct {
 
 typedef struct {
     KEVENT Event;
-    NTSTATUS Status; // the error of a device that failed to read
+    NTSTATUS Status; // error from a device that couldn't be read
     chunk* c;
     uint64_t address;
     uint32_t buflen;
@@ -55,7 +55,7 @@ typedef struct {
     bool tree;
     read_data_stripe* stripes;
     uint8_t* va;
-    ULONG* unread; // NULL, or the sectors that no disk has delivered
+    ULONG* unread; // bitmap of sectors that couldn't be read from any disk, or NULL
     RTL_BITMAP unread_bmp;
 } read_data_context;
 
@@ -243,7 +243,8 @@ bool check_sector_csum(device_extension* Vcb, void* buf, void* csum) {
     return false;
 }
 
-// Marks the sectors of a failed read, and those of a missing device: without a checksum, nothing else tells them from good ones.
+// Marks the sectors of failed reads and missing devices. Without checksums there's no other way of telling
+// that they're bad.
 static NTSTATUS find_unread_sectors(device_extension* Vcb, uint64_t reladdr, uint32_t length, read_data_context* context, struct btrfs_chunk* ci,
                                     device** devices) {
     ULONG sectors = length >> Vcb->sector_shift;
@@ -271,7 +272,7 @@ static NTSTATUS find_unread_sectors(device_extension* Vcb, uint64_t reladdr, uin
             get_raid0_offset(sectaddr, ci->stripe_len, ci->num_stripes / ci->sub_stripes, &off, &stripe);
             first = stripe * ci->sub_stripes;
             copies = ci->sub_stripes;
-        } else // DUP: only one of its copies was asked for
+        } else // DUP, where only one copy was requested
             copies = ci->num_stripes;
 
         for (uint16_t j = first; j < first + copies; j++) {
@@ -290,18 +291,18 @@ static __inline bool sector_unread(read_data_context* context, ULONG i) {
 }
 
 static bool sector_bad(device_extension* Vcb, read_data_context* context, uint8_t* buf, ULONG i, void* csum) {
-    if (csum) // if it's right, it doesn't matter where the data comes from
+    if (csum) // if this matches it doesn't matter where the data came from
         return !check_sector_csum(Vcb, buf + (i << Vcb->sector_shift), csum);
 
     return sector_unread(context, i);
 }
 
-// What to say about data that couldn't be recovered
+// Returns the error to use for data that couldn't be recovered.
 static __inline NTSTATUS unrecovered_status(read_data_context* context) {
     return NT_SUCCESS(context->Status) ? STATUS_CRC_ERROR : context->Status;
 }
 
-// The device's read failed as a whole: it may still have this one sector.
+// The read from this device failed, but this particular sector might still be readable.
 static bool reread_sector(device_extension* Vcb, read_data_context* context, struct btrfs_chunk* ci, device** devices, uint16_t stripe,
                           uint64_t off, uint8_t* sector, void* csum) {
     NTSTATUS Status;
@@ -654,7 +655,7 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
         ULONG sectors = length >> Vcb->sector_shift;
         uint8_t* sector;
         void* ptr = context->csum;
-        bool rewrite = !Vcb->readonly; // until a write fails: that disk may be past repair
+        bool rewrite = !Vcb->readonly; // cleared if a write fails, as the disk might be beyond repair
 
         sector = alloc_patiently(NonPagedPool, Vcb->superblock.sectorsize);
         if (!sector) {
@@ -907,7 +908,7 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
         ULONG sectors = length >> Vcb->sector_shift;
         uint8_t* sector;
         void* ptr = context->csum;
-        bool rewrite = !Vcb->readonly; // until a write fails: that disk may be past repair
+        bool rewrite = !Vcb->readonly; // cleared if a write fails, as the disk might be beyond repair
 
         sector = alloc_patiently(NonPagedPool, Vcb->superblock.sectorsize * 2);
         if (!sector) {
@@ -1362,7 +1363,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
         ULONG sectors = length >> Vcb->sector_shift;
         uint8_t* sector;
         void* ptr = context->csum;
-        bool rewrite = !Vcb->readonly; // until a write fails: that disk may be past repair
+        bool rewrite = !Vcb->readonly; // cleared if a write fails, as the disk might be beyond repair
 
         sector = alloc_patiently(NonPagedPool, (ci->num_stripes + 2) << Vcb->sector_shift);
         if (!sector) {
@@ -1568,8 +1569,9 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
     return STATUS_SUCCESS;
 }
 
-/* The part of a request's buffer that buf points to, if it does. Only for one that nobody else uses meanwhile: when it reads
- * pages, the memory manager can give a dummy page several times, for those that it has already, and to several requests. */
+// If buf points into a request's buffer, returns an MDL for that part of it. This only works for buffers that
+// nobody else uses at the same time. For paging reads the memory manager can use a dummy page several times
+// over, even for different requests, in place of pages it already has.
 static PMDL get_part_of_request(PIRP Irp, uint8_t* buf, uint32_t length) {
     uint8_t* start;
     uint8_t* va;
@@ -1694,7 +1696,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         allowed_missing = 0;
     }
 
-    // Stripes are put together from whole pages (as in prepare_raid0_write).
+    // Stripes have to be assembled from whole pages, as in prepare_raid0_write.
     if (type != BTRFS_BLOCK_GROUP_DUP && (ULONG_PTR)buf % PAGE_SIZE != 0)
         file_read = true;
 
@@ -2600,13 +2602,13 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
     context.address = addr;
 
-    // whether the data goes straight into a program's buffer
+    // whether to read directly into the program's buffer
     straight = Irp && !(Irp->Flags & IRP_PAGING_IO) && !file_read && !is_tree && csum;
 
     if (type != BTRFS_BLOCK_GROUP_DUP) {
         for (i = 0; i < ci->num_stripes; i++) {
             if (context.stripes[i].mdl)
-                context.stripes[i].mdl->MdlFlags |= MDL_PARTIAL; // IoFreeMdl unmaps it, if the device mapped it
+                context.stripes[i].mdl->MdlFlags |= MDL_PARTIAL; // if the device mapped it, IoFreeMdl unmaps it
         }
     }
 
@@ -2670,7 +2672,8 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             }
 
             if (devices[i]->devobj->Flags & DO_BUFFERED_IO) {
-                // the device writes straight to the pages: read_data_completion keeps the I/O manager from copying anything
+                // The device writes directly to the pages. read_data_completion stops the I/O manager from
+                // copying anything.
                 context.stripes[i].Irp->AssociatedIrp.SystemBuffer = context.stripes[i].Irp->UserBuffer;
                 context.stripes[i].Irp->Flags |= IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
             } else if (devices[i]->devobj->Flags & DO_DIRECT_IO)
@@ -2712,7 +2715,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         }
     }
 
-    // Any other error is what the other copies, or the parity, are for.
+    // For any other error, try the other copies or the parity.
 
     for (i = 0; i < ci->num_stripes; i++) {
         if (context.stripes[i].status == ReadDataStatus_Error) {
@@ -2728,8 +2731,9 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             goto exit;
     }
 
-    /* The program may have changed it meanwhile, or read something else into it at the same time: a wrong checksum says
-     * nothing about the disk then. So before that is blamed (and repaired), the data is read again into a buffer of ours. */
+    // If the checksum is wrong, the program might have changed its buffer or read something else into it in
+    // the meantime, so this doesn't tell us anything about the disk. Read the data again into our own buffer
+    // before treating it as damaged and trying to repair it.
     if (straight) {
         Status = check_csum(Vcb, buf, length >> Vcb->sector_shift, csum);
 
@@ -2809,7 +2813,7 @@ exit:
             IoFreeIrp(context.stripes[i].Irp);
     }
 
-    if (master_mdl) { // not before the devices are done: buf can be pageable, and they write to the pages themselves
+    if (master_mdl) { // Do this after the devices have finished, as they write to the pages directly and buf might be pageable.
         if (master_mdl->MdlFlags & MDL_PAGES_LOCKED)
             MmUnlockPages(master_mdl);
 
@@ -2888,7 +2892,7 @@ typedef struct {
     bool mdl;
     void* data;
     uint8_t compression;
-    bool done; // read already, by read_parts_at_once
+    bool done; // already read by read_parts_at_once
     unsigned int num_extents;
     read_part_extent extents[1];
 } read_part;
@@ -2903,7 +2907,7 @@ typedef struct {
 } comp_calc_job;
 
 #define MAX_READS_AT_ONCE 64
-#define MAX_READ_AT_ONCE 0x40000 // of one part: a longer one keeps the disk busy by itself
+#define MAX_READ_AT_ONCE 0x40000 // per part. Longer ones keep the disk busy by themselves.
 
 typedef struct {
     LONG left;
@@ -2931,7 +2935,8 @@ static NTSTATUS __stdcall read_at_once_completion(PDEVICE_OBJECT DeviceObject, P
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-// The next copy's stripe of a chunk with whole copies (or only one), as read_data takes it, or -1.
+// For a chunk with one or more complete copies, returns the stripe to read next, as in read_data. Otherwise
+// returns -1.
 static int choose_copy(chunk* c) {
     const struct btrfs_chunk* ci = c->chunk_item;
 
@@ -2998,9 +3003,10 @@ static bool prepare_read_at_once(read_at_once* rao, read_part* rp, uint8_t* buf,
     return true;
 }
 
-/* A read of a file that lies in pieces: they are read from the disk at the same time, and not one after the other, which
- * takes a time each. What arrives, and has the right checksum, is done. All the rest is left to read_data, which knows of
- * other copies and repairs: a disk's error, wrong checksums, chunks with parity, and what there was no memory for. */
+// Reads the pieces of a fragmented file in parallel rather than one at a time. We're only finished with those
+// pieces that could be read and have the right checksum. Everything else is left to read_data, which can use
+// other copies and do repairs. This includes disk errors, wrong checksums, chunks with parity, and anything
+// we were out of memory for.
 static void read_parts_at_once(fcb* fcb, LIST_ENTRY* read_parts) {
     device_extension* Vcb = fcb->Vcb;
     read_at_once* raos = NULL;
@@ -3097,7 +3103,7 @@ NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULO
     if (pbr)
         *pbr = 0;
 
-    if (fcb->subvol->dropped) // its extents may belong to another file by now
+    if (fcb->subvol->dropped) // its extents might belong to another file by now
         return STATUS_FILE_DELETED;
 
     if (start >= fcb->inode_item.size) {
@@ -3509,7 +3515,7 @@ nextitem:
                             inoff = ((inoff / LZO_PAGE_SIZE) + 1) * LZO_PAGE_SIZE;
                     }
 
-                    // lzo_decompress refuses what's cut off
+                    // lzo_decompress fails on truncated data
                     inoff = min(inoff, inlen);
                     inlen -= inoff;
                     buf2 = &buf2[inoff];
@@ -3603,11 +3609,11 @@ nextitem:
         *pbr = bytes_read;
 
 exit:
-    // before the buffers they read from go
+    // do this before freeing the buffers that these read from
     while (!IsListEmpty(&calc_jobs)) {
         comp_calc_job* ccj = CONTAINING_RECORD(RemoveHeadList(&calc_jobs), comp_calc_job, list_entry);
 
-        // no thread may have taken it
+        // in case no thread has picked it up
         calc_thread_main(fcb->Vcb, ccj->cj);
 
         KeWaitForSingleObject(&ccj->cj->event, Executive, KernelMode, false, NULL);
@@ -3882,8 +3888,8 @@ NTSTATUS __stdcall drv_read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         goto exit2;
     }
 
-    // The volume has been dismounted (or lost its disk), and its files' caches purged: a read through a
-    // handle that is still open would only set them up again, and keep the volume.
+    // The volume has been dismounted or lost its disk, and its files' caches have been purged. Reading
+    // through a handle that's still open would set the cache up again, and keep the volume alive.
     if (Vcb->removing && !(Irp->Flags & IRP_PAGING_IO)) {
         Status = STATUS_VOLUME_DISMOUNTED;
         goto end;
@@ -3902,7 +3908,7 @@ NTSTATUS __stdcall drv_read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     if (Irp->Flags & IRP_PAGING_IO)
         wait = true;
 
-    // what's read past the cache has to be on the disk
+    // a non-cached read needs the cached data to be on disk
     if (!(Irp->Flags & IRP_PAGING_IO) && Irp->Flags & IRP_NOCACHE && FileObject->SectionObjectPointer && FileObject->SectionObjectPointer->DataSectionObject) {
         if (IrpSp->Parameters.Read.Length > 0)
             Status = flush_cached_data(fcb, IrpSp->Parameters.Read.ByteOffset.QuadPart, IrpSp->Parameters.Read.Length);

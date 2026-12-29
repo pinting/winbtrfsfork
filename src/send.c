@@ -82,7 +82,7 @@ typedef struct {
     KEVENT buffer_event;
     send_dir* root_dir;
     send_info* send;
-    traverse_ptr tp;  // where we are in root...
+    traverse_ptr tp;  // position in root...
     traverse_ptr tp2; // ...and in parent
     bool ended1;
     bool ended2;
@@ -257,7 +257,7 @@ static orphan* find_orphan(send_context* context, uint64_t inode, uint64_t gen) 
     return NULL;
 }
 
-// end is where the extent before this one ends, in the same file
+// end is where the file's previous extent ends
 static NTSTATUS check_extent(device_extension* Vcb, const tree_data* td, uint64_t end) {
     const check_params params = { Vcb->superblock.nodesize, Vcb->superblock.sectorsize, Vcb->csum_size };
     const char* wrong = check_file_extent(&params, td->key.offset, td->data, td->size, &end);
@@ -391,7 +391,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
                 return Status;
             }
 
-            // these are sent again after each change in the directory
+            // these get sent again after each change to the directory
             context->lastinode.sd->atime = ii->atime;
             context->lastinode.sd->mtime = ii->mtime;
             context->lastinode.sd->ctime = ii->ctime;
@@ -401,7 +401,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
         context->lastinode.new = true;
 
     if (tp->item->key.objectid == BTRFS_FIRST_FREE_OBJECTID) {
-        // load_root_dir has done this
+        // already done by load_root_dir
     } else if (!tp2) {
         ULONG pos = context->datalen;
         uint16_t cmd;
@@ -550,7 +550,7 @@ static NTSTATUS send_add_dir(send_context* context, uint64_t inode, uint64_t gen
     InitializeListHead(&sd->deleted_children);
 
     if (lastentry)
-        InsertHeadList(lastentry->Blink, &sd->list_entry); // before the first one with a higher inode number
+        InsertHeadList(lastentry->Blink, &sd->list_entry); // inserts before the first one with a higher inode number
     else {
         le = context->dirs.Flink;
         while (le != &context->dirs) {
@@ -707,10 +707,10 @@ static void send_utimes_command_dir(send_context* context, send_dir* sd, struct 
     send_command_finish(context, pos);
 }
 
-// No inode's generation. (0 can be one: mkfs.btrfs --rootdir gives it to everything it copies.)
+// Used to mean "no generation". We can't use 0, as mkfs.btrfs --rootdir gives that to everything it copies.
 #define NO_GENERATION UINT64_MAX
 
-// Returns NO_GENERATION if there's no such inode.
+// Returns NO_GENERATION if the inode doesn't exist.
 static NTSTATUS get_inode_gen(send_context* context, root* r, uint64_t inode, uint64_t* gen) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -741,7 +741,7 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, s
     uint64_t gen, parent_gen = NO_GENERATION;
     bool in_parent = false;
 
-    // The number may have been used again for another directory, so the generation tells which one is meant.
+    // The inode number might have been reused for a different directory, so check the generation.
     if (dir != BTRFS_FIRST_FREE_OBJECTID && context->parent) {
         Status = get_inode_gen(context, context->parent, dir, &parent_gen);
         if (!NT_SUCCESS(Status)) {
@@ -753,7 +753,7 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, s
     }
 
     if (dir == BTRFS_FIRST_FREE_OBJECTID)
-        gen = 0; // the root directories correspond, whatever their generations are
+        gen = 0; // the two root directories always correspond, regardless of their generations
     else if (tree2)
         gen = parent_gen;
     else {
@@ -1151,7 +1151,7 @@ static NTSTATUS get_dir_last_child(send_context* context, uint64_t* last_inode) 
 
             if (di->location.type == BTRFS_INODE_ITEM_KEY)
                 *last_inode = max(*last_inode, di->location.objectid);
-        } else if (keycmp(tp.item->key, searchkey) == 1) // (find_item may return the item before)
+        } else if (keycmp(tp.item->key, searchkey) == 1) // find_item might have returned the previous item
             break;
 
         Status = advance_item(context->Vcb, &tp, &end, NULL);
@@ -1208,7 +1208,7 @@ static NTSTATUS look_for_collision(send_context* context, send_dir* sd, char* na
             return Status;
         }
 
-        if (gen != sd->gen) // a new directory
+        if (gen != sd->gen) // this is a new directory
             return STATUS_SUCCESS;
     }
 
@@ -1247,7 +1247,7 @@ static NTSTATUS look_for_collision(send_context* context, send_dir* sd, char* na
     return STATUS_SUCCESS;
 }
 
-// Moves something that the parent subvolume has out of the way.
+// Gives something in the parent subvolume a temporary name, to get it out of the way.
 static NTSTATUS make_file_orphan(send_context* context, uint64_t inode, bool dir, ref* r) {
     NTSTATUS Status;
     ULONG pos = context->datalen;
@@ -1276,7 +1276,7 @@ static NTSTATUS make_file_orphan(send_context* context, uint64_t inode, bool dir
         InsertTailList(&r->sd->deleted_children, &dc->list_entry);
     }
 
-    if (find_orphan(context, inode, gen)) { // another of its names, then
+    if (find_orphan(context, inode, gen)) { // another name of something we've already dealt with
         send_command(context, BTRFS_SEND_C_UNLINK);
 
         send_add_tlv_path(context, BTRFS_SEND_A_PATH, r->sd, r->name, r->namelen);
@@ -1361,7 +1361,7 @@ static deleted_child* find_deleted_child(send_dir* sd, char* name, uint16_t name
     return NULL;
 }
 
-// The current inode doesn't have a temporary name any more.
+// Called when the current inode no longer has a temporary name.
 static void remove_orphan(send_context* context) {
     if (!context->lastinode.o)
         return;
@@ -1371,8 +1371,8 @@ static void remove_orphan(send_context* context) {
     context->lastinode.o = NULL;
 }
 
-/* The current directory may have to go into one that is still inside it, and will be moved out later (a/b becomes b/a).
- * That one gets a temporary name then. */
+// The current directory might have to move into one that is currently inside it, and which itself gets moved
+// out later on, e.g. if a/b becomes b/a. In this case give the other directory a temporary name.
 static NTSTATUS break_cycle(send_context* context, send_dir* target) {
     while (true) {
         NTSTATUS Status;
@@ -1401,7 +1401,7 @@ static NTSTATUS break_cycle(send_context* context, send_dir* target) {
             sd = sd->parent;
         }
 
-        if (!sd) // not inside
+        if (!sd) // it's not inside
             return STATUS_SUCCESS;
 
         if (!moving) {
@@ -1436,7 +1436,7 @@ static NTSTATUS break_cycle(send_context* context, send_dir* target) {
 static NTSTATUS flush_refs(send_context* context) {
     NTSTATUS Status;
     LIST_ENTRY* le;
-    ref* kept = NULL; // a name that the file has in both subvolumes
+    ref* kept = NULL; // name that the file has in both subvolumes
     ref* newref = NULL;
 
     if (S_ISDIR(context->lastinode.mode)) {
@@ -1457,7 +1457,7 @@ static NTSTATUS flush_refs(send_context* context) {
                     return Status;
                 }
             }
-        } else if (context->lastinode.o) { // it has a temporary name already
+        } else if (context->lastinode.o) { // it already has a temporary name
             Status = set_path(context, NULL, context->lastinode.o->tmpname, (uint16_t)strlen(context->lastinode.o->tmpname));
             if (!NT_SUCCESS(Status)) {
                 ERR("set_path returned %08lx\n", Status);
@@ -1493,7 +1493,7 @@ static NTSTATUS flush_refs(send_context* context) {
                 return Status;
             }
 
-            // (that may have changed where this one is)
+            // the above might have changed this directory's path
             if (!context->lastinode.o) {
                 Status = set_path(context, or->sd, or->name, or->namelen);
                 if (!NT_SUCCESS(Status)) {
@@ -1660,7 +1660,7 @@ static NTSTATUS flush_refs(send_context* context) {
             }
         }
 
-        // Make room for the new names. This can move directories, so it comes before we look for the file's path.
+        // Make room for the new names. This can move directories, so do it before looking up the file's path.
         le = context->lastinode.refs.Flink;
         while (context->parent && le != &context->lastinode.refs) {
             ref* r = CONTAINING_RECORD(le, ref, list_entry);
@@ -1695,7 +1695,7 @@ static NTSTATUS flush_refs(send_context* context) {
             le = le->Flink;
         }
 
-        // Find a name that is valid now, and stays so until the new ones exist.
+        // Find a name that is valid now, and will be until the new ones have been created.
         if (kept)
             Status = set_path(context, kept->sd, kept->name, kept->namelen);
         else if (context->lastinode.o)
@@ -1703,7 +1703,7 @@ static NTSTATUS flush_refs(send_context* context) {
         else {
             Status = STATUS_SUCCESS;
 
-            // not one that has been given to another file already
+            // skip any that have already been given to another file
             le = context->lastinode.oldrefs.Flink;
             while (le != &context->lastinode.oldrefs) {
                 ref* or = CONTAINING_RECORD(le, ref, list_entry);
@@ -1722,7 +1722,7 @@ static NTSTATUS flush_refs(send_context* context) {
             goto end;
         }
 
-        // The temporary name isn't needed if the file has kept one, or is deleted.
+        // We don't need the temporary name if the file has kept one of its names or is being deleted.
         if (context->lastinode.o && (kept || IsListEmpty(&context->lastinode.refs))) {
             Status = send_unlink_command(context, NULL, (uint16_t)strlen(context->lastinode.o->tmpname), context->lastinode.o->tmpname);
             if (!NT_SUCCESS(Status)) {
@@ -1799,7 +1799,7 @@ static NTSTATUS flush_refs(send_context* context) {
             ExFreePool(or);
         }
 
-        // The old name is gone now.
+        // The old name no longer exists.
         if (newref) {
             Status = set_path(context, newref->sd, newref->name, newref->namelen);
             if (!NT_SUCCESS(Status)) {
@@ -1863,9 +1863,9 @@ static NTSTATUS load_names(send_context* context, bool tree2) {
     return STATUS_SUCCESS;
 }
 
-/* Brings the current inode's names up to date and sets lastinode.path, if that hasn't been done yet. The names are
- * looked up here, not collected on the way: the comparison skips tree nodes that both subvolumes share, and with
- * them any names that are the same in both. */
+// Updates the names of the current inode and sets lastinode.path, unless we've already done that. We have to
+// look up the names here rather than collecting them as we go. The comparison skips tree nodes shared by both
+// subvolumes, and so also any names that are the same in both.
 static NTSTATUS find_current_path(send_context* context) {
     NTSTATUS Status;
 
@@ -1902,7 +1902,8 @@ static NTSTATUS find_current_path(send_context* context) {
     return Status;
 }
 
-// Waits until the buffer has been read. The tree nodes may be freed meanwhile, so the positions in both trees are looked up again.
+// Waits until the buffer has been read. The tree nodes might get freed in the meantime, so we then have to
+// look up the positions in both trees again.
 static NTSTATUS wait_for_flush(send_context* context) {
     NTSTATUS Status;
     struct btrfs_key key1, key2;
@@ -2120,7 +2121,8 @@ static NTSTATUS sync_ext_cutoff_points(send_context* context) {
         ext2 = CONTAINING_RECORD(ext2->list_entry.Flink, send_ext, list_entry);
     } while (true);
 
-    // One list may go on longer. After this, both end at the file's end, and have the same number of entries.
+    // One list might be longer than the other. This makes both of them stop at the end of the file, with the
+    // same number of entries.
     trim_exts(&context->lastinode.exts, context->lastinode.size);
     trim_exts(&context->lastinode.oldexts, context->lastinode.size);
 
@@ -2228,7 +2230,7 @@ static bool try_clone_edr(send_context* context, send_ext* se, struct btrfs_exte
     root* r = NULL;
     struct btrfs_key searchkey;
     traverse_ptr tp;
-    uint64_t source_size; // Linux refuses to clone beyond the source's end
+    uint64_t source_size; // Linux refuses to clone past the end of the source
 
     if (context->parent && edr->root == context->parent->id)
         r = context->parent;
@@ -2840,9 +2842,9 @@ static NTSTATUS finish_inode(send_context* context) {
         if (chown)
             send_chown_command(context, context->lastinode.path, context->lastinode.uid, context->lastinode.gid);
 
-        // Never for a symlink: the receiver's chmod would follow it.
+        // Don't do this for symlinks, as chmod on the receiving side would follow the link.
         if ((context->lastinode.mode & __S_IFLNK) != __S_IFLNK &&
-            (context->lastinode.new || context->lastinode.mode != context->lastinode.oldmode || (chown && context->lastinode.mode & 06000))) // Linux clears these
+            (context->lastinode.new || context->lastinode.mode != context->lastinode.oldmode || (chown && context->lastinode.mode & 06000))) // Linux clears these when changing the owner
             send_chmod_command(context, context->lastinode.path, context->lastinode.mode);
 
         send_utimes_command(context, context->lastinode.path, &context->lastinode.atime, &context->lastinode.mtime, &context->lastinode.ctime);
@@ -2897,7 +2899,7 @@ static NTSTATUS finish_inode(send_context* context) {
     return STATUS_SUCCESS;
 }
 
-// Inline data is decompressed here: it may have to be divided later.
+// Inline data gets decompressed here, as we might have to split it later on.
 static NTSTATUS add_inline_ext(LIST_ENTRY* exts, traverse_ptr* tp) {
     NTSTATUS Status;
     struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)tp->item->data;
@@ -3266,7 +3268,8 @@ static NTSTATUS send_xattr(send_context* context, traverse_ptr* tp, traverse_ptr
     return STATUS_SUCCESS;
 }
 
-// The root directory is needed throughout. If it's the same as in the parent subvolume, the comparison doesn't come across it.
+// We always need the root directory. If it's the same as in the parent subvolume, the comparison won't come
+// across it.
 static NTSTATUS load_root_dir(send_context* context) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -3311,7 +3314,7 @@ static void __stdcall send_thread(void* ctx) {
 
     ExAcquireResourceExclusiveLite(&context->Vcb->tree_lock, true);
 
-    if (context->Vcb->removing) { // dismounted since send_subvol looked
+    if (context->Vcb->removing) { // dismounted since send_subvol checked
         ExReleaseResourceLite(&context->Vcb->tree_lock);
         Status = STATUS_VOLUME_DISMOUNTED;
         goto end;
@@ -3734,7 +3737,7 @@ static void __stdcall send_thread(void* ctx) {
         }
     }
 
-    // Temporary names have come and gone in the root directory.
+    // Temporary names have been added to and removed from the root directory.
     send_utimes_command(context, NULL, &context->root_dir->atime, &context->root_dir->mtime, &context->root_dir->ctime);
 
     ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3748,13 +3751,14 @@ end:
     if (!NT_SUCCESS(Status) && context->send->ccb)
         context->send->ccb->send_status = Status;
 
-    // Whoever has read the last piece may ask for more before we get the lock, and has it while waiting for us.
+    // The reader might ask for more after getting the last piece, and be holding the lock while waiting for
+    // us.
     context->send->finished = true;
     KeSetEvent(&context->buffer_event, 0, false);
 
     ExAcquireResourceExclusiveLite(&context->Vcb->send_load_lock, true);
 
-    // what's left of the current inode, if we have been stopped
+    // if we've been stopped, free what's left of the current inode
     while (!IsListEmpty(&context->lastinode.refs)) {
         ExFreePool(CONTAINING_RECORD(RemoveHeadList(&context->lastinode.refs), ref, list_entry));
     }
@@ -3816,7 +3820,7 @@ end:
         InterlockedDecrement(&context->clones[i]->send_ops);
     }
 
-    // The volume may go once there are none and the lock is free.
+    // Once there are no sends left and the lock has been released, the volume can be freed.
     InterlockedDecrement(&context->Vcb->running_sends);
 
     ExReleaseResourceLite(&context->Vcb->send_load_lock);
@@ -3829,8 +3833,9 @@ end:
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-/* Keeps a subvolume from being deleted or made writable while it's sent: with these locks, neither is under way. The
- * caller's file object keeps the root in memory until then, also if the subvolume has been deleted. */
+// Stops a subvolume from being deleted or made writable during a send. Holding these locks means that neither
+// can be in progress. Until this is called, the caller's file object keeps the root in memory, even if the
+// subvolume has been deleted.
 static NTSTATUS hold_subvol(device_extension* Vcb, fcb* fcb) {
     root* r = fcb->subvol;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -3841,7 +3846,7 @@ static NTSTATUS hold_subvol(device_extension* Vcb, fcb* fcb) {
     if (r->dropped)
         Status = STATUS_FILE_DELETED;
 
-    // deleted, but not committed yet
+    // deleted but not committed yet
     for (LIST_ENTRY* le = Vcb->drop_roots.Flink; le != &Vcb->drop_roots; le = le->Flink) {
         if (CONTAINING_RECORD(le, root, list_entry) == r)
             Status = STATUS_FILE_DELETED;
@@ -4068,7 +4073,8 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
         goto end;
     }
 
-    // The wait resets it, and nothing else does: whoever cancels may set it at any time, also before the thread waits.
+    // Only waiting for this resets it. A cancel can set it at any time, even before the thread starts
+    // waiting.
     KeInitializeEvent(&send->cleared_event, SynchronizationEvent, false);
 
     send->context = context;
@@ -4103,7 +4109,7 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
     Status = STATUS_SUCCESS;
 
 end:
-    if (!NT_SUCCESS(Status)) { // (otherwise the thread does this at its end)
+    if (!NT_SUCCESS(Status)) { // otherwise the thread does this when it finishes
         InterlockedDecrement(&fcb->subvol->send_ops);
 
         if (held_parent)
@@ -4117,7 +4123,8 @@ end:
             ExFreePool(clones);
     }
 
-    // Only now, and with no lock held: this may close the file, which waits for a send begun with it.
+    // Do this last, without holding any locks. It might close the file, which waits for any send started
+    // through it.
     for (ULONG i = 0; i < num_cloneobjs; i++) {
         ObDereferenceObject(cloneobjs[i]);
     }
@@ -4150,7 +4157,8 @@ NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* 
         return !NT_SUCCESS(ccb->send_status) ? ccb->send_status : STATUS_END_OF_FILE;
     }
 
-    // The thread is ending, and won't give us any more: it would wait for this lock, and we for its data.
+    // The thread is finishing and won't produce any more data. If we waited for it, it would be waiting for
+    // our lock.
     if (ccb->send->cancelling) {
         Status = !NT_SUCCESS(ccb->send_status) ? ccb->send_status : STATUS_CANCELLED;
         ExReleaseResourceLite(&Vcb->send_load_lock);
@@ -4183,10 +4191,10 @@ NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* 
         *retlen = context->datalen;
         context->datalen = 0;
 
-        // This has to be inside the lock: after an error, the thread doesn't wait for us, and frees both.
+        // Do this with the lock held. After an error the thread doesn't wait for us, and frees both of them.
         KeClearEvent(&context->buffer_event);
 
-        if (ccb->send->finished) // (it may have been set just before we cleared it)
+        if (ccb->send->finished) // it might have been set just before we cleared it
             KeSetEvent(&context->buffer_event, 0, false);
 
         KeSetEvent(&ccb->send->cleared_event, 0, false);
@@ -4197,8 +4205,9 @@ NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* 
     return STATUS_SUCCESS;
 }
 
-/* Ends all sends, and waits for them. Whoever reads one gets an error then: what has been read is only a part. Not with
- * tree_lock held: the threads need it, and somebody who's waiting for their data has send_load_lock. */
+// Cancels all sends and waits for them to finish. Anybody reading from one gets an error, as what they've
+// read is incomplete. Don't call this with tree_lock held, as the threads need it, and somebody waiting for
+// their data holds send_load_lock.
 void cancel_sends(device_extension* Vcb) {
     while (Vcb->running_sends != 0) {
         LARGE_INTEGER delay;
@@ -4223,7 +4232,7 @@ void cancel_sends(device_extension* Vcb) {
         KeDelayExecutionThread(KernelMode, false, &delay);
     }
 
-    // the last one may still have it
+    // the last one might still be holding this
     ExAcquireResourceExclusiveLite(&Vcb->send_load_lock, true);
     ExReleaseResourceLite(&Vcb->send_load_lock);
 }

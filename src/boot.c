@@ -255,7 +255,7 @@ static void check_boot_options() {
 
         // FIXME - don't fail if value too long (can we query for the length?)
 
-        kvfi = ExAllocatePoolWithTag(PagedPool, kvfilen + sizeof(WCHAR), ALLOC_TAG); // and a terminating 0
+        kvfi = ExAllocatePoolWithTag(PagedPool, kvfilen + sizeof(WCHAR), ALLOC_TAG); // plus a terminating null
         if (!kvfi) {
             ERR("out of memory\n");
             NtClose(control);

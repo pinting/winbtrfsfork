@@ -19,7 +19,8 @@
 #include "crc32c.h"
 #include "checkitem.h"
 
-// The checksum says that the node is as it was written, not that it makes sense: the lists made from it point into it.
+// The checksum only tells us that the node is as it was written, not that its contents are valid. We have to
+// check, as the lists we create point into it.
 __attribute__((nonnull(1,3)))
 static NTSTATUS check_node(device_extension* Vcb, uint64_t addr, uint8_t* buf) {
     const check_params p = { Vcb->superblock.nodesize, Vcb->superblock.sectorsize, Vcb->csum_size };
@@ -34,8 +35,9 @@ static NTSTATUS check_node(device_extension* Vcb, uint64_t addr, uint8_t* buf) {
     return STATUS_SUCCESS;
 }
 
-/* The trees with a block's address, and others. Only balance looks for trees by address, right after it has had all of them
- * loaded anew: the ones that a commit has written elsewhere since stay in the list of the old address. */
+// Returns the list with the trees loaded from a block's address, among others. Only balance looks up trees by
+// address, and it reloads them all beforehand. Trees which have since been written elsewhere by a commit stay
+// in the list for the old address.
 LIST_ENTRY* tree_hash_list(device_extension* Vcb, uint64_t address) {
     return &Vcb->trees_hash[(address / Vcb->superblock.nodesize) % TREES_HASH_SIZE];
 }
@@ -181,7 +183,8 @@ static NTSTATUS do_load_tree2(device_extension* Vcb, tree_holder* th, uint8_t* b
         tree* nt;
         struct btrfs_header* hdr = (struct btrfs_header*)buf;
 
-        // With the levels going down, no node can be its own descendant; and only a root may be empty.
+        // Checking that levels decrease means that no node can be its own descendant. Only a root is allowed
+        // to be empty.
         if (t && (hdr->level != t->header.level - 1 || hdr->nritems == 0)) {
             ERR("tree at %I64x has level %x and %x items, and its parent level %x\n", th->address, hdr->level, hdr->nritems, t->header.level);
             return STATUS_FILE_CORRUPT_ERROR;
@@ -250,10 +253,10 @@ __attribute__((nonnull(1,2,3)))
 NTSTATUS do_load_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, tree_data* td, PIRP Irp) {
     NTSTATUS Status;
 
-    if (th->address == 0 && Vcb->rolled_back) // a subvolume made after the last commit
+    if (th->address == 0 && Vcb->rolled_back) // subvolume created after the last commit
         return STATUS_FILE_INVALID;
 
-    if (r->dropped) // its blocks are free, and reap_fcb frees the root without looking for trees
+    if (r->dropped) // its blocks have been freed, and reap_fcb frees the root without looking at its trees
         return STATUS_FILE_DELETED;
 
     Status = read_tree(Vcb, th, r, t, td, Irp);
@@ -444,12 +447,15 @@ NTSTATUS skip_to_difference(device_extension* Vcb, traverse_ptr* tp, traverse_pt
     }
 }
 
-/* A leaf is only split at the end of a commit, and until then holds everything that was put into it, and all that was
- * deleted: a hundred thousand items, after enough random writes, each found by going through those before it. So a leaf
- * that has become long is given marks: every so many items a pointer to one, among which can be searched by halves.
- * Nodes above the leaves have some hundred items, and get them too.
- * They're only made and changed with tree_lock held exclusively, as is always so when items are added. Items are only
- * taken out of a tree where trees are split, joined and removed, which drops the marks. */
+// Leaves only get split at the end of a commit. Until then a leaf contains everything that has been added to
+// it, and everything deleted. After enough random writes this can be a hundred thousand items, and finding
+// one meant going through all of those before it. So once a leaf is long enough we keep an array of marks,
+// i.e. pointers to every TREE_MARK_EVERYth item, on which we can do a binary search. This is also used for
+// nodes above the leaves, which have a few hundred items.
+//
+// The array is only created or changed with tree_lock held exclusively, which is always the case when adding
+// items. Items are only removed from a tree when splitting, merging or deleting trees, which discards the
+// array.
 #define TREE_MARK_EVERY 64
 
 void drop_tree_marks(tree* t) {
@@ -461,7 +467,7 @@ void drop_tree_marks(tree* t) {
     t->num_marks = t->max_marks = 0;
 }
 
-// Returns how many of the marks are before key.
+// Returns the number of marks before key.
 static uint32_t tree_marks_before(const tree* t, const struct btrfs_key* key) {
     uint32_t from = 0, to = t->num_marks;
 
@@ -482,7 +488,7 @@ static bool add_tree_mark(tree* t, uint32_t pos, tree_data* td) {
         uint32_t max_marks = t->max_marks == 0 ? 64 : t->max_marks * 2;
         tree_data** marks = alloc_patiently(PagedPool, max_marks * sizeof(tree_data*));
 
-        if (!marks) // then it's slower
+        if (!marks) // works without this, only slower
             return false;
 
         if (t->marks) {
@@ -675,8 +681,9 @@ NTSTATUS find_item_to_level(device_extension* Vcb, root* r, traverse_ptr* tp, co
     return Status;
 }
 
-/* Moves on to the next item. Returns STATUS_NO_MORE_ENTRIES after the last one, and another error if a node of the
- * tree couldn't be read: what comes after it isn't known then, and mustn't be taken for not being there. */
+// Moves on to the next item. Returns STATUS_NO_MORE_ENTRIES after the last one. Any other error means that a
+// node couldn't be read. In this case we don't know what comes next, and the caller mustn't assume that
+// there's nothing.
 __attribute__((nonnull(1,2,3)))
 NTSTATUS get_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp, traverse_ptr* next_tp, bool ignore, PIRP Irp) {
     tree* t;
@@ -780,14 +787,14 @@ NTSTATUS get_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension*
     return STATUS_SUCCESS;
 }
 
-/* For those that can do with fewer items than there are, or that are part of a commit, which looks at
- * tree_load_failed: a tree node that couldn't be read is taken for the end of the tree. */
+// Like the above, but treats a node that can't be read as the end of the tree. This is for callers who can
+// cope with missing items, or are part of a commit, which checks tree_load_failed.
 __attribute__((nonnull(1,2,3)))
 bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp, traverse_ptr* next_tp, bool ignore, PIRP Irp) {
     return NT_SUCCESS(get_next_item(Vcb, tp, next_tp, ignore, Irp));
 }
 
-/* Moves tp on to the next item, or sets *end and leaves it where it is, if there is none. */
+// Moves tp to the next item. If there isn't one, sets *end and leaves tp unchanged.
 __attribute__((nonnull(1,2,3)))
 NTSTATUS advance_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, traverse_ptr* tp, bool* end, PIRP Irp) {
     traverse_ptr next_tp;
@@ -960,7 +967,7 @@ void free_trees(device_extension* Vcb) {
     reap_fcbs(Vcb);
 }
 
-// After a commit: what has been deleted from the node isn't in the block that was written either.
+// Called after a commit to free deleted items, as they aren't in the block we've written.
 void drop_ignored_items(tree* t) {
     LIST_ENTRY* le = t->itemlist.Flink;
     bool found = false;
@@ -987,18 +994,20 @@ void drop_ignored_items(tree* t) {
     }
 }
 
-/* What's kept of the trees between two commits: a leaf takes some 30 KB, so this is at most 1/128 of the memory. */
+// Maximum number of leaves to keep between commits. A leaf takes about 30 KB, so this is at most 1/128 of the
+// memory.
 static ULONG max_kept_leaves() {
     ULONG pages = SharedUserData->NumberOfPhysicalPages;
 
     return min(max(pages / 1024, 256), 8192);
 }
 
-/* Frees what isn't needed any more after a commit: files that nobody has open, and leaves of the trees if there are too
- * many, first those that nobody has looked at for some time. The rest is there for the next commit, which would have to
- * read it again: one that writes a single file goes through some twenty blocks of six trees.
- *
- * Where trees are changed behind the back of those in memory, as by a balance, free_trees has to be used instead. */
+// Called after a commit to free what's no longer needed: files that nobody has open, and if there are too
+// many leaves, the ones that haven't been used recently. The rest is kept for the next commit, as even
+// writing a single file involves about twenty blocks in six trees, which we'd otherwise have to read again.
+//
+// If the trees on disk have been changed without updating those in memory, such as by a balance, use
+// free_trees instead.
 __attribute__((nonnull(1)))
 void trim_memory(device_extension* Vcb) {
     ULONG leaves = 0, max_leaves = max_kept_leaves();
@@ -1011,7 +1020,7 @@ void trim_memory(device_extension* Vcb) {
     for (LIST_ENTRY* le = Vcb->trees.Flink; le != &Vcb->trees; le = le->Flink) {
         tree* t = CONTAINING_RECORD(le, tree, list_entry);
 
-        t->uniqueness_determined = false; // the next transaction may find it different
+        t->uniqueness_determined = false; // this might be different for the next transaction
 
         if (t->header.level == 0)
             leaves++;
@@ -1416,15 +1425,15 @@ void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) {
                 remove_dir_child_from_hash_lists(ri->dir_child.parent, dc);
                 ExReleaseResourceLite(&ri->dir_child.parent->nonpaged->dir_children_lock);
 
-                /* The new file that this name is of - a create that failed after file_create2 - doesn't exist, then: its
-                 * fcb and fileref stay until they're reaped, and are dirty, so that the next commit would write them
-                 * if they weren't deleted. (For a hard link, set_link_information has taken care of its fileref.) */
+                // The create failed after file_create2, so the new file doesn't exist. Its fcb and fileref
+                // stay around until they're freed, and are dirty, so mark them as deleted or the next commit
+                // would write them. For a hard link set_link_information has already dealt with the fileref.
                 if (dc->fileref) {
                     dc->fileref->deleted = true;
                     set_inode_deleted(dc->fileref->fcb);
 
                     ExAcquireResourceExclusiveLite(ri->dir_child.parent->Header.Resource, true);
-                    ri->dir_child.parent->inode_item.size -= dc->utf8.Length * 2; // (see file_create2)
+                    ri->dir_child.parent->inode_item.size -= dc->utf8.Length * 2; // see file_create2
                     ExReleaseResourceLite(ri->dir_child.parent->Header.Resource);
 
                     retire_dir_child(dc->fileref);
@@ -2150,10 +2159,11 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
     return STATUS_SUCCESS;
 }
 
-/* Deletes an extent item of a file whose items are all written anew - unless the new ones have the very same: then that
- * one goes from the batch. The tree blocks in which nothing changes aren't written, so that a small write to a file in
- * thousands of extents doesn't write all of its items each time. *next: the first item of the batch that may have td's
- * key (both are sorted). */
+// Deletes an extent item of a file whose items are all being written again. If the batch contains an
+// identical item, leave this one in place and remove it from the batch instead. Tree blocks without changes
+// don't get written, so this means that a small write to a file with thousands of extents doesn't have to
+// write all of its items each time. *next is the first item in the batch which might have td's key, as both
+// are sorted.
 __attribute__((nonnull(1,2,3,4,5)))
 static void delete_changed_item(device_extension* Vcb, tree* t, tree_data* td, LIST_ENTRY* items, LIST_ENTRY** next) {
     if (td->ignore)
@@ -2191,7 +2201,7 @@ static void delete_changed_item(device_extension* Vcb, tree* t, tree_data* td, L
     set_tree_dirty(t);
 }
 
-/* By key, and what's done to the same key by the kind of operation: deletions come first. */
+// Sorts by key, then by operation, with deletions first.
 int compare_batch_items(const batch_item* a, const batch_item* b) {
     int cmp = keycmp(a->key, b->key);
 
@@ -2201,7 +2211,8 @@ int compare_batch_items(const batch_item* a, const batch_item* b) {
     return a->operation < b->operation ? -1 : (a->operation > b->operation ? 1 : 0);
 }
 
-/* The two sorted lists, linked by Flink and ended by NULL, as one. Of equals, those of the first come first. */
+// Merges two sorted lists, linked by Flink and terminated by NULL. If items are equal, those from the first
+// list come first.
 static LIST_ENTRY* merge_batch_items(LIST_ENTRY* a, LIST_ENTRY* b) {
     LIST_ENTRY first;
     LIST_ENTRY* last = &first;
@@ -2219,11 +2230,11 @@ static LIST_ENTRY* merge_batch_items(LIST_ENTRY* a, LIST_ENTRY* b) {
     return first.Flink;
 }
 
-/* What a commit changes in a tree comes file by file. Sorted all at once, after the last, it takes n log n steps;
- * finding the place for each one as it came took n² for thousands of new names, whose hashes are in no order. Items that
- * are equal stay in the order they came in. */
+// A commit's changes to a tree arrive one file at a time. Sorting them all at the end takes O(n log n).
+// Inserting each one in its place took O(n²) when creating thousands of files, as their hashes are in random
+// order. The sort is stable.
 static void sort_batch_items(LIST_ENTRY* items) {
-    LIST_ENTRY* runs[32] = { NULL }; // runs[i] is a sorted list of 2^i items, or none; the higher ones came earlier
+    LIST_ENTRY* runs[32] = { NULL }; // runs[i] is either NULL or a sorted list of 2^i items, with higher ones being older
     LIST_ENTRY *le = items->Flink, *all = NULL, *prev = items;
     unsigned int i;
 
@@ -2667,7 +2678,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                         if (!ignore) {
                             tp.tree->header.nritems++;
                             tp.tree->size += bi2->datalen + sizeof(struct btrfs_item);
-                            set_tree_dirty(tp.tree); // (the first item may not have changed anything)
+                            set_tree_dirty(tp.tree); // the first item might not have changed anything
 
                             listhead = td;
                         }

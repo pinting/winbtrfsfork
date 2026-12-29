@@ -1178,7 +1178,7 @@ static NTSTATUS balance_metadata_chunk(device_extension* Vcb, chunk* c, bool* ch
     Vcb->need_write = true;
 
 end:
-    if (NT_SUCCESS(Status) && Vcb->tree_load_failed) { // references may have been overlooked
+    if (NT_SUCCESS(Status) && Vcb->tree_load_failed) { // we might have missed some references
         ERR("a tree couldn't be read: not moving anything\n");
         Status = STATUS_IO_DEVICE_ERROR;
     }
@@ -1537,8 +1537,9 @@ fail:
     return Status;
 }
 
-/* The order of references in the extent tree: by type, then backwards by hash. Those of the same hash are in order, too, so that
- * what one file has in several leaves comes together and becomes one reference. */
+// References in the extent tree are sorted by type, and then by hash in reverse. Refs with the same hash also
+// have to be in order, so that a file's refs from different leaves are next to each other and get merged into
+// one.
 static bool ref_comes_before(const data_reloc_ref* ref, const data_reloc_ref* ref2) {
     if (ref->type != ref2->type)
         return ref->type < ref2->type;
@@ -1775,9 +1776,10 @@ static NTSTATUS add_data_reloc_extent_item(_Requires_exclusive_lock_held_(_Curr_
     return STATUS_SUCCESS;
 }
 
-// Point the extents of open files from the relocated extents' old addresses to their new ones (or back, after a
-// failed write). It has to happen before the write: a dirty file is flushed from its extent list, and with the old
-// addresses that writes extent data items for space the move freed, and changes refs on extent items that are gone.
+// Changes the extents of open files from the old addresses of the relocated extents to the new ones, or back
+// again if the write has failed. We have to do this before the write. Dirty files get flushed from their
+// extent list, and with the old addresses this would write extent data items for space that we've freed, and
+// change refs of extent items that no longer exist.
 static void update_open_fcbs_reloc(device_extension* Vcb, LIST_ENTRY* items, bool back) {
     LIST_ENTRY* le = Vcb->all_fcbs.Flink;
 
@@ -2052,7 +2054,7 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
                 }
 
                 Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
-                if (!NT_SUCCESS(Status)) { // the data would lose its checksums
+                if (!NT_SUCCESS(Status)) { // otherwise the data would lose its checksums
                     ExFreePool(csum);
                     ExFreePool(bmparr);
                     goto end;
@@ -2254,7 +2256,7 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
     Vcb->need_write = true;
 
 end:
-    if (NT_SUCCESS(Status) && Vcb->tree_load_failed) { // references may have been overlooked
+    if (NT_SUCCESS(Status) && Vcb->tree_load_failed) { // we might have missed some references
         ERR("a tree couldn't be read: not moving anything\n");
         Status = STATUS_IO_DEVICE_ERROR;
     }
@@ -2734,8 +2736,8 @@ static NTSTATUS remove_superblocks(device* dev) {
 
     ExFreePool(sb);
 
-    // It's no longer one of the volume's devices, whose caches the commits flush: with the superblocks still in its own
-    // cache, a power cut or unplugging it would bring them back.
+    // This device is no longer part of the volume, so commits won't flush its cache. If the superblocks were
+    // still in there, a power cut or unplugging the disk would bring them back.
     KeInitializeEvent(&event, NotificationEvent, false);
 
     Irp = IoBuildSynchronousFsdRequest(IRP_MJ_FLUSH_BUFFERS, dev->devobj, NULL, 0, NULL, &event, &iosb);
@@ -2748,13 +2750,13 @@ static NTSTATUS remove_superblocks(device* dev) {
         Status = iosb.Status;
     }
 
-    if (Status == STATUS_INVALID_DEVICE_REQUEST || Status == STATUS_NOT_SUPPORTED) // (it has no cache)
+    if (Status == STATUS_INVALID_DEVICE_REQUEST || Status == STATUS_NOT_SUPPORTED) // it has no cache
         return STATUS_SUCCESS;
 
     return Status;
 }
 
-// The next commit takes the chunks that have been emptied out of Vcb->chunks and the trees.
+// The next commit removes the emptied chunks from Vcb->chunks and from the trees.
 static NTSTATUS commit_emptied_chunks(_Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb) {
     NTSTATUS Status;
 
@@ -2769,7 +2771,7 @@ static NTSTATUS commit_emptied_chunks(_Requires_exclusive_lock_held_(_Curr_->tre
     return Status;
 }
 
-// Whether a chunk has a stripe on dev that goes beyond this address
+// Whether any chunk has a stripe on dev going beyond this address.
 static bool chunks_on_device(device_extension* Vcb, device* dev, uint64_t beyond) {
     bool found = false;
 
@@ -2878,7 +2880,8 @@ static NTSTATUS finish_removing_device(_Requires_exclusive_lock_held_(_Curr_->tr
 
     // remove entry in volume list
 
-    // Not waiting for child_lock with tree_lock held: whoever removes a disk takes them the other way round.
+    // Don't wait for child_lock with tree_lock held, as somebody removing a disk takes them in the opposite
+    // order.
     while ((vde = Vcb->vde) && !ExAcquireResourceExclusiveLite(&vde->pdode->child_lock, false)) {
         LARGE_INTEGER delay;
 
@@ -2893,7 +2896,7 @@ static NTSTATUS finish_removing_device(_Requires_exclusive_lock_held_(_Curr_->tr
     if (vde && !dev->devobj)
         ExReleaseResourceLite(&vde->pdode->child_lock);
 
-    if (dev->devobj && vde) { // (dismounted meanwhile: none)
+    if (dev->devobj && vde) { // dismounted in the meantime if there's no vde
         pdo_device_extension* pdode = vde->pdode;
 
         le = pdode->children.Flink;
@@ -2948,7 +2951,7 @@ static NTSTATUS finish_removing_device(_Requires_exclusive_lock_held_(_Curr_->tr
                     }
                 }
 
-                // its notifications name pdode, which may be freed before the device goes
+                // its notifications refer to pdode, which might be freed before the device is
                 if (vc->notification_entry) {
                     if (fIoUnregisterPlugPlayNotificationEx)
                         fIoUnregisterPlugPlayNotificationEx(vc->notification_entry);
@@ -3057,7 +3060,7 @@ static void trim_unalloc_space(_Requires_lock_held_(_Curr_->tree_lock) device_ex
         }
 
         Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
-        if (!NT_SUCCESS(Status)) // the extents left out would be taken for free space, and trimmed
+        if (!NT_SUCCESS(Status)) // missing extents would be treated as free space, and get trimmed
             goto end;
 
         if (!end_of_tree && (tp.item->key.objectid > searchkey.objectid || (tp.item->key.objectid == searchkey.objectid && tp.item->key.type > searchkey.type)))
@@ -3338,7 +3341,7 @@ void __stdcall balance_thread(void* context) {
                 }
             }
 
-            free_trees(Vcb); // (also what an earlier commit has kept)
+            free_trees(Vcb); // this includes the ones kept by an earlier commit
 
             ExReleaseResourceLite(&Vcb->tree_lock);
         }
@@ -3575,7 +3578,7 @@ void __stdcall balance_thread(void* context) {
         chunk* c;
         bool changed;
 
-        // it stays in the list until it's done, for the clean-up at the end
+        // leave it in the list until it's finished, for the cleanup at the end
         c = CONTAINING_RECORD(chunks.Flink, chunk, list_entry_balance);
 
         if (c->chunk_item->type & BTRFS_BLOCK_GROUP_METADATA || c->chunk_item->type & BTRFS_BLOCK_GROUP_SYSTEM) {
@@ -3610,7 +3613,7 @@ void __stdcall balance_thread(void* context) {
     }
 
 end:
-    // the list's head is on this thread's stack
+    // the head of this list is on our stack
     while (!IsListEmpty(&chunks)) {
         chunk* c = CONTAINING_RECORD(RemoveHeadList(&chunks), chunk, list_entry_balance);
 
@@ -3727,8 +3730,9 @@ end:
                 }
             }
 
-            // It keeps its size: what the chunks emptied so far had behind the new end is free again (see
-            // give_back_chunk_space), and the commit that drops them may come before this thread ends.
+            // Restore the original size. The space past the new end belonging to chunks we've already emptied
+            // is available again (see give_back_chunk_space), and the commit dropping them might happen
+            // before this thread finishes.
             if (Vcb->balance.stopping || !NT_SUCCESS(Vcb->balance.status))
                 Vcb->balance.shrinking = false;
 
@@ -3749,8 +3753,8 @@ end:
         if (Vcb->trim && !Vcb->options.no_trim) {
             ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-            // What's TRIMmed is what the device tree leaves out, so it has to know of all the chunks: one made since the
-            // last commit may have data in it already.
+            // We trim whatever isn't in the device tree, so that has to be up to date. A chunk created since
+            // the last commit might already contain data.
             Status = Vcb->readonly ? STATUS_MEDIA_WRITE_PROTECTED : commit_emptied_chunks(Vcb);
 
             if (NT_SUCCESS(Status)) {
@@ -3777,14 +3781,15 @@ end:
     KeSetEvent(&Vcb->balance.finished, 0, false);
 }
 
-/* Starts the thread that moves chunks, with Vcb->balance's options set. Under tree_lock, so that a dismount, which looks
- * for the thread with it held, can't miss one that's just starting. */
+// Starts the thread that relocates chunks, using the options in Vcb->balance. This has to be done with
+// tree_lock held. A dismount looks for the thread while holding it, and so can't miss one that's only just
+// starting.
 _Requires_exclusive_lock_held_(Vcb->tree_lock)
 NTSTATUS start_balance_thread(device_extension* Vcb) {
     NTSTATUS Status;
     OBJECT_ATTRIBUTES oa;
 
-    // the last one has gone, but may be about to say so
+    // the last balance is over, but its thread might not quite have finished
     KeWaitForSingleObject(&Vcb->balance.finished, Executive, KernelMode, false, NULL);
 
     Vcb->balance.stopping = false;
@@ -3804,8 +3809,8 @@ NTSTATUS start_balance_thread(device_extension* Vcb) {
     return Status;
 }
 
-/* Whether a balance, or the removal or shrinking of a device, can start now. A scrub and a balance keep the chunks that
- * they have yet to do in lists through the same member. */
+// Whether we can start a balance, or remove or shrink a device. Scrub and balance both use list_entry_balance
+// for the chunks they still have to do, so only one can run at a time.
 _Requires_lock_held_(Vcb->tree_lock)
 NTSTATUS can_start_balance(device_extension* Vcb) {
     if (Vcb->removing || Vcb->locked) {
@@ -4008,7 +4013,7 @@ NTSTATUS query_balance(device_extension* Vcb, void* data, ULONG length) {
 
     if (!Vcb->balance.thread) {
         bqb->status = BTRFS_BALANCE_STOPPED;
-        bqb->chunks_left = Vcb->balance.chunks_left; // (of the last one: it may be over before anybody asks)
+        bqb->chunks_left = Vcb->balance.chunks_left; // if it's already finished, this returns the status of the last one
         bqb->total_chunks = Vcb->balance.total_chunks;
 
         if (!NT_SUCCESS(Vcb->balance.status)) {

@@ -22,8 +22,8 @@
 #include <ntddscsi.h>
 #include <ntddstor.h>
 
-/* The checksums in one item: as many as btrfs check allows in a node of 4 KiB, the smallest there is, and in larger ones,
- * too. Of the room for them, one is left out. */
+// Maximum number of checksums in one item. This is what btrfs check allows for 4 KB nodes, the smallest size,
+// and we use the same for larger ones. It's one fewer than would fit.
 #define MAX_CSUM_ITEMS(csum_size) ((4096 - sizeof(struct btrfs_header) - (2 * sizeof(struct btrfs_item))) / (csum_size) - 1)
 
 // #define DEBUG_WRITE_LOOPS
@@ -415,15 +415,16 @@ static void trim_emulation(device* dev) {
 #endif
 
 #ifndef DEBUG_TRIM_EMULATION
-// A device that couldn't be sent its TRIM (out of memory) has been counted too: without this, the wait for the
-// others never ends.
+// Called if we ran out of memory while sending a device its TRIM. The device has already been counted, so
+// without this we'd wait forever for the others.
 static void trim_not_sent(trim_context* context) {
     if (InterlockedDecrement(&context->left) == 0)
         KeSetEvent(&context->Event, 0, false);
 }
 #endif
 
-// Sends what the devices' trim_lists have, and waits: until it's done, nothing may be written there.
+// Sends the TRIMs in each device's trim_list and waits for them. Nothing may be written there until they're
+// done.
 static void send_trims(device_extension* Vcb) {
     LIST_ENTRY* le;
 #ifndef DEBUG_TRIM_EMULATION
@@ -478,7 +479,7 @@ static void send_trims(device_extension* Vcb) {
                 ULONG datalen = (ULONG)sector_align(sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES), sizeof(uint64_t)) + (dev->num_trim_entries * sizeof(DEVICE_DATA_SET_RANGE)), i;
                 PIO_STACK_LOCATION IrpSp;
 
-                stripe->dmdsa = alloc_patiently(NonPagedPool, datalen); // (as every SystemBuffer: drivers may read it at DISPATCH_LEVEL)
+                stripe->dmdsa = alloc_patiently(NonPagedPool, datalen); // nonpaged like any other SystemBuffer, as drivers can read it at DISPATCH_LEVEL
                 if (!stripe->dmdsa) {
                     ERR("out of memory\n");
                     trim_not_sent(&context);
@@ -566,10 +567,10 @@ nextdev:
     }
 }
 
-/* Tells the disks of space that has been freed since the last time, and is still free. Not every commit does it: a
- * program that keeps saving a file would wait for it each time, although most of what a commit frees is written to again
- * soon. The flush thread does it when it comes round. Called with tree_lock held exclusively, after a commit, so that
- * nobody can allocate any of the space meanwhile. */
+// Sends TRIMs for space that has been freed since the last time and is still free. This is done periodically
+// by the flush thread rather than by every commit. Otherwise a program that keeps saving a file would wait
+// for it each time, although most of the space freed by a commit is soon used again. Called after a commit
+// with tree_lock held exclusively, so that nobody can allocate the space in the meantime.
 static void trim_freed_space(device_extension* Vcb) {
     if (Vcb->num_untrimmed == 0)
         return;
@@ -655,7 +656,7 @@ static NTSTATUS clean_space_cache(device_extension* Vcb) {
 
     ExReleaseResourceLite(&Vcb->chunk_lock);
 
-    send_trims(Vcb); // of chunks that have been dropped: their space may go to new ones at once
+    send_trims(Vcb); // for dropped chunks, as their space could be given to new chunks straight away
 
     return STATUS_SUCCESS;
 }
@@ -1305,9 +1306,9 @@ static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
                                     if (ce) {
                                         LIST_ENTRY* le2;
 
-                                        // The shared ref is gone from the extent item, so it leaves
-                                        // the counts whether or not it has an entry in the lists:
-                                        // ce->count and ce->old_count started from the item's refs.
+                                        // The shared ref is gone from the extent item, so adjust the counts
+                                        // whether or not it has an entry in the lists. ce->count and
+                                        // ce->old_count were initialized from the item's refs.
                                         ce->count--;
                                         ce->old_count--;
 
@@ -1750,8 +1751,9 @@ static NTSTATUS update_root_root(device_extension* Vcb, bool no_cache, PIRP Irp)
     return STATUS_SUCCESS;
 }
 
-/* Whether what wtc has written to c can be read back: STATUS_SUCCESS, or the error of a write that no other copy or
- * parity makes up for. wtc->stripes has one entry for each stripe of the chunk, in order (see write_data). */
+// Checks whether the data that wtc wrote to c can be read back. Returns the error of a failed write if
+// there's no other copy or parity to make up for it. wtc->stripes has an entry for each of the chunk's
+// stripes, in order (see write_data).
 NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
     NTSTATUS Status = STATUS_SUCCESS, group_status = STATUS_SUCCESS;
     uint16_t copies, i = 0, failed = 0, allowed = 0;
@@ -1762,7 +1764,7 @@ NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
     else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
         allowed = 2;
 
-    // how many stripes next to each other hold the same
+    // number of adjacent stripes with the same contents
     if (allowed > 0 || c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID0)
         copies = 1;
     else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID10)
@@ -1802,8 +1804,9 @@ NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
 
 #define MAX_JOINED_WRITE 0x400000
 
-/* Makes one write of tw and those after it that go on where it ends (the list is sorted by address). Each block is copied
- * once, however many there are. Without memory for that, they stay as they are: so many writes more. */
+// Merges tw with the writes following it that are contiguous on disk. The list is sorted by address. This way
+// each block is only copied once. If we're out of memory leave them as they are, which only means more
+// writes.
 static void join_tree_writes(LIST_ENTRY* tree_writes, tree_write* tw, bool no_free) {
     uint32_t length = tw->length, done;
     LIST_ENTRY* le;
@@ -1916,7 +1919,7 @@ NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_
         if (!NT_SUCCESS(Status)) {
             ERR("write_data returned %08lx\n", Status);
 
-            // only the contexts up to this one were initialised: the rest is uninitialised memory
+            // only the contexts up to this one have been initialized
             for (i = 0; i <= bit_num; i++) {
                 free_write_data_stripes(&wtc[i]);
             }
@@ -1973,7 +1976,7 @@ NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_
 
     ExFreePool(wtc);
 
-    // the superblock mustn't point to a tree that isn't there
+    // the superblock mustn't point to a tree that hasn't been written
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -2058,7 +2061,7 @@ static NTSTATUS write_trees(device_extension* Vcb, PIRP Irp) {
             tree* t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
             if (t->write && t->header.level == level) {
-                struct btrfs_key firstitem = {0, 0, 0}, searchkey; // (an empty tree has none)
+                struct btrfs_key firstitem = {0, 0, 0}, searchkey; // an empty tree has none
                 LIST_ENTRY* le2;
                 traverse_ptr tp;
 
@@ -2276,7 +2279,7 @@ static NTSTATUS write_trees(device_extension* Vcb, PIRP Irp) {
             tw->data = data;
             tw->allocated = false;
 
-            // sorted by address; the new blocks mostly come in that order
+            // sorted by address. New blocks mostly arrive in this order.
             for (le2 = tree_writes.Blink; le2 != &tree_writes; le2 = le2->Blink) {
                 if (CONTAINING_RECORD(le2, tree_write, list_entry)->address < tw->address)
                     break;
@@ -2432,7 +2435,7 @@ static void calc_superblock_checksum(struct btrfs_super_block* sb) {
 
 typedef enum { FIRST_SUPERBLOCK, OTHER_SUPERBLOCKS, ALL_SUPERBLOCKS } which_superblocks;
 
-// values: the superblock's contents, but for what is the device's own.
+// values is the superblock's contents, except for the fields specific to the device.
 static NTSTATUS write_superblock(device_extension* Vcb, device* device, const struct btrfs_super_block* values,
                                  const struct btrfs_dev_item* devitem, which_superblocks which, write_superblocks_context* context) {
     unsigned int i = which == OTHER_SUPERBLOCKS ? 1 : 0;
@@ -2462,7 +2465,7 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, const st
 
         calc_superblock_checksum(sb);
 
-        if (i == 0 && device->removable) { // from here on, either may be on the medium
+        if (i == 0 && device->removable) { // from here on, the medium could have either the old or the new one
             RtlCopyMemory(device->sb_csum[1], device->sb_known ? device->sb_csum[0] : sb->csum, sizeof(sb->csum));
             RtlCopyMemory(device->sb_csum[0], sb->csum, sizeof(sb->csum));
             device->sb_known = true;
@@ -2540,14 +2543,15 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, const st
 
 static NTSTATUS flush_disk_caches(device_extension* Vcb);
 
-/* On a disk with sectors that are smaller than a superblock, a power cut can leave half of one. Its copies are written before
- * it is then, so that one of them is always whole. */
+// If a disk's sectors are smaller than a superblock, a power cut can leave one partially written. In this
+// case we write the copies before the main superblock, so that one of them is always intact.
 static bool needs_copies_first(const device* dev) {
     return dev->devobj && !dev->readonly && dev->small_sectors &&
            dev->devitem.total_bytes >= superblock_addrs[1] + sizeof(struct btrfs_super_block);
 }
 
-// copies: those that have to be there first. Otherwise all others; a log only needs the first superblock of a device.
+// If copies is true, write the ones that have to go first, otherwise all the others. A log commit only needs
+// the first superblock of each device.
 static NTSTATUS send_superblocks2(device_extension* Vcb, const struct btrfs_super_block* values, bool log, bool copies) {
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -3097,9 +3101,9 @@ static NTSTATUS update_chunk_usage(device_extension* Vcb, PIRP Irp) {
             }
         }
 
-        // First the extents that nothing refers to any more: a new one can start where one of them did, with another
-        // length (rationalize_extents joins neighbours), and there can only be one extent item at an address. They're
-        // not on the list in that order.
+        // Start with the extents that nothing refers to any more, as the list isn't in that order. A new
+        // extent can begin at the same address as an old one but with a different length, as
+        // rationalize_extents joins neighbours, and there can only be one extent item per address.
         for (unsigned int pass = 0; pass < 2; pass++) {
             le2 = c->changed_extents.Flink;
             while (le2 != &c->changed_extents) {
@@ -3290,7 +3294,7 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
     nt->has_address = false;
     nt->Vcb = Vcb;
     nt->parent = t->parent;
-    nt->paritem = NULL; // until it has one: free_tree looks at it if memory runs out before that
+    nt->paritem = NULL; // free_tree looks at this if we run out of memory before it's set
 
 #ifdef DEBUG_PARANOID
     if (nt->parent && nt->parent->header.level <= nt->header.level) int3;
@@ -3345,7 +3349,8 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
             le = le->Flink;
         }
     } else if (!nt->own_data) {
-        // (once: a commit of many new files has a leaf of many megabytes to split, which it does node by node)
+        // Don't start from the beginning again for each node. If many files were created, a leaf of many
+        // megabytes has to be split.
         LIST_ENTRY* le = nt->itemlist.Flink;
 
         while (le != &nt->itemlist) {
@@ -3479,7 +3484,7 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
     t->parent = pt;
     nt->parent = pt;
 
-    // the new root is a node of its own too
+    // the new root is another node
     t->root->root_item.bytes_used += Vcb->superblock.nodesize;
 
 #ifdef DEBUG_PARANOID
@@ -4058,7 +4063,7 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
                         return Status;
                     }
 
-                    nextle = le->Flink; // the rest is a new node, which may need the same
+                    nextle = le->Flink; // everything else goes into a new node, which might itself need splitting
                 }
             }
 
@@ -4115,7 +4120,8 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
                 t = CONTAINING_RECORD(le, tree, list_entry_dirty);
 
                 if (t->write && t->header.level == level) {
-                    // (one without a new address has just become the root: allocate_tree_extents has to see it first)
+                    // If there's no new address it has just become the root, and allocate_tree_extents has to
+                    // see it first.
                     if (!t->parent && t->header.nritems == 1 && t->has_new_address) {
                         LIST_ENTRY* le2 = t->itemlist.Flink;
                         tree_data* td = NULL;
@@ -4160,8 +4166,9 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
                         child_tree->parent = NULL;
                         child_tree->paritem = NULL;
 
-                        // Also if nothing in it has changed: the ROOT_ITEM is only updated for a tree that's written,
-                        // and would go on pointing to the block that has just been freed.
+                        // Do this even if nothing in it has changed. The ROOT_ITEM only gets updated for
+                        // trees that are written, and would otherwise still point to the block that we've
+                        // just freed.
                         set_tree_dirty(child_tree);
 
                         t->root->root_item.bytes_used -= Vcb->superblock.nodesize;
@@ -4651,7 +4658,7 @@ static NTSTATUS set_xattr(device_extension* Vcb, LIST_ENTRY* batchlist, root* su
 
     TRACE("(%p, %I64x, %I64x, %.*s, %08x, %p, %u)\n", Vcb, subvol->id, inode, namelen, name, crc32, data, datalen);
 
-    // refused when it's set, so it shouldn't come this far
+    // this is checked when the xattr is set, so it shouldn't happen
     if (datalen > max_xattr_value(Vcb, namelen)) {
         ERR("xattr %.*s of inode %I64x is too long (%u bytes)\n", namelen, name, inode, datalen);
         return STATUS_INTERNAL_ERROR;
@@ -4821,7 +4828,7 @@ typedef struct {
     chunk* chunk;
     uint64_t skip_start;
     uint64_t skip_end;
-    uint32_t first; // which of the sorted extents are in it
+    uint32_t first; // index of the first of the sorted extents in this item
     uint32_t num;
 } extent_range;
 
@@ -4858,7 +4865,8 @@ static void sift_extent_down(extent** exts, uint32_t pos, uint32_t num, bool by_
     exts[pos] = ext;
 }
 
-// by the address of the extent, or of what it has checksums of (a heapsort: no recursion, no memory)
+// Sorts by the extent's address, or by the address its checksums are for. This is a heapsort, as it needs
+// neither recursion nor extra memory.
 static void sort_extents(extent** exts, uint32_t num, bool by_csum) {
     for (uint32_t i = num / 2; i > 0; i--) {
         sift_extent_down(exts, i - 1, num, by_csum);
@@ -4875,9 +4883,9 @@ static void sort_extents(extent** exts, uint32_t num, bool by_csum) {
 
 #define CSUM_RUN_SECTORS 65536
 
-/* Puts the checksums of what's been written to the file into the checksum tree. Space is mostly given out in the order
- * of the writes, so what was written all over the file is in one piece on the disk: in the order of the addresses, its
- * checksums are added together, instead of an item being replaced by one that's a sector longer for each write. */
+// Adds the checksums of newly written data to the checksum tree. Space is mostly allocated in the order of
+// the writes, so data written at random offsets in a file is usually contiguous on disk. Going by address
+// lets us add the checksums together, rather than replacing an item with one slightly longer for each write.
 static NTSTATUS add_new_checksums(fcb* fcb, PIRP Irp) {
     device_extension* Vcb = fcb->Vcb;
     extent** exts;
@@ -4900,7 +4908,7 @@ static NTSTATUS add_new_checksums(fcb* fcb, PIRP Irp) {
 
     exts = count > 1 && count < 0x7fffffff ? alloc_patiently(PagedPool, (SIZE_T)count * sizeof(extent*)) : NULL;
 
-    if (!exts) { // one by one, then
+    if (!exts) { // do them one at a time instead
         for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
             extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
@@ -4940,7 +4948,7 @@ static NTSTATUS add_new_checksums(fcb* fcb, PIRP Irp) {
             i++;
         }
 
-        if (i == first) { // too long to be put together with others
+        if (i == first) { // too long to be combined with others
             Status = add_checksum_entry(Vcb, address, (ULONG)csum_sectors(fcb, exts[i]), exts[i]->csum, Irp);
             i++;
         } else
@@ -4965,7 +4973,7 @@ static __inline bool can_rationalize(const extent* ext) {
            ed->compression == BTRFS_COMPRESS_NONE && ext->unique && ed->disk_num_bytes != 0;
 }
 
-// Gives back length bytes at address, the unused beginning or end of an extent.
+// Frees length bytes at address, which is the unused beginning or end of an extent.
 static NTSTATUS free_extent_part(fcb* fcb, chunk* c, uint64_t address, uint64_t length) {
     NTSTATUS Status;
 
@@ -4996,7 +5004,8 @@ static NTSTATUS free_extent_part(fcb* fcb, chunk* c, uint64_t address, uint64_t 
     return Status;
 }
 
-// The part of an extent that a file's extent refers to becomes that of the extent new_length bytes long at new_address.
+// Changes a file's reference to part of an extent so that it refers to the extent of new_length bytes at
+// new_address.
 static NTSTATUS move_extent_ref(fcb* fcb, chunk* c, extent* ext, uint64_t new_address, uint64_t new_length, PIRP Irp) {
     struct btrfs_file_extent_item* ed = &ext->extent_data;
     NTSTATUS Status;
@@ -5018,8 +5027,8 @@ static NTSTATUS move_extent_ref(fcb* fcb, chunk* c, extent* ext, uint64_t new_ad
                                   1, fcb->inode_item.flags & BTRFS_INODE_NODATASUM, NULL);
 }
 
-/* Cuts off what's unused at the beginning and the end of the file's extents, and makes one of those that follow each
- * other on the disk. Without the memory for that, they stay as they are. */
+// Trims unused space from the beginning and end of the file's extents, and merges those which are contiguous
+// on disk. If we're out of memory, leave them as they are.
 static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
     extent** exts = NULL;
     extent_range* ranges = NULL;
@@ -5183,7 +5192,8 @@ end:
     return Status;
 }
 
-// Whether next goes on in the file where ext ends, length bytes after its start, and in the same extent on the disk.
+// Whether next follows on from the first length bytes of ext, both in the file and within the same extent on
+// disk.
 static bool goes_on(const extent* ext, uint64_t length, const extent* next) {
     const struct btrfs_file_extent_item *ed = &ext->extent_data, *ed2 = &next->extent_data;
 
@@ -5191,8 +5201,9 @@ static bool goes_on(const extent* ext, uint64_t length, const extent* next) {
            next->offset == ext->offset + length && ed2->offset == ed->offset + length && !next->csum == !ext->csum;
 }
 
-/* Makes one of a file's records that follow each other, in the file and within one extent. A file written in small pieces
- * has thousands of them in a row: their checksums are put together once for all, not anew with each. */
+// Merges a file's extent records if they're contiguous in the file and belong to the same extent on disk. A
+// file written in small pieces has thousands of these in a row, and their checksums get combined all at once
+// rather than one record at a time.
 static NTSTATUS join_extents(fcb* fcb, PIRP Irp) {
     device_extension* Vcb = fcb->Vcb;
 
@@ -5289,13 +5300,13 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
     bool extents_changed;
 #endif
 
-    // A handle that's still open in a deleted subvolume, whose tree is gone
+    // this handle is still open in a deleted subvolume, whose tree is gone
     if (fcb->subvol->dropped) {
         Status = STATUS_SUCCESS;
         goto end;
     }
 
-    if (fcb->replaced) { // the inode is another fcb's now
+    if (fcb->replaced) { // the inode belongs to another fcb now
         Status = STATUS_SUCCESS;
         goto end;
     }
@@ -5321,8 +5332,8 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
     }
 
     if (fcb->deleted) {
-        /* Whoever deletes a file frees its extents, but a request that was under way may have added more since. With the inode
-         * gone, nothing would ever free them. */
+        // Deleting a file frees its extents, but a request already in progress might have added more since.
+        // Free those as well, as nothing refers to them once the inode is gone.
         if (fcb->type != BTRFS_FT_DIR && fcb_extents_end(fcb) > 0) {
             Status = excise_extents(fcb->Vcb, fcb, 0, fcb_extents_end(fcb), Irp, NULL);
             if (!NT_SUCCESS(Status)) {
@@ -5544,7 +5555,7 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
         }
 
 #ifdef DEBUG_PARANOID
-        // (a cached write can make the file longer within the space it has)
+        // a cached write can extend the file within the space it already has
         if (!extents_changed && fcb->type != BTRFS_FT_DIR &&
             sector_align(old_size, fcb->Vcb->superblock.sectorsize) != sector_align(fcb->inode_item.size, fcb->Vcb->superblock.sectorsize) &&
             fcb->inode_item.size > fcb_extents_end(fcb)) {
@@ -5833,7 +5844,7 @@ void add_trim_entry_avoid_sb(device_extension* Vcb, device* dev, uint64_t addres
     add_trim_entry(dev, address, size);
 }
 
-// how much of a device each of a chunk's stripes takes
+// how much of each device the chunk's stripes use
 static uint64_t stripe_length_on_disk(chunk* c) {
     if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID0)
         return c->chunk_item->length / c->chunk_item->num_stripes;
@@ -5847,9 +5858,10 @@ static uint64_t stripe_length_on_disk(chunk* c) {
         return c->chunk_item->length;
 }
 
-/* The chunks that a commit drops stay on Vcb->dropped_chunks, with their space on the devices, until its superblock
- * is on the disk. Before that, the last commit's trees may still be in them, and a power cut goes back to those; and
- * the TRIM of their space, sent after the commit, would erase a new chunk that had been put there meanwhile. */
+// Chunks dropped by a commit stay in Vcb->dropped_chunks and keep their space on the devices until the
+// superblock has been written. Until then a power cut takes us back to the previous commit, whose trees might
+// still be in them. Also, their space gets trimmed after the commit, which would erase any new chunk that had
+// been put there.
 
 static void give_back_chunk_space(device_extension* Vcb, chunk* c) {
     uint64_t len = stripe_length_on_disk(c);
@@ -5858,14 +5870,14 @@ static void give_back_chunk_space(device_extension* Vcb, chunk* c) {
         uint64_t start = c->chunk_item->stripe[i].offset, end = start + len;
         device* dev = c->devices[i];
 
-        // what's being cut off a device that shrinks isn't free
+        // the part being removed by shrinking the device isn't free
         if (Vcb->balance.thread && Vcb->balance.shrinking && Vcb->balance.opts[0].devid == dev->devitem.devid)
             end = min(end, Vcb->balance.opts[0].drange_start);
 
         if (start < end) {
             NTSTATUS Status = space_list_add2(&dev->space, start, end - start, NULL, NULL);
 
-            if (!NT_SUCCESS(Status)) // left out until the next mount
+            if (!NT_SUCCESS(Status)) // leave it out until the next mount
                 ERR("couldn't give back free space of device %I64x: %08lx\n", dev->devitem.devid, Status);
         }
     }
@@ -5873,9 +5885,10 @@ static void give_back_chunk_space(device_extension* Vcb, chunk* c) {
     c->space_given_back = true;
 }
 
-/* For a disk so full that there's no other place for a new chunk: what the chunks dropped by the commit in progress
- * had can be used at once, but then it isn't trimmed. Those that the last commit had nothing in go first; the others
- * only if last_resort is set. Returns whether there is more space now. */
+// Used if the disk is so full that there's nowhere else for a new chunk. This makes the space of the chunks
+// dropped by the current commit available immediately, but without trimming it. We start with chunks in which
+// the last commit had nothing, and only use the others if last_resort is set. Returns whether there's more
+// space now.
 _Requires_exclusive_lock_held_(Vcb->chunk_lock)
 bool reuse_dropped_chunks(device_extension* Vcb, bool last_resort) {
     bool found = false;
@@ -5892,7 +5905,7 @@ bool reuse_dropped_chunks(device_extension* Vcb, bool last_resort) {
     return found;
 }
 
-// The commit is on the disk: the chunks it dropped go for good.
+// The commit has been written, so free the chunks that it dropped.
 static void release_dropped_chunks(device_extension* Vcb) {
     ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
 
@@ -5916,7 +5929,7 @@ static void release_dropped_chunks(device_extension* Vcb) {
     ExReleaseResourceLite(&Vcb->chunk_lock);
 }
 
-// The commit failed: the last one's chunks are still in use.
+// The commit failed, so the previous commit's chunks are still in use.
 static void restore_dropped_chunks(device_extension* Vcb) {
     ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
 
@@ -5928,7 +5941,7 @@ static void restore_dropped_chunks(device_extension* Vcb) {
             le = le->Flink;
         }
 
-        InsertTailList(le, &c->list_entry); // before le: the list is sorted
+        InsertTailList(le, &c->list_entry); // inserts before le, to keep the list sorted
     }
 
     index_chunks(Vcb);
@@ -6040,7 +6053,7 @@ static NTSTATUS drop_chunk(device_extension* Vcb, chunk* c, LIST_ENTRY* batchlis
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
         uint64_t j;
 
-        for (j = 0; j < i; j++) { // once for each device
+        for (j = 0; j < i; j++) { // only count each device once
             if (c->devices[j] == c->devices[i])
                 break;
         }
@@ -6188,8 +6201,9 @@ static NTSTATUS drop_chunk(device_extension* Vcb, chunk* c, LIST_ENTRY* batchlis
     return STATUS_SUCCESS;
 }
 
-/* Works out a part of a stripe from what the other disks have: "stripe" is the one that is missing or wrong, "bad" (RAID6
- * only, else NO_STRIPE) one more that isn't to be trusted. offset and len are in sectors, offset from the stripe's start. */
+// Reconstructs part of a stripe from the other disks. stripe is the one that's missing or wrong. For RAID6
+// bad is a second one that can't be trusted, or NO_STRIPE. offset and len are in sectors, with offset
+// relative to the beginning of the stripe.
 #define NO_STRIPE 0xffff
 
 static NTSTATUS partial_stripe_rebuild(device_extension* Vcb, chunk* c, uint64_t startoff, uint16_t parity, uint16_t stripe, uint16_t bad,
@@ -6328,11 +6342,11 @@ static NTSTATUS partial_stripe_read(device_extension* Vcb, chunk* c, partial_str
     return STATUS_SUCCESS;
 }
 
-/* What a block of the stripe that isn't written now has to be, as the trees know it: a sector of data by its checksum, a
- * tree block by its address and generation. */
+// What the trees say about a block of the stripe that isn't being written. This is a checksum for a data
+// sector, or the address and generation for a tree block.
 typedef struct {
     uint64_t address;
-    uint64_t generation; // of a tree block, or 0
+    uint64_t generation; // 0 if not a tree block
     void* csum;
 } kept_block;
 
@@ -6345,7 +6359,7 @@ static bool is_kept_block(device_extension* Vcb, uint8_t* data, const kept_block
     return th->bytenr == kb->address && th->generation == kb->generation && check_tree_checksum(Vcb, th);
 }
 
-// Makes a block of the stripe right, if it isn't, with the help of the other disks.
+// Checks a block of the stripe, and if it's wrong repairs it using the other disks.
 static void repair_kept_block(device_extension* Vcb, chunk* c, partial_stripe* ps, uint64_t startoff, uint16_t parity, ULONG offset, ULONG len,
                               const kept_block* kb) {
     ULONG sl = (ULONG)(c->chunk_item->stripe_len >> Vcb->sector_shift);
@@ -6366,7 +6380,7 @@ static void repair_kept_block(device_extension* Vcb, chunk* c, partial_stripe* p
     if (NT_SUCCESS(partial_stripe_rebuild(Vcb, c, startoff, parity, stripe, NO_STRIPE, offset % sl, len, buf)))
         repaired = is_kept_block(Vcb, buf, kb);
 
-    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6) { // another disk may be wrong, too
+    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6) { // another disk might be wrong as well
         for (uint16_t bad = 0; bad < c->chunk_item->num_stripes && !repaired; bad++) {
             if (bad != stripe && NT_SUCCESS(partial_stripe_rebuild(Vcb, c, startoff, parity, stripe, bad, offset % sl, len, buf)))
                 repaired = is_kept_block(Vcb, buf, kb);
@@ -6385,13 +6399,13 @@ static void repair_kept_block(device_extension* Vcb, chunk* c, partial_stripe* p
     ExFreePool(buf);
 }
 
-/* A stripe is written as a whole, with new parity, although only a part of it is new. The rest comes from the disks, and one
- * of them may have it wrong: a disk that was away has what was there before. Parity worked out from that would fit it, and
- * the right data, which can still be worked out from the other disks and the old parity, would be lost for good. So the rest
- * is checked, and put right, before anything is written. What the trees know nothing of can't be checked: files without
- * checksums, and extents that have been allocated, but not written.
- *
- * The bits that are set in ps->bmp are the sectors that are kept. (Called during a commit, with tree_lock held.) */
+// We always write whole stripes with new parity, even if only part of one has changed. The rest is read from
+// the disks, and a disk that was missing for a while might return old data. The new parity would match that,
+// and the correct data, which could still be reconstructed from the other disks and the old parity, would be
+// lost for good. So check the rest and repair it before writing anything. We can't check anything for which
+// there's no checksum, i.e. nodatasum files and extents that have been allocated but not written.
+//
+// The bits set in ps->bmp are the sectors being kept. Called during a commit with tree_lock held.
 static void check_kept_sectors(device_extension* Vcb, chunk* c, partial_stripe* ps, uint64_t startoff, uint16_t parity) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -6460,7 +6474,7 @@ static void check_kept_sectors(device_extension* Vcb, chunk* c, partial_stripe* 
 
         ei = (struct btrfs_extent_item*)tp.item->data;
 
-        // a block of this commit isn't on the disks yet
+        // blocks belonging to this commit haven't been written yet
         if (ei->flags & BTRFS_EXTENT_FLAG_TREE_BLOCK && ei->generation != Vcb->superblock.generation) {
             kb.generation = ei->generation;
             repair_kept_block(Vcb, c, ps, startoff, parity, i, node_sectors, &kb);
@@ -6469,7 +6483,7 @@ static void check_kept_sectors(device_extension* Vcb, chunk* c, partial_stripe* 
     }
 }
 
-// Whether the other disks make up for one that couldn't be written to
+// Whether the other disks make up for one that we couldn't write to
 static bool partial_stripe_write_failed(device_extension* Vcb, device* dev, NTSTATUS Status, uint16_t* failed, uint16_t allowed) {
     ERR("write_data_phys returned %08lx\n", Status);
 
@@ -6491,7 +6505,7 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
     uint16_t k, num_data_stripes = c->chunk_item->num_stripes - (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5 ? 1 : 2);
     uint64_t ps_length = num_data_stripes * c->chunk_item->stripe_len;
     ULONG stripe_length = (ULONG)c->chunk_item->stripe_len;
-    uint16_t failed = 0, allowed = c->chunk_item->num_stripes - num_data_stripes; // disks that don't get their part
+    uint16_t failed = 0, allowed = c->chunk_item->num_stripes - num_data_stripes; // number of disks that miss their part of the write
 
     // FIXME - do writes asynchronously?
 
@@ -6588,7 +6602,7 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
                 return Status;
         }
     } else {
-        // (a missing parity disk counts, too)
+        // a missing parity disk counts as well
         failed += !c->devices[(parity2 + c->chunk_item->num_stripes - 1) % c->chunk_item->num_stripes]->devobj;
         failed += !c->devices[parity2]->devobj;
 
@@ -7683,7 +7697,7 @@ static NTSTATUS flush_subvol(device_extension* Vcb, root* r, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-// What has been written so far is on the disk before the superblock is, and that before this returns.
+// Everything written so far has to be on disk before the superblock is, and that before we return.
 NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t level) {
     NTSTATUS Status;
 
@@ -7703,7 +7717,8 @@ NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t
     return Vcb->options.no_barrier ? STATUS_SUCCESS : flush_disk_caches(Vcb);
 }
 
-// The last commit's superblock, for the log: from now on, Vcb->superblock is the next one's.
+// Keep a copy of the last commit's superblock for the log, as from now on Vcb->superblock belongs to the next
+// one.
 static void keep_superblock(device_extension* Vcb) {
     Vcb->log.superblock = Vcb->superblock;
     Vcb->log.possible = Vcb->root_root->treeholder.tree != NULL;
@@ -8017,7 +8032,7 @@ static NTSTATUS check_for_orphans(device_extension* Vcb, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-// The superblock has been written: these are the trees that a failed commit goes back to.
+// The superblock has been written, so these are the roots to return to if a later commit fails.
 static void note_committed_roots(device_extension* Vcb) {
     for (LIST_ENTRY* le = Vcb->roots.Flink; le != &Vcb->roots; le = le->Flink) {
         root* r = CONTAINING_RECORD(le, root, list_entry);
@@ -8027,8 +8042,9 @@ static void note_committed_roots(device_extension* Vcb) {
     }
 }
 
-/* Only an empty subvolume can be deleted, so drop_root doesn't look for data. But files that were deleted while they were
- * open or mapped still have theirs, and it goes now. (check_for_orphans has seen to those of before a crash.) */
+// Only empty subvolumes can be deleted, so drop_root doesn't look for data. But files that were deleted while
+// open or mapped still have theirs, so free it now. Those left from before a crash have already been dealt
+// with by check_for_orphans.
 static NTSTATUS free_dropped_orphans(device_extension* Vcb, PIRP Irp) {
     for (LIST_ENTRY* le = Vcb->drop_roots.Flink; le != &Vcb->drop_roots; le = le->Flink) {
         root* r = CONTAINING_RECORD(le, root, list_entry);
@@ -8082,11 +8098,11 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
     InitializeListHead(&batchlist);
 
-    // find_next_item answers false both at the end of a tree and when the next block can't be read (for
-    // want of memory, say), as the reference counts are 0 both for what isn't there and for what can't be
-    // looked up. What the commit makes of it - updating the free space tree, dropping a chunk, freeing an
-    // extent - is wrong then. Nobody else reads the trees meanwhile (we hold tree_lock exclusively), so any
-    // block that can't be read from now on fails the commit before the superblock is written.
+    // find_next_item returns false both at the end of a tree and if the next block can't be read, for
+    // instance because we're out of memory. Similarly, a reference count of 0 can mean that the lookup
+    // failed. The commit would then get things wrong when updating the free space tree, dropping chunks or
+    // freeing extents. Nobody else reads the trees in the meantime, as we hold tree_lock exclusively, so if
+    // any block can't be read from here on, fail the commit before writing the superblock.
     Vcb->tree_load_failed = false;
 
     Status = end_log(Vcb);
@@ -8451,8 +8467,8 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
     if (vde) {
         pdo_device_extension* pdode = vde->pdode;
 
-        // Not waiting for the lock: the removal of a disk holds it while it waits for tree_lock, which we have. The
-        // next commit does it then.
+        // Don't wait for this, as somebody removing a disk holds it while waiting for tree_lock, which we
+        // hold. The next commit will do this instead.
         if (ExAcquireResourceSharedLite(&pdode->child_lock, false)) {
             le = pdode->children.Flink;
 
@@ -8477,8 +8493,8 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
     release_dropped_chunks(Vcb);
 
-    // If there was no room for one chunk's cache, none was written. The next commit that has room makes all caches valid,
-    // so it has to write these too, whether it changes the chunks or not.
+    // If there was no space for one chunk's cache, no caches were written. The next commit with enough space
+    // makes all of the caches valid, so it has to write these too, even for chunks it doesn't change.
     for (le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
 
@@ -8503,7 +8519,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
     Status = STATUS_SUCCESS;
 
-    // The nodes stay in memory (see trim_memory), as if they had just been read.
+    // Keep the nodes in memory as if we'd just read them. See trim_memory.
     while (!IsListEmpty(&Vcb->dirty_trees)) {
         tree* t = CONTAINING_RECORD(RemoveHeadList(&Vcb->dirty_trees), tree, list_entry_dirty);
 
@@ -8543,10 +8559,10 @@ static void roll_back_roots(LIST_ENTRY* roots) {
     }
 }
 
-/* A failed commit leaves the volume readonly, and what's on the disk is the last commit: nothing of it has been
- * overwritten. But the roots may point to blocks that were never written, and the trees in memory are a mixture,
- * so everything that's read from now on comes from the last commit's trees. (What has been changed since then can
- * still be read as long as its fcb is in memory.) */
+// After a failed commit the volume is readonly, and the disk still has the previous commit, none of which has
+// been overwritten. But the roots might point to blocks which were never written, and the trees in memory are
+// a mix of old and new. So from here on, read everything from the previous commit's trees. Later changes can
+// still be read for as long as the fcb is in memory.
 static void roll_back(device_extension* Vcb) {
     free_loaded_trees(Vcb);
 
@@ -8607,9 +8623,9 @@ static void do_flush(device_extension* Vcb) {
     free_copy_buffers(Vcb);
 }
 
-/* Files that were deleted while programs had them mapped, and that nobody has mapped any more, are freed by the flush
- * thread when it comes round. Before the volume goes away, they are freed at once: otherwise their space would be missing
- * until the next mount. The same goes for telling the disk of freed space. Called without tree_lock, while the volume can still be written to. */
+// Files that were deleted while mapped get freed by the flush thread once they've been unmapped. Do this now
+// before the volume goes away, as otherwise the space would be missing until the next mount. The same applies
+// to trimming freed space. Called without tree_lock while the volume is still writable.
 void finish_volume(device_extension* Vcb) {
     fcb* cached[MAX_CACHED_ORPHANS];
     unsigned int num_cached;
@@ -8617,7 +8633,7 @@ void finish_volume(device_extension* Vcb) {
     if (!Vcb->mapped_orphans && Vcb->num_untrimmed == 0)
         return;
 
-    // (the first time round, what's cached of them may still hold them)
+    // on the first pass, cached data might still be holding references to them
     for (unsigned int i = 0; i < 4; i++) {
         num_cached = 0;
 
@@ -8655,11 +8671,12 @@ _Function_class_(KSTART_ROUTINE)
 #define COMMIT_SOON_TIME -1000000 // 100 ms
 #define COMMIT_OPEN_TIME -10000000 // 1 second
 
-/* A disk with Windows' "quick removal" policy, as USB disks have by default, may be pulled out at any time, without
- * "Safely remove": what was changed is committed in a moment, not when flush_interval is up. That is 100 ms after a
- * handle was closed, when people think that a program has finished - files copied one after another share a commit -
- * and a second after a change through a handle that stays open, of which there can be many in a row. Other disks never
- * get here. (Called with a file object open, so that the volume isn't torn down meanwhile.) */
+// A disk with Windows' "quick removal" policy, the default for USB disks, can be pulled out at any time
+// without "Safely remove". So we commit changes shortly after they are made, rather than waiting for
+// flush_interval. This is 100 ms after a handle is closed, when users think that a program has finished, with
+// files copied in a row sharing a commit. For handles staying open it's a second after the change, as there
+// can be many in a row. This isn't called for other disks. The caller has a file object open, so the volume
+// can't be torn down in the meantime.
 void commit_soon(device_extension* Vcb, bool closed) {
     LONG when = closed ? COMMIT_IN_A_MOMENT : COMMIT_IN_A_SECOND, old;
     LARGE_INTEGER time;
@@ -8682,7 +8699,7 @@ void __stdcall flush_thread(void* context) {
 
     ObReferenceObject(devobj);
 
-    // the timer was initialised by mount_vol, which also wakes it if the mount fails after all
+    // The timer was initialized by mount_vol, which also uses it to wake us if the mount fails later on.
 
     due_time.QuadPart = (uint64_t)Vcb->options.flush_interval * -10000000;
 
@@ -8704,7 +8721,7 @@ void __stdcall flush_thread(void* context) {
 
         KeSetTimer(&Vcb->flush_thread_timer, due_time, NULL);
 
-        // commit_soon or uninit may have set it during the flush
+        // commit_soon or uninit might have set it during the flush
         if (Vcb->commit_soon || Vcb->removing) {
             LARGE_INTEGER soon;
 

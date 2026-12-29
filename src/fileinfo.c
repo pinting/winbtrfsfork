@@ -254,7 +254,8 @@ static NTSTATUS set_basic_information(device_extension* Vcb, PIRP Irp, PFILE_OBJ
         LARGE_INTEGER time;
         struct btrfs_timespec now;
 
-        // these say what the file is: they aren't the caller's to set. A plain file with the reparse point's couldn't be opened.
+        // These flags reflect what the file is, and can't be set by the caller. If a normal file were given
+        // the reparse point flag, it could no longer be opened.
         fbi->FileAttributes &= ~(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_SPARSE_FILE |
                                  FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED);
         fbi->FileAttributes |= fcb->atts & FILE_ATTRIBUTE_SPARSE_FILE;
@@ -343,16 +344,16 @@ static NTSTATUS set_disposition_information(device_extension* Vcb, PIRP Irp, PFI
 
     TRACE("changing delete_on_close to %s for fcb %p\n", flags & FILE_DISPOSITION_DELETE ? "true" : "false", fcb);
 
-    // somebody else has deleted it, with POSIX semantics
+    // somebody else has deleted it using POSIX semantics
     if (fileref->deleted || fcb->deleted) {
         bool with_its_file = fcb->ads && fileref->parent && fileref->parent->deleted;
 
-        // (a stream that goes with its file can't be kept, but NTFS doesn't say so)
+        // we can't keep a stream if its file is being deleted, but NTFS doesn't return an error for this
         Status = with_its_file && !(flags & FILE_DISPOSITION_DELETE) ? STATUS_SUCCESS : STATUS_FILE_DELETED;
         goto end;
     }
 
-    // it stays: nothing below is against that
+    // we're keeping the file, so the checks below don't matter
     if (!(flags & FILE_DISPOSITION_DELETE)) {
         fileref->delete_on_close = false;
         FileObject->DeletePending = false;
@@ -398,8 +399,9 @@ static NTSTATUS set_disposition_information(device_extension* Vcb, PIRP Irp, PFI
         goto end;
     }
 
-    // a running program's last link can't be deleted, whatever the flags say; one of several can, if they allow it.
-    // With POSIX semantics (DeleteFile), a file that is only mapped as data can be.
+    // The last link of a running program can't be deleted, whatever the flags say. One of several can be if
+    // the flags allow it. With POSIX semantics (DeleteFile), a file that's only mapped as data can be
+    // deleted.
     if (flags & FILE_DISPOSITION_DELETE &&
         (!ex || flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK || fcb->inode_item.nlink <= 1) &&
         (!(flags & FILE_DISPOSITION_POSIX_SEMANTICS) || fcb->nonpaged->segment_object.ImageSectionObject) &&
@@ -451,7 +453,7 @@ bool has_open_children(file_ref* fileref) {
     return false;
 }
 
-// (the volume's own handles aside)
+// doesn't count the volume's own handles
 bool has_open_files(device_extension* Vcb) {
     file_ref* root = Vcb->root_fileref;
 
@@ -531,7 +533,7 @@ static NTSTATUS duplicate_fcb(fcb* oldfcb, fcb** pfcb) {
     }
 
     fcb->atts = oldfcb->atts;
-    fcb->csum_loaded = oldfcb->csum_loaded; // (or they'd be loaded over the copies)
+    fcb->csum_loaded = oldfcb->csum_loaded; // otherwise they'd get loaded again on top of the copies
 
     le = oldfcb->extents.Flink;
     while (le != &oldfcb->extents) {
@@ -742,8 +744,8 @@ static NTSTATUS add_children_to_move_list(device_extension* Vcb, move_entry* me,
     return STATUS_SUCCESS;
 }
 
-/* A folder's names are found by the hash of the name as it is, or of the name in upper case. The table grows with the
- * folder, so that a list has about one name whether there are ten or a million of them. */
+// Directory entries are looked up by the hash of the name, and by the hash of the uppercase name. The table
+// grows with the directory so that there's about one name per list, whether there are ten or a million.
 
 #define FIRST_DIR_HASH_SIZE 16
 
@@ -767,7 +769,7 @@ static NTSTATUS new_dir_hash(fcb* fcb, uint32_t size) {
     return STATUS_SUCCESS;
 }
 
-// Every folder needs it before its first name is added or looked for.
+// Has to be called for every directory before adding or searching for its first name.
 NTSTATUS add_dir_hash(fcb* fcb) {
     NTSTATUS Status = new_dir_hash(fcb, FIRST_DIR_HASH_SIZE);
 
@@ -783,7 +785,7 @@ static void grow_dir_hash(fcb* fcb) {
     LIST_ENTRY* old = fcb->dir_hash;
     uint32_t old_size = fcb->dir_hash_size;
 
-    // if there's no memory for a larger one, the lists get longer
+    // if we're out of memory, the lists just get longer
     if (old_size >= 0x400000 || !NT_SUCCESS(new_dir_hash(fcb, old_size * 4)))
         return;
 
@@ -804,7 +806,7 @@ static void grow_dir_hash(fcb* fcb) {
     ExFreePool(old);
 }
 
-// For a search that isn't case-sensitive, name has to be in upper case. The caller holds dir_children_lock.
+// For a case-insensitive search, name has to be uppercase already. Called with dir_children_lock held.
 dir_child* find_dir_child(fcb* fcb, const UNICODE_STRING* name, uint32_t hash, bool case_sensitive) {
     LIST_ENTRY* list;
 
@@ -941,8 +943,9 @@ static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb
     return STATUS_SUCCESS;
 }
 
-/* A subvolume's fcbs are all in its list fcbs, and those of an inode (its streams have their own) are found by the inode's
- * hash. This table, too, grows with their number: creating many files leaves one fcb for each until the next commit. */
+// A subvolume's fcbs are all in its fcbs list, and can be looked up by inode through a hash table. An inode's
+// streams have their own fcbs. The table grows as needed, as creating many files leaves an fcb for each of
+// them until the next commit.
 
 void init_fcb_lists(root* r) {
     InitializeListHead(&r->fcbs);
@@ -963,7 +966,8 @@ void free_fcb_hash(root* r) {
     r->fcb_hash = NULL;
 }
 
-// The list with the inode's fcbs (by list_entry_hash), and with others. Under fcb_lock.
+// Returns the list containing the inode's fcbs, among others, linked by list_entry_hash. Called with fcb_lock
+// held.
 LIST_ENTRY* fcb_hash_list(root* r, uint32_t hash) {
     return &r->fcb_hash[hash & (r->fcb_hash_size - 1)];
 }
@@ -973,7 +977,7 @@ static void grow_fcb_hash(root* r) {
     uint32_t old_size = r->fcb_hash_size, size = old_size * 4;
     LIST_ENTRY* lists = old_size < 0x100000 ? ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY) * size, ALLOC_TAG) : NULL;
 
-    if (!lists) // then the lists get longer
+    if (!lists) // the lists just get longer in this case
         return;
 
     for (uint32_t i = 0; i < size; i++) {
@@ -984,7 +988,7 @@ static void grow_fcb_hash(root* r) {
     r->fcb_hash_size = size;
 
     for (uint32_t i = 0; i < old_size; i++) {
-        while (!IsListEmpty(&old[i])) { // (in their order)
+        while (!IsListEmpty(&old[i])) { // keep them in order
             fcb* fcb = CONTAINING_RECORD(RemoveHeadList(&old[i]), struct _fcb, list_entry_hash);
 
             InsertTailList(fcb_hash_list(r, fcb->hash), &fcb->list_entry_hash);
@@ -1004,7 +1008,7 @@ void add_fcb_to_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock
     fcb->subvol->num_fcbs++;
 }
 
-// The same, but this one is found before others of the same inode.
+// As above, but puts this fcb ahead of any others for the same inode.
 void add_fcb_to_subvol_first(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb) {
     add_fcb_to_subvol(fcb);
     RemoveEntryList(&fcb->list_entry_hash);
@@ -1018,7 +1022,8 @@ void remove_fcb_from_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb
     fcb->subvol->num_fcbs--;
 }
 
-// For a rename that has failed halfway, and can't be undone: it must not get to the disk.
+// Called when a rename has failed halfway and can't be undone, to make sure that it never gets written to
+// disk.
 static NTSTATUS abandon_rename(device_extension* Vcb, NTSTATUS Status) {
     ERR("a rename failed halfway (%08lx), dropping into readonly mode\n", Status);
 
@@ -1163,7 +1168,7 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
                     me->fileref->fcb->ea_changed = !!me->fileref->fcb->ea_xattr.Buffer;
                     me->fileref->fcb->xattrs_changed = !IsListEmpty(&me->fileref->fcb->xattrs);
                     me->fileref->fcb->prop_compression_changed = me->fileref->fcb->prop_compression != PropCompression_None;
-                    me->fileref->fcb->case_sensitive_set = false; // the new inode has none yet
+                    me->fileref->fcb->case_sensitive_set = false; // the new inode doesn't have one yet
                     me->fileref->fcb->inode_item_changed = true;
 
                     le2 = me->fileref->fcb->xattrs.Flink;
@@ -1640,7 +1645,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
         return STATUS_INVALID_PARAMETER;
     }
 
-    // it's empty, but may have space allocated
+    // the file is empty, but it might have preallocated extents
     if (fcb_extents_end(ofr->fcb) > 0) {
         Status = excise_extents(Vcb, ofr->fcb, 0, fcb_extents_end(ofr->fcb), Irp, rollback);
         if (!NT_SUCCESS(Status)) {
@@ -1715,7 +1720,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
     fileref->fcb->created = ofr->fcb->created;
     fileref->fcb->ads = false;
 
-    // the dummy is what deletes the stream's xattr
+    // the dummy takes care of deleting the stream's xattr
     dummyfcb->adsxattr = fileref->fcb->adsxattr;
     fileref->fcb->adsxattr.Length = fileref->fcb->adsxattr.MaximumLength = 0;
     fileref->fcb->adsxattr.Buffer = NULL;
@@ -1727,15 +1732,15 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
     acquire_fcb_lock_exclusive(Vcb);
 
-    // (the stream's fcb, which is the file's now, stays where it is)
+    // leave the stream's fcb where it is, as it now belongs to the file
     remove_fcb_from_subvol(ofr->fcb);
 
     release_fcb_lock(Vcb);
 
     mark_fcb_dirty(fileref->fcb);
 
-    // The old parent fcb isn't written any more. (As a deleted one, it took the inode with it: the file's names, its
-    // attributes and its other streams.)
+    // The old parent fcb doesn't get written any more. If it were written as deleted it would take the whole
+    // inode with it, i.e. the file's names, attributes and other streams.
     ofr->fcb->created = true;
     ofr->fcb->deleted = true;
     ofr->fcb->replaced = true;
@@ -1754,7 +1759,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
     ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
 
-    // the reference to the folder comes with it
+    // this also takes over the reference to the directory
     fileref->parent = ofr->parent;
     ofr->parent = NULL;
 
@@ -1778,7 +1783,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
     fileref->dc = ofr->dc;
     fileref->dc->fileref = fileref;
-    ofr->dc = NULL; // (or it'd be taken from the other one when this is reaped)
+    ofr->dc = NULL; // otherwise it would be removed from the other one when this is freed
 
     ExReleaseResourceLite(&Vcb->name_lock);
 
@@ -1788,7 +1793,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
     ofr->created = true;
     ofr->deleted = true;
 
-    // the stream isn't in it any more
+    // the stream has been moved out of it
     free_fileref(ofr);
 
     // write file data
@@ -2197,7 +2202,8 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
     if (fileref->fcb->type != BTRFS_FT_REG_FILE)
         return STATUS_INVALID_PARAMETER;
 
-    // This fcb becomes the stream's. The filerefs of the file's other names would go on using it as the file's.
+    // This fcb is about to become the stream's. If the file has other names, their filerefs would carry on
+    // using it for the file.
     if (fileref->fcb->inode_item.nlink > 1) {
         WARN("not allowing the data of a file with several names to become a stream\n");
         return STATUS_INVALID_PARAMETER;
@@ -2391,8 +2397,8 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
             goto end;
         }
     } else {
-        // an empty file makes an empty stream: the length was left as whatever was on the stack, and the
-        // flush copied that much from a NULL buffer
+        // An empty file becomes an empty stream. Without setting this the length was uninitialized, and the
+        // flush copied that much from a NULL buffer.
         adsdata.Buffer = NULL;
         adsdata.Length = adsdata.MaximumLength = 0;
     }
@@ -2500,8 +2506,9 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
     acquire_fcb_lock_exclusive(Vcb);
     InsertTailList(&Vcb->all_fcbs, &dummyfcb->list_entry_all);
 
-    // The new fcb is the file's, and is found before the old one, which is the stream's from now on. (It was taken off
-    // the list, and nobody found it: opened by another name, the stream had a second fcb, and deleting the file left it.)
+    // The new fcb is now the file's, and has to be found before the old one, which belongs to the stream from
+    // now on. Don't remove the old one from the list. When we did, opening the stream through another name
+    // created a second fcb for it, which was left behind when the file was deleted.
     add_fcb_to_subvol_first(dummyfcb);
     fileref->fcb->subvol->fcbs_version++;
     release_fcb_lock(Vcb);
@@ -2585,18 +2592,19 @@ end:
     return Status;
 }
 
-/* What a rename needs, but for one that moves a file to another subvolume. All of it is allocated beforehand: a rename that
- * fails halfway leaves a folder with a wrong size, or a file without a name, and the file it was to replace is gone. */
+// Everything needed for a rename within a subvolume. This all gets allocated beforehand, as a rename that
+// fails halfway would leave a directory with the wrong size or a file without a name, after the file being
+// replaced has already gone.
 typedef struct {
-    ANSI_STRING utf8; // the new name
+    ANSI_STRING utf8; // new name
     UNICODE_STRING name;
     UNICODE_STRING name_uc;
-    ANSI_STRING oldutf8; // the name on the disk, if the fileref doesn't have it yet
-    UNICODE_STRING oldfn; // the paths, for the notifications of a rename in the same folder
+    ANSI_STRING oldutf8; // name on disk, if the fileref doesn't have it yet
+    UNICODE_STRING oldfn; // paths for the notifications when renaming within the same directory
     UNICODE_STRING newfn;
     USHORT name_offset;
-    file_ref* dummy; // takes the file's place in the folder it leaves
-    hardlink* hl; // the name in the new folder, of a file with several
+    file_ref* dummy; // replaces the file in its old directory
+    hardlink* hl; // name in the new directory, if the file has several names
 } rename_parts;
 
 static void free_hardlink(hardlink* hl) {
@@ -2609,7 +2617,7 @@ static void free_hardlink(hardlink* hl) {
     ExFreePool(hl);
 }
 
-// Frees what the rename hasn't taken.
+// Frees whatever the rename didn't use.
 static void free_rename_parts(device_extension* Vcb, rename_parts* parts) {
     if (parts->utf8.Buffer)
         ExFreePool(parts->utf8.Buffer);
@@ -2629,7 +2637,7 @@ static void free_rename_parts(device_extension* Vcb, rename_parts* parts) {
     if (parts->newfn.Buffer)
         ExFreePool(parts->newfn.Buffer);
 
-    if (parts->dummy) // (nothing refers to it, nor it to anything)
+    if (parts->dummy) // nothing refers to this yet, and it doesn't refer to anything
         ExFreeToPagedLookasideList(&Vcb->fileref_lookaside, parts->dummy);
 
     if (parts->hl)
@@ -2723,7 +2731,8 @@ static NTSTATUS prepare_move(file_ref* fileref, const ANSI_STRING* utf8, const U
     return STATUS_SUCCESS;
 }
 
-// Allocates all that rename_in_same_directory or move_across_directories needs. Changes nothing.
+// Allocates everything needed by rename_in_same_directory or move_across_directories, without changing
+// anything.
 static NTSTATUS prepare_rename(file_ref* fileref, file_ref* related, const ANSI_STRING* utf8, const UNICODE_STRING* fnus,
                                rename_parts* parts) {
     NTSTATUS Status;
@@ -2746,7 +2755,7 @@ static NTSTATUS prepare_rename(file_ref* fileref, file_ref* related, const ANSI_
         return Status;
     }
 
-    // (one that isn't on the disk yet has no name there, but its dummy needs one)
+    // if created is set there's no name on disk yet, but the dummy still needs one
     if (!fileref->oldutf8.Buffer && (!same_directory || !fileref->created) && !copy_utf8(&parts->oldutf8, &fileref->dc->utf8)) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2759,7 +2768,7 @@ static NTSTATUS prepare_rename(file_ref* fileref, file_ref* related, const ANSI_
     return Status;
 }
 
-// Gives a dir_child, which is on none of its folder's hash lists, its new name.
+// Sets the new name of a dir_child, which must have been removed from the directory's hash lists.
 static void take_new_name(device_extension* Vcb, dir_child* dc, rename_parts* parts) {
     ExFreePool(dc->utf8.Buffer);
     dc->utf8 = parts->utf8;
@@ -2779,7 +2788,7 @@ static void take_new_name(device_extension* Vcb, dir_child* dc, rename_parts* pa
     dc->hash_uc = calc_crc32c(0xffffffff, (uint8_t*)dc->name_uc.Buffer, dc->name_uc.Length);
 }
 
-// Notes in the INODE_ITEM of a renamed file when that was.
+// Updates the times in the INODE_ITEM of a renamed file.
 static void touch_renamed_inode(file_ref* fileref, ccb* ccb, const struct btrfs_timespec* now, PIRP Irp) {
     fcb* fcb = fileref->fcb;
 
@@ -2796,11 +2805,11 @@ static void touch_renamed_inode(file_ref* fileref, ccb* ccb, const struct btrfs_
     mark_fcb_dirty(fcb);
 }
 
-// Updates the INODE_ITEM of a folder whose names take up more, or less, by the given number of bytes.
+// Updates a directory's INODE_ITEM after the length of its names has changed by the given number of bytes.
 static void resize_directory(fcb* dir, int32_t change, const struct btrfs_timespec* now) {
     TRACE("size of inode %I64x was %I64x, changes by %i\n", dir->inode, dir->inode_item.size, change);
 
-    dir->inode_item.size += (int64_t)change * 2; // (there's a DIR_ITEM and a DIR_INDEX of each)
+    dir->inode_item.size += (int64_t)change * 2; // counted twice, for the DIR_ITEM and the DIR_INDEX
     dir->inode_item.transid = dir->Vcb->superblock.generation;
     dir->inode_item.sequence++;
     dir->inode_item.ctime = *now;
@@ -2810,7 +2819,7 @@ static void resize_directory(fcb* dir, int32_t change, const struct btrfs_timesp
     mark_fcb_dirty(dir);
 }
 
-// Can't fail (see rename_parts).
+// Can't fail, see rename_parts.
 static void rename_in_same_directory(file_ref* fileref, ccb* ccb, rename_parts* parts, PIRP Irp) {
     LARGE_INTEGER time;
     struct btrfs_timespec now;
@@ -2861,9 +2870,9 @@ static void remove_hardlink(fcb* fcb, uint64_t parent, uint64_t index) {
     }
 }
 
-/* Moves the existing fileref to the new directory, and replaces it with a dummy fileref with the same original values, but
- * marked as deleted. Can't fail (see rename_parts). The fileref takes over the caller's reference on related, and the dummy
- * the fileref's on its old parent. */
+// Moves the existing fileref to the new directory, and replaces it with a dummy fileref with the same
+// original values, but marked as deleted. The fileref takes over the caller's reference to related, and the
+// dummy takes over the fileref's reference to its old parent. Can't fail, see rename_parts.
 static void move_across_directories(file_ref* fileref, ccb* ccb, file_ref* related, rename_parts* parts, PIRP Irp) {
     fcb* fcb = fileref->fcb;
     LARGE_INTEGER time;
@@ -2934,7 +2943,7 @@ static void move_across_directories(file_ref* fileref, ccb* ccb, file_ref* relat
 
     remove_hardlink(fcb, oldparent->fcb->inode, dummy->oldindex);
 
-    // (since prepare_rename the file may have lost a name: the one that it takes over)
+    // check nlink again, as the file might have lost a name since prepare_rename
     if (parts->hl && fcb->inode_item.nlink > 1) {
         parts->hl->parent = related->fcb->inode;
         parts->hl->index = fileref->dc->index;
@@ -2956,21 +2965,21 @@ static void move_across_directories(file_ref* fileref, ccb* ccb, file_ref* relat
     free_fileref(dummy);
 }
 
-// Whether somebody has fcb open only in case it's needed again (an oplock that caches the handle, as the SMB server
-// asks for on behalf of its clients): the handle is closed if they're asked for it.
+// Whether a handle to fcb is only being kept for later use, i.e. it has an oplock that caches the handle. The
+// SMB server does this on behalf of its clients. Such handles are closed on request.
 static bool handle_is_cached(fcb* fcb) {
     return fFsRtlOplockBreakH && fFsRtlCurrentOplockH &&
            (fFsRtlCurrentOplockH(fcb_oplock(fcb)) || FsRtlCurrentBatchOplock(fcb_oplock(fcb)));
 }
 
-// Whether somebody has the file open who didn't allow it to be deleted (FILE_SHARE_DELETE): POSIX semantics, too,
-// replace a file under those who did only.
+// Whether anybody has the file open without having allowed it to be deleted (FILE_SHARE_DELETE). This matters
+// even with POSIX semantics.
 static bool delete_not_shared(file_ref* fileref) {
     return fileref->open_count > 0 && fileref->fcb->share_access.SharedDelete < fileref->fcb->share_access.OpenCount;
 }
 
-// Whether POSIX semantics let a rename (or a new link) replace what has the name already, as far as folders go, with
-// NTFS' errors: a folder replaces an empty folder, a file a file.
+// Whether POSIX semantics allow a rename or new link to replace what already has the name. A directory can
+// only replace an empty directory, and a file only another file. The errors are the same as on NTFS.
 static NTSTATUS check_posix_replace(file_ref* fileref, file_ref* oldfileref) {
     fcb* old = oldfileref->fcb;
 
@@ -2983,7 +2992,7 @@ static NTSTATUS check_posix_replace(file_ref* fileref, file_ref* oldfileref) {
     if (old->inode_item.size > 0)
         return STATUS_DIRECTORY_NOT_EMPTY;
 
-    // a subvolume: deleting that is something else
+    // it's a subvolume, which can't be deleted this way
     if (old == old->Vcb->dummy_fcb || !oldfileref->parent || old->subvol != oldfileref->parent->fcb->subvol)
         return STATUS_ACCESS_DENIED;
 
@@ -3048,21 +3057,21 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         }
     }
 
-    // A new version of a file that takes the old one's place: many programs save that way, and trust that one of the two is
-    // there after a crash. So the new one's data doesn't stay in the cache, as it would after a plain write.
+    // Many programs save a file by replacing the old version with a new one, and rely on one of the two being
+    // there after a crash. So unlike with normal writes, don't leave the new file's data in the cache.
     if (flags & FILE_RENAME_REPLACE_IF_EXISTS && !fcb->ads && fcb->type == BTRFS_FT_REG_FILE && !IsListEmpty(&fcb->reserved.list) &&
         fcb->nonpaged->segment_object.DataSectionObject) {
         NTSTATUS Status2 = flush_cached_data(fcb, 0, 0);
 
         if (!NT_SUCCESS(Status2))
-            WARN("flush_cached_data returned %08lx\n", Status2); // (it stays in the cache)
+            WARN("flush_cached_data returned %08lx\n", Status2); // the data stays in the cache
     }
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    // deleted with POSIX semantics, while this handle was open: it has no name to change
+    // deleted using POSIX semantics while this handle was open, so there's no name to change
     if (!fileref || fileref->deleted || (fcb->ads && fileref->parent && fileref->parent->deleted)) {
         Status = STATUS_ACCESS_DENIED;
         goto end;
@@ -3165,7 +3174,7 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
                 Status = flags & FILE_RENAME_POSIX_SEMANTICS ? STATUS_SHARING_VIOLATION : STATUS_ACCESS_DENIED;
 
                 if (oldfileref->open_count > 0 && handle_is_cached(oldfileref->fcb)) {
-                    *busy = oldfileref; // with our reference
+                    *busy = oldfileref; // also passes our reference
                     oldfileref = NULL;
                 } else
                     WARN("trying to overwrite open file\n");
@@ -3181,7 +3190,7 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
                 goto end;
             } else if (oldfileref->fcb->inode_item.nlink <= 1 && oldfileref->fcb->nonpaged->segment_object.ImageSectionObject &&
                        !MmFlushImageSection(&oldfileref->fcb->nonpaged->segment_object, MmFlushForDelete)) {
-                // its extents would be freed while Windows still reads the program's pages from them
+                // Windows still reads the program from these extents, so we mustn't free them
                 WARN("trying to overwrite file which is being mapped as an image\n");
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
@@ -3192,11 +3201,11 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
             free_fileref(oldfileref);
             oldfileref = NULL;
         }
-    } else if (Status == STATUS_REPARSE) { // (there's a link on the way: the parent won't be found, either)
+    } else if (Status == STATUS_REPARSE) { // there's a link in the path, so we won't find the parent either
         free_fileref(oldfileref);
         oldfileref = NULL;
     } else if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND) {
-        // nobody knows whether the name is taken: a second file could get it
+        // we don't know whether the name is in use, and mustn't end up with two files having it
         ERR("open_fileref returned %08lx\n", Status);
         goto end;
     }
@@ -3219,7 +3228,7 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         goto end;
     }
 
-    // a file's parent has to be a directory: "file\name" names nothing (only directories have hash lists)
+    // The parent has to be a directory, "file\name" isn't valid. Only directories have hash lists.
     if (related->fcb->type != BTRFS_FT_DIR) {
         Status = STATUS_INVALID_PARAMETER;
         goto end;
@@ -3229,7 +3238,7 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
 
     ExAcquireResourceSharedLite(related->fcb->Header.Resource, true);
 
-    // UserMode: these requests come as the kernel's own, whoever's they are, and everything would be allowed
+    // use UserMode, as these requests always come from the kernel and would otherwise be allowed everything
     if (!SeAccessCheck(related->fcb->sd, &subjcont, false, fcb->type == BTRFS_FT_DIR ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE, 0, NULL,
         IoGetFileObjectGenericMapping(), UserMode, &access, &Status)) {
         ExReleaseResourceLite(related->fcb->Header.Resource);
@@ -3248,8 +3257,8 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         goto end;
     }
 
-    // a folder can't be moved into itself: it would be its own parent, and have no path (whoever looked for its name
-    // would do so forever)
+    // Refuse to move a directory into itself. It would become its own parent, and anything trying to get its
+    // path would loop forever.
     for (file_ref* fr = related; fr; fr = fr->parent) {
         if (fr == fileref) {
             Status = STATUS_INVALID_PARAMETER;
@@ -3260,7 +3269,7 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
     across_subvols = fileref->parent->fcb->subvol != related->fcb->subvol &&
                      (fileref->fcb->subvol == fileref->parent->fcb->subvol || fileref->fcb == Vcb->dummy_fcb);
 
-    // before the file that has the name goes
+    // do this before deleting the file that has the name now
     if (!across_subvols) {
         Status = prepare_rename(fileref, related, &utf8, &fnus, &parts);
         if (!NT_SUCCESS(Status))
@@ -3295,14 +3304,14 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         }
     }
 
-    if (across_subvols) // (which makes the volume readonly if it fails)
+    if (across_subvols) // this makes the volume readonly if it fails
         Status = move_across_subvols(fileref, ccb, related, &utf8, &fnus, Irp);
     else {
         if (related == fileref->parent)
             rename_in_same_directory(fileref, ccb, &parts, Irp);
         else {
             move_across_directories(fileref, ccb, related, &parts, Irp);
-            related = NULL; // (its reference is the fileref's now)
+            related = NULL; // the fileref owns this reference now
         }
 
         Status = STATUS_SUCCESS;
@@ -3398,9 +3407,9 @@ NTSTATUS stream_set_end_of_file_information(device_extension* Vcb, uint16_t end,
     return STATUS_SUCCESS;
 }
 
-// A file can't be cut short while it's mapped. Virus scanners map a file for an instant, when someone has written to it:
-// that's no reason to refuse it. Returns true, after a short wait, if it's to be tried again. (Not for paging requests:
-// those come with the locks of others held.)
+// A file can't be truncated while it's mapped. Virus scanners briefly map files after they've been written,
+// which isn't a good reason to refuse this. Waits for a short time and returns true if the caller should
+// retry. Don't do this for paging requests, as others hold locks for those.
 static bool still_mapped(NTSTATUS Status, PIRP Irp, unsigned int tries) {
     LARGE_INTEGER delay;
 
@@ -3413,8 +3422,8 @@ static bool still_mapped(NTSTATUS Status, PIRP Irp, unsigned int tries) {
     return true;
 }
 
-// Is there nothing left whose size could be set? A file that was deleted while it's open is still one, as for a write: many
-// programs make their temporary files that way. (A stream is a part of its file, and has nothing but its name.)
+// Returns whether the size can no longer be set. A file deleted while open can still be resized or written
+// to, as many programs create temporary files that way. A stream is gone once its name is.
 static bool is_gone(fcb* fcb, file_ref* fileref) {
     return fcb->deleted || (fcb->ads && fileref->deleted);
 }
@@ -3449,8 +3458,9 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
     }
 
     if (fcb->ads) {
-        /* The lazy writer says how far it has written the stream, perhaps rounded up to a page. The stream has had its
-         * length since it was written to, and the file its times: somebody may have set them since. */
+        // The lazy writer is telling us how much of the stream it has written, possibly rounded up to a page.
+        // The stream's length and the file's times were set when the write came in, and somebody might have
+        // changed them since.
         if (advance_only) {
             Status = STATUS_SUCCESS;
             goto end;
@@ -3552,7 +3562,7 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
         if (!(fcb->atts & FILE_ATTRIBUTE_SPARSE_FILE) && old_end_of_file < fcb->grown_from)
             fcb->grown_from = old_end_of_file;
 
-        // a paging request that doesn't come from the lazy writer: CreateFileMapping makes the file longer
+        // not from the lazy writer, so this is CreateFileMapping extending the file
         if (Irp->Flags & IRP_PAGING_IO && !advance_only) {
             Status = alloc_grown_part(fcb, Irp);
             if (!NT_SUCCESS(Status)) {
@@ -3592,7 +3602,8 @@ end:
     else
         do_rollback(Vcb, &rollback);
 
-    // With the file still locked: what someone wrote behind the new end in between would be thrown out of the cache.
+    // Do this with the file still locked, or anything written past the new end in between would be lost from
+    // the cache.
     if (set_size) {
         try {
             CcSetFileSizes(FileObject, &ccfs);
@@ -3651,7 +3662,7 @@ static NTSTATUS set_allocation_information(device_extension* Vcb, PIRP Irp, PFIL
             goto end;
         }
 
-        if (fai->AllocationSize.QuadPart >= fcb->adsdata.Length) { // space can't be kept for an xattr, and it's no longer for having some
+        if (fai->AllocationSize.QuadPart >= fcb->adsdata.Length) { // we can't preallocate for an xattr, and it can't be extended if there's no space
             Status = STATUS_SUCCESS;
             goto end;
         }
@@ -3750,7 +3761,8 @@ end:
     else
         do_rollback(Vcb, &rollback);
 
-    // With the file still locked: what someone wrote behind the new end in between would be thrown out of the cache.
+    // Do this with the file still locked, or anything written past the new end in between would be lost from
+    // the cache.
     if (set_size) {
         try {
             CcSetFileSizes(FileObject, &ccfs);
@@ -3865,7 +3877,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
         goto end;
     }
 
-    // Deleted while this handle was open; a file that has other names can get another one.
+    // Deleted while this handle was open. We can still add a name if the file has other ones.
     if (!fileref || (fileref->deleted && (fcb->inode_item.nlink == 0 || IsListEmpty(&fcb->hardlinks)))) {
         Status = STATUS_ACCESS_DENIED;
         goto end;
@@ -3917,7 +3929,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
             if (!(flags & FILE_LINK_REPLACE_IF_EXISTS)) {
                 Status = STATUS_OBJECT_NAME_COLLISION;
                 goto end;
-            } else if (oldfileref->fcb == fcb) { // it's there already (and might be the only name the file has left)
+            } else if (oldfileref->fcb == fcb) { // the link already exists, and might be the only name the file has left
                 if (related) {
                     free_fileref(related);
                     related = NULL;
@@ -3933,7 +3945,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
                 Status = flags & FILE_LINK_POSIX_SEMANTICS ? STATUS_SHARING_VIOLATION : STATUS_ACCESS_DENIED;
 
                 if (oldfileref->open_count > 0 && handle_is_cached(oldfileref->fcb)) {
-                    *busy = oldfileref; // with our reference
+                    *busy = oldfileref; // also passes our reference
                     oldfileref = NULL;
                 } else
                     WARN("trying to overwrite open file\n");
@@ -3949,7 +3961,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
                 goto end;
             } else if (oldfileref->fcb->inode_item.nlink <= 1 && oldfileref->fcb->nonpaged->segment_object.ImageSectionObject &&
                        !MmFlushImageSection(&oldfileref->fcb->nonpaged->segment_object, MmFlushForDelete)) {
-                // its extents would be freed while Windows still reads the program's pages from them
+                // Windows still reads the program from these extents, so we mustn't free them
                 WARN("trying to overwrite file which is being mapped as an image\n");
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
@@ -3958,11 +3970,11 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
             free_fileref(oldfileref);
             oldfileref = NULL;
         }
-    } else if (Status == STATUS_REPARSE) { // (there's a link on the way: the parent won't be found, either)
+    } else if (Status == STATUS_REPARSE) { // there's a link in the path, so we won't find the parent either
         free_fileref(oldfileref);
         oldfileref = NULL;
     } else if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND) {
-        // nobody knows whether the name is taken: a second file could get it
+        // we don't know whether the name is in use, and mustn't end up with two files having it
         ERR("open_fileref returned %08lx\n", Status);
         goto end;
     }
@@ -3980,7 +3992,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
         }
     }
 
-    // a link's parent has to be a directory, as a rename's
+    // as with a rename, the parent has to be a directory
     if (related->fcb->type != BTRFS_FT_DIR) {
         Status = STATUS_INVALID_PARAMETER;
         goto end;
@@ -4183,9 +4195,9 @@ end:
         free_fileref(oldfileref);
 
     if (!NT_SUCCESS(Status) && fr2) {
-        /* The new link's fileref goes now. Left in related's children, it pointed to the dir_child that
-         * do_rollback frees, and reap_fileref wrote to it (bugcheck 0x50 under Driver Verifier, harness F21);
-         * it also released related a second time, after the free_fileref below. */
+        // Free the new link's fileref here. Leaving it in related's children caused reap_fileref to write to
+        // the dir_child that do_rollback had already freed (bugcheck 0x50 under Driver Verifier, harness
+        // F21), and released related a second time after the free_fileref below.
         if (fr2->parent) {
             ExAcquireResourceExclusiveLite(&related->fcb->nonpaged->dir_children_lock, true);
             RemoveEntryList(&fr2->list_entry);
@@ -4200,7 +4212,7 @@ end:
 
         fr2->dc = NULL;
 
-        reap_fileref(Vcb, fr2); // also releases its reference on fcb
+        reap_fileref(Vcb, fr2); // also drops its reference to fcb
     }
 
     if (!NT_SUCCESS(Status) && related)
@@ -4345,8 +4357,8 @@ static NTSTATUS set_case_sensitive_information(PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-// Renames and links, which may replace a file. If that one is open, but by somebody who only keeps the handle in case
-// it's needed again, they're asked to close it, with no lock held, and it's tried again.
+// Handles renames and links, which might replace a file. If somebody is only keeping that file open for later
+// use, ask them to close it without holding any locks, and try again.
 static NTSTATUS rename_or_link(device_extension* Vcb, PIRP Irp, bool link, bool ex) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status;
@@ -4598,8 +4610,9 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
             WARN("unknown FileInformationClass %u\n", IrpSp->Parameters.SetFile.FileInformationClass);
     }
 
-    // A write-through handle (MOVEFILE_WRITE_THROUGH, say): the change is on the disk when the call returns.
-    // The lazy writer's requests (AdvanceOnly) come with its own locks held.
+    // If this is a write-through handle, such as for MOVEFILE_WRITE_THROUGH, the change has to be on disk
+    // when the call returns. Leave out requests from the lazy writer (AdvanceOnly), as it holds locks of its
+    // own.
     if (NT_SUCCESS(Status) && IrpSp->FileObject->Flags & FO_WRITE_THROUGH && top_level && !(Irp->Flags & IRP_PAGING_IO) &&
         IrpSp->Parameters.SetFile.FileInformationClass != FilePositionInformation &&
         !(IrpSp->Parameters.SetFile.FileInformationClass == FileEndOfFileInformation && IrpSp->Parameters.SetFile.AdvanceOnly))
@@ -4870,7 +4883,7 @@ static NTSTATUS fill_in_file_name_information(FILE_NAME_INFORMATION* fni, file_r
     fn.Length = 0;
     fn.MaximumLength = (uint16_t)min(*length, 0xfffe);
 
-    // (a stream's name is without its type, ":$DATA", as on NTFS)
+    // as on NTFS, a stream's name here doesn't include ":$DATA"
     Status = fileref_get_filename(fileref, &fn, NULL, &reqlen);
     if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW) {
         ERR("fileref_get_filename returned %08lx\n", Status);
@@ -4925,7 +4938,7 @@ static NTSTATUS fill_in_file_stream_information(FILE_STREAM_INFORMATION* fsi, fi
         return STATUS_INVALID_PARAMETER;
     }
 
-    // a stream's handle shows all streams of its file
+    // the handle of a stream lists all the streams of its file
     if (fileref->fcb->ads && fileref->parent)
         fileref = fileref->parent;
 
@@ -5161,7 +5174,7 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
                     if (!deleted) {
                         TRACE("fn = %.*S (found = %u)\n", (int)(fn->Length / sizeof(WCHAR)), fn->Buffer, found);
 
-                        bytes_needed = (LONG)sector_align(bytes_needed, 8); // (also if the ones before didn't fit)
+                        bytes_needed = (LONG)sector_align(bytes_needed, 8); // even if the previous entries didn't fit
                         bytes_needed += sizeof(FILE_LINK_ENTRY_INFORMATION) + fn->Length - sizeof(WCHAR);
 
                         if (bytes_needed > *length)
@@ -5395,7 +5408,7 @@ static NTSTATUS fill_in_file_id_information(FILE_ID_INFORMATION* fii, fcb* fcb, 
     return STATUS_SUCCESS;
 }
 
-// What the caller may do with the file, whatever they have opened it for.
+// Returns the caller's rights to the file, regardless of what they opened it with.
 static ACCESS_MASK get_effective_access(fcb* fcb, ccb* ccb) {
     SECURITY_SUBJECT_CONTEXT subjcont;
     ACCESS_MASK granted = 0;
@@ -5447,7 +5460,7 @@ static NTSTATUS fill_in_file_stat_information(FILE_STAT_INFORMATION* fsi, fcb* f
         fsi->FileAttributes = fcb->atts == 0 ? FILE_ATTRIBUTE_NORMAL : fcb->atts;
     }
 
-    if (fcb->ads) // the rest is the file's
+    if (fcb->ads) // everything else belongs to the file
         fcb = ccb->fileref->parent->fcb;
 
     if (fcb->type == BTRFS_FT_SOCK)
@@ -5506,7 +5519,7 @@ static NTSTATUS fill_in_file_stat_lx_information(FILE_STAT_LX_INFORMATION* fsli,
         fsli->FileAttributes = fcb->atts == 0 ? FILE_ATTRIBUTE_NORMAL : fcb->atts;
     }
 
-    if (fcb->ads) // the rest is the file's
+    if (fcb->ads) // everything else belongs to the file
         fcb = ccb->fileref->parent->fcb;
 
     if (fcb->type == BTRFS_FT_SOCK)
@@ -6112,7 +6125,7 @@ NTSTATUS __stdcall drv_query_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
                 ea = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)ea) + ea->NextEntryOffset);
             } while (true);
 
-            // a name that isn't there is given back with an empty value
+            // if a name isn't found, return it with an empty value
             entry_len = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + in->EaNameLength + 1 + (found ? ea->EaValueLength : 0);
 
             if (retlen + padding + entry_len > IrpSp->Parameters.QueryEa.Length) {
@@ -6286,8 +6299,8 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto end;
     }
 
-    /* A copy: the caller could change the list after the check, and the names are put in upper case below, which would
-     * write to pages that were only locked for reading. */
+    // Make a copy, as otherwise the caller could change the list after we've checked it. We also convert the
+    // names to uppercase below, and the original pages were only locked for reading.
     ffei = ExAllocatePoolWithTag(PagedPool, IrpSp->Parameters.SetEa.Length, ALLOC_TAG);
     if (!ffei) {
         ERR("out of memory\n");
@@ -6336,7 +6349,7 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto end;
     }
 
-    if (is_subvol_readonly(fcb->subvol, Irp)) { // it can have become so since the file was opened
+    if (is_subvol_readonly(fcb->subvol, Irp)) { // might have been made readonly since the file was opened
         Status = STATUS_ACCESS_DENIED;
         goto end;
     }

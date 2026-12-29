@@ -15,9 +15,10 @@
  * You should have received a copy of the GNU Lesser General Public Licence
  * along with WinBtrfs.  If not, see <http://www.gnu.org/licenses/>. */
 
-/* btrfs.exe: what WinBtrfs can do, from the command line, used as Linux' btrfs is. Commands, options, output and exit
- * codes follow btrfs-progs; none of its code is in here. Most commands are one or two requests to the driver. Sending,
- * receiving and cloning are done by the functions of shellbtrfs.dll that Explorer's menus use, too. */
+// btrfs.exe is a command line interface to WinBtrfs, modelled on the Linux btrfs command. The commands,
+// options, output and exit codes follow btrfs-progs, but none of its code is used here. Most commands only
+// need one or two requests to the driver. Sending, receiving and cloning use the same functions in
+// shellbtrfs.dll as the Explorer menus.
 
 #undef WINVER
 #undef _WIN32_WINNT
@@ -57,7 +58,7 @@ typedef BOOL (CALLBACK* receive_stream_t)(HANDLE stream, LPCWSTR path, BOOL once
                                           LPWSTR error, ULONG error_len);
 typedef BOOL (CALLBACK* reflink_file_t)(LPCWSTR source, LPCWSTR destdir, LPCWSTR destname, LPWSTR error, ULONG error_len);
 
-// ---- output ----
+// Output
 
 static bool quiet = false, verbose = false, dry_run = false;
 
@@ -86,7 +87,7 @@ static wstring format(const wchar_t* fmt, ...) {
     return s;
 }
 
-// To a console as it is, else in the console's encoding, which PowerShell and cmd expect.
+// Consoles get UTF-16, anything else gets the console's encoding, which is what PowerShell and cmd expect.
 static void write_text(DWORD handle, const wstring& s) {
     HANDLE h = GetStdHandle(handle);
     DWORD mode, written;
@@ -125,7 +126,7 @@ static void complain(const wchar_t* fmt, ...) {
     va_end(args);
 }
 
-// ---- errors ----
+// Errors
 
 struct failure {
     wstring message;
@@ -183,7 +184,7 @@ static wstring describe_status(NTSTATUS Status) {
     return describe(RtlNtStatusToDosError(Status));
 }
 
-// ---- handles, paths and requests ----
+// Handles, paths and requests
 
 class handle {
 public:
@@ -215,7 +216,7 @@ static bool starts_with(const wstring& s, const wstring& start) {
     return s.length() >= start.length() && same(s.substr(0, start.length()), start);
 }
 
-// The absolute path, without a backslash at its end, except for a drive's root.
+// Returns the absolute path, without a trailing backslash unless it's the root of a drive.
 static wstring absolute(wstring path) {
     if (path.empty())
         fail(L"the path is empty");
@@ -223,7 +224,7 @@ static wstring absolute(wstring path) {
     if (starts_with(path, L"\\\\?\\"))
         return path;
 
-    if (is_drive(path)) // the drive, not the directory that is the current one on it
+    if (is_drive(path)) // use the root of the drive, rather than the current directory on it
         path += L"\\";
 
     replace(path.begin(), path.end(), L'/', L'\\');
@@ -242,7 +243,7 @@ static wstring absolute(wstring path) {
     return s;
 }
 
-// The same for names that are longer than 260 characters, or that Win32 would change.
+// Like absolute, but also works for paths longer than 260 characters or ones that Win32 would change.
 static wstring raw_path(const wstring& path) {
     auto s = absolute(path);
 
@@ -253,7 +254,7 @@ static wstring raw_path(const wstring& path) {
 }
 
 struct place {
-    wstring dir;  // with a backslash at its end
+    wstring dir;  // includes trailing backslash
     wstring name;
 };
 
@@ -304,7 +305,7 @@ static void enable_privileges(initializer_list<const wchar_t*> names) {
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
 
-        if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid)) // (without it, the driver says so)
+        if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid)) // if this fails, the driver will return an error later on
             AdjustTokenPrivileges(token, false, &tp, sizeof(tp), nullptr, nullptr);
     }
 
@@ -357,11 +358,11 @@ static bool is_readonly(HANDLE h, const wstring& path) {
     return info.dwFileAttributes & FILE_ATTRIBUTE_READONLY;
 }
 
-// ---- options ----
+// Options
 
 struct option {
-    wchar_t id;             // its letter, or something else if it has none
-    const wchar_t* name;    // its long name, or nullptr
+    wchar_t id;             // short option letter, or some other value if there isn't one
+    const wchar_t* name;    // long name, or nullptr
     enum { none, value, attached } arg = none;
 };
 
@@ -393,7 +394,8 @@ struct options {
 
 struct help_wanted { };
 
-// Options can stand anywhere, as on Linux. With numbers, "-1g" isn't one.
+// As on Linux, options can appear anywhere. If numbers is set, something like "-1g" isn't treated as an
+// option.
 static options parse(const vector<wstring>& args, vector<option> known, bool numbers = false) {
     options o;
 
@@ -468,7 +470,7 @@ static options parse(const vector<wstring>& args, vector<option> known, bool num
     return o;
 }
 
-// ---- numbers and sizes ----
+// Numbers and sizes
 
 static bool parse_number(const wstring& s, uint64_t& n) {
     n = 0;
@@ -486,7 +488,7 @@ static bool parse_number(const wstring& s, uint64_t& n) {
     return true;
 }
 
-// "10", "10k", "1.5G" isn't one, "10GiB" is.
+// Accepts "10", "10k" and "10GiB", but not "1.5G".
 static uint64_t parse_size(const wstring& s) {
     size_t digits = 0;
     uint64_t n;
@@ -518,7 +520,7 @@ static uint64_t parse_size(const wstring& s) {
 struct units {
     bool raw = false;
     unsigned int base = 1024;
-    int fixed = -1; // the power of base to use, or whichever fits
+    int fixed = -1; // power of base to use, or -1 to choose automatically
 };
 
 static const vector<option> unit_options = {
@@ -568,18 +570,18 @@ static wstring pretty(uint64_t n, const units& u = units()) {
     return format(L"%.2f%ls", d, u.base == 1000 ? si[p] : iec[p]);
 }
 
-// ---- what the file system consists of ----
+// Devices and volumes
 
 struct device {
     uint64_t id, size, max_size;
     bool readonly, missing;
     uint64_t stats[5];
-    wstring path, name; // as we call it, and as the kernel does
+    wstring path, name; // the path we use, and the kernel's name
 };
 
 struct usage {
     uint64_t type, size, used;
-    vector<pair<uint64_t, uint64_t>> devices; // id, bytes
+    vector<pair<uint64_t, uint64_t>> devices; // ID and size in bytes
 };
 
 static vector<uint8_t> query(HANDLE h, ULONG code, const wchar_t* what) {
@@ -615,7 +617,7 @@ static vector<device> get_devices(HANDLE h) {
         if (d.missing)
             d.path = L"<missing disk>";
         else if (bd->device_number != 0xffffffff)
-            d.path = format(L"\\Device\\Harddisk%lu\\Partition%lu", bd->device_number, bd->partition_number); // (0: the whole disk)
+            d.path = format(L"\\Device\\Harddisk%lu\\Partition%lu", bd->device_number, bd->partition_number); // partition 0 is the whole disk
         else
             d.path = d.name;
 
@@ -722,7 +724,7 @@ static uint64_t allocated_on(const vector<usage>& usages, uint64_t id) {
     return n;
 }
 
-// The volumes that are mounted: "\\?\Volume{...}\".
+// Returns the mounted volumes, in the form "\\?\Volume{...}\".
 static vector<wstring> btrfs_volumes() {
     vector<wstring> volumes;
     WCHAR name[MAX_PATH], fs[MAX_PATH + 1];
@@ -744,7 +746,7 @@ static vector<wstring> btrfs_volumes() {
     return volumes;
 }
 
-// The root of the volume that a path is on, with a backslash at its end.
+// Returns the root of the volume containing path, including the trailing backslash.
 static wstring volume_root(const wstring& path) {
     WCHAR root[MAX_PATH + 1];
 
@@ -766,7 +768,8 @@ static wstring get_label(const wstring& root) {
     return label;
 }
 
-// \Device\Harddisk1\Partition2 and what stands for it: disk1p2, \\.\PhysicalDrive1, E:
+// Converts a device name to the form \Device\Harddisk1\Partition2. Accepts disk1p2, \\.\PhysicalDrive1, E:
+// and so on.
 static wstring kernel_name(const wstring& s) {
     unsigned int disk, part = 0;
     int n = 0;
@@ -845,7 +848,7 @@ static device find_device(const vector<device>& devices, const wstring& s) {
     fail(L"the filesystem isn't on '%ls'", s.c_str());
 }
 
-// ---- subvolume ----
+// subvolume
 
 static int subvolume_create(const vector<wstring>& argv) {
     auto o = parse(argv, { { 'p', L"parents" } });
@@ -857,7 +860,7 @@ static int subvolume_create(const vector<wstring>& argv) {
 
         if (o.has('p')) {
             for (auto n = p.dir.find('\\', starts_with(p.dir, L"\\\\?\\UNC\\") ? 8 : 7); n != wstring::npos; n = p.dir.find('\\', n + 1)) {
-                CreateDirectoryW(p.dir.substr(0, n).c_str(), nullptr); // (if it fails, opening it does, too)
+                CreateDirectoryW(p.dir.substr(0, n).c_str(), nullptr); // if this fails, so will opening it
             }
         }
 
@@ -890,7 +893,7 @@ static int subvolume_snapshot(const vector<wstring>& argv) {
     if (!is_subvol(src, o.args[0]))
         fail(L"not a subvolume: %ls", o.args[0].c_str());
 
-    // into a directory that exists it goes by the name of its source
+    // if the destination is an existing directory, create it in there using the name of the source
     auto dest = raw_path(o.args[1]);
     auto atts = GetFileAttributesW(dest.c_str());
 
@@ -926,7 +929,7 @@ static int subvolume_snapshot(const vector<wstring>& argv) {
     return 0;
 }
 
-// Calls f with each entry of a directory.
+// Calls f for each entry of a directory.
 static void each_entry(const wstring& dir, const function<void(const wstring& path, DWORD atts)>& f) {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
@@ -1011,7 +1014,7 @@ static void remove_entry(const wstring& path, DWORD atts) {
 
     if (is_real_directory(atts)) {
         if (atts & FILE_ATTRIBUTE_READONLY && is_subvol(open_entry(path, FILE_READ_ATTRIBUTES), path))
-            set_readonly(path, false); // else nothing in it could be deleted
+            set_readonly(path, false); // otherwise nothing in it can be deleted
 
         each_entry(path, remove_entry);
     }
@@ -1030,7 +1033,7 @@ static void sync_volume(const wstring& path) {
     if (!GetVolumeNameForVolumeMountPointW(volume_root(path).c_str(), name, MAX_PATH))
         fail(L"cannot find the volume of '%ls': %ls", path.c_str(), describe(GetLastError()).c_str());
 
-    name[wcslen(name) - 1] = 0; // the volume, not its root directory
+    name[wcslen(name) - 1] = 0; // opens the volume rather than its root directory
 
     handle h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
 
@@ -1080,7 +1083,7 @@ static int subvolume_delete(const vector<wstring>& argv) {
 
             if (commit)
                 sync_volume(split(path).dir);
-        } catch (const failure& f) { // the others can still be deleted
+        } catch (const failure& f) { // carry on with the others
             complain(L"ERROR: %ls\n", f.message.c_str());
             ret = 1;
         }
@@ -1099,7 +1102,7 @@ static wstring uuid_or_dash(const uint8_t* u) {
     return all_of(u, u + BTRFS_UUID_SIZE, [](uint8_t b) { return !b; }) ? L"-" : uuid_string(u);
 }
 
-// All but the top-level one. ok gets false if some couldn't be found.
+// Returns all subvolumes except for the top-level one. Sets ok to false if some couldn't be found.
 static vector<subvol> get_subvols(HANDLE h, bool& ok) {
     auto buf = query(h, FSCTL_BTRFS_GET_SUBVOLS, L"subvolumes");
     vector<subvol> subvols;
@@ -1113,7 +1116,7 @@ static vector<subvol> get_subvols(HANDLE h, bool& ok) {
         if (NT_SUCCESS(bs.Status)) {
             wstring path(bs.name, bs.namelen / sizeof(WCHAR));
 
-            if (path.length() > 1) // (the one that is mounted as the root stays a backslash)
+            if (path.length() > 1) // for the subvolume mounted as the root this is just a backslash
                 path.erase(0, 1);
 
             subvols.push_back({ bs.id, bs.parent, bs.generation, bs.otransid, bs.otime, (bool)bs.readonly, uuid_or_dash(bs.uuid),
@@ -1132,7 +1135,7 @@ static vector<subvol> get_subvols(HANDLE h, bool& ok) {
     return subvols;
 }
 
-// "10", "+10" or "-10": exactly, at least, at most.
+// Parses "10", "+10" or "-10", meaning exactly, at least and at most.
 static function<bool(uint64_t)> generation_filter(const wstring& s) {
     bool sign = !s.empty() && (s[0] == '+' || s[0] == '-');
     uint64_t n;
@@ -1144,7 +1147,7 @@ static function<bool(uint64_t)> generation_filter(const wstring& s) {
 }
 
 static void sort_subvols(vector<subvol>& subvols, const wstring& keys) {
-    vector<pair<wstring, bool>> order; // descending?
+    vector<pair<wstring, bool>> order; // true for descending
     size_t pos = 0;
 
     while (pos <= keys.length()) {
@@ -1252,7 +1255,7 @@ static int subvolume_list(const vector<wstring>& argv) {
     return ok ? 0 : 1;
 }
 
-// ---- filesystem ----
+// filesystem
 
 static int filesystem_df(const vector<wstring>& argv) {
     auto o = parse(argv, unit_options);
@@ -1363,7 +1366,7 @@ static int filesystem_show(const vector<wstring>& argv) {
     auto u = get_units(o);
     bool found = false;
 
-    if (o.has('m')) // "mounted" here, not MiB; it's what this command shows anyway
+    if (o.has('m')) // here this means "mounted" rather than MiB, which is all that this command shows anyway
         u.fixed = -1;
 
     o.expect(0, 1);
@@ -1392,7 +1395,7 @@ static int filesystem_show(const vector<wstring>& argv) {
                         auto name = kernel_name(wanted);
 
                         match |= same(d.path, name) || same(d.name, name);
-                    } catch (const failure&) { // not a device's name
+                    } catch (const failure&) { // not the name of a device
                         break;
                     }
                 }
@@ -1451,7 +1454,7 @@ static int filesystem_sync(const vector<wstring>& argv) {
     return 0;
 }
 
-// ---- balance, and what the driver does as one: removing and shrinking devices ----
+// balance, plus removing and shrinking devices, which the driver treats as balances
 
 static btrfs_query_balance query_balance(HANDLE h) {
     btrfs_query_balance bqb = { };
@@ -1463,7 +1466,8 @@ static btrfs_query_balance query_balance(HANDLE h) {
     return bqb;
 }
 
-// Waits for the balance's end, and returns its status: paused, stopped, or an error. chunks is how many there were.
+// Waits for the balance to finish and returns its status, i.e. whether it was paused, stopped or failed.
+// chunks is set to the total number of chunks.
 static NTSTATUS wait_for_balance(HANDLE h, uint64_t& chunks, bool& paused) {
     paused = false;
 
@@ -1636,7 +1640,7 @@ static int balance_start(const vector<wstring>& argv) {
         unsigned int min_devices = 0;
 
         if (id == 's' && !o.has('s') && o.has('m'))
-            id = 'm'; // as on Linux: system chunks go with metadata
+            id = 'm'; // as on Linux, system chunks are balanced along with metadata
 
         if (auto filters = o.get(id))
             b.opts[i] = parse_filters(*filters, min_devices);
@@ -1867,7 +1871,7 @@ static int filesystem_resize(const vector<wstring>& argv) {
 
     auto Status = request(h, FSCTL_BTRFS_RESIZE, &br, sizeof(br));
 
-    if (Status == STATUS_MORE_PROCESSING_REQUIRED) { // what was there is being moved
+    if (Status == STATUS_MORE_PROCESSING_REQUIRED) { // existing data is being moved
         Status = wait_for_balance(h, chunks, paused);
 
         if (paused)
@@ -1885,9 +1889,9 @@ static int filesystem_resize(const vector<wstring>& argv) {
     return 0;
 }
 
-// ---- device ----
+// device
 
-// What is on a device already, or nullptr.
+// Returns the name of whatever is already on a device, or nullptr.
 static const wchar_t* find_signature(HANDLE h) {
     static const struct {
         size_t offset;
@@ -1932,7 +1936,7 @@ static int device_add(const vector<wstring>& argv) {
         if (auto what = find_signature(dev); what && !o.has('f'))
             fail(L"%ls appears to contain an existing filesystem (%ls), use the -f option to force overwrite", name.c_str(), what);
 
-        // a volume's file system has to let go of it first
+        // the volume's filesystem has to be dismounted first
         if (!disk && !DeviceIoControl(dev, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &ret, nullptr))
             fail(L"cannot add '%ls': it is in use (%ls)", name.c_str(), describe(GetLastError()).c_str());
 
@@ -2068,7 +2072,7 @@ static int device_usage(const vector<wstring>& argv) {
     return 0;
 }
 
-// ---- scrub ----
+// scrub
 
 static vector<uint8_t> query_scrub(HANDLE h) {
     vector<uint8_t> buf(65536);
@@ -2096,7 +2100,7 @@ static wstring time_string(const LARGE_INTEGER& time) {
     return format(L"%ls %ls %2u %02u:%02u:%02u %u", days[st.wDayOfWeek], months[st.wMonth - 1], st.wDay, st.wHour, st.wMinute, st.wSecond, st.wYear);
 }
 
-// Returns how many errors couldn't be corrected.
+// Returns the number of errors that couldn't be corrected.
 static uint32_t print_scrub(HANDLE h, const units& u) {
     auto buf = query_scrub(h);
     auto bqs = (const btrfs_query_scrub*)buf.data();
@@ -2160,7 +2164,7 @@ static uint32_t print_scrub(HANDLE h, const units& u) {
     print(L"Error summary:    %u error%ls\n", bqs->num_errors, bqs->num_errors == 1 ? L"" : L"s");
     print(L"  Corrected:      %u\n  Uncorrectable:  %u\n", corrected, bqs->num_errors - corrected);
 
-    for (const auto& s : places) { // Linux has them in its log
+    for (const auto& s : places) { // Linux puts these in its log
         print(L"  %ls\n", s.c_str());
     }
 
@@ -2261,7 +2265,7 @@ static int scrub_status(const vector<wstring>& argv) {
     return 0;
 }
 
-// ---- send, receive, reflink: shellbtrfs.dll's work ----
+// send, receive and reflink, using functions in shellbtrfs.dll
 
 static FARPROC dll_function(const char* name) {
     static HMODULE dll = LoadLibraryExW(L"shellbtrfs.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -2347,7 +2351,7 @@ static int send(const vector<wstring>& argv) {
 
         if (!send_stream(out, raw_path(o.args[i]).c_str(), parent.empty() ? nullptr : parent.c_str(), clone_names.data(), (ULONG)clone_names.size(),
                          i == 0 || !o.has('e'), i + 1 == o.args.size() || !o.has('e'), error, ARRAYSIZE(error))) {
-            if (file.valid()) { // a part of a stream is of no use
+            if (file.valid()) { // an incomplete stream is useless
                 FILE_DISPOSITION_INFO fdi = { true };
 
                 SetFileInformationByHandle(file, FileDispositionInfo, &fdi, sizeof(fdi));
@@ -2420,14 +2424,14 @@ static int reflink_clone(const vector<wstring>& argv) {
     return 0;
 }
 
-// ---- property ----
+// property
 
 static const wchar_t* compression_names[] = { L"", L"zlib", L"lzo", L"zstd" };
 
 struct property {
     const wchar_t* name;
     const wchar_t* about;
-    wchar_t type; // of the objects that have it: subvol, filesystem or inode
+    wchar_t type; // type of object that has this property: subvol, filesystem or inode
 };
 
 static const property properties[] = {
@@ -2577,7 +2581,7 @@ static int property_set(const vector<wstring>& argv) {
     return 0;
 }
 
-// ---- the rest ----
+// Everything else
 
 static int inspect_rootid(const vector<wstring>& argv) {
     auto o = parse(argv, { });
@@ -2598,7 +2602,7 @@ static int help(const vector<wstring>& argv);
 struct command {
     const wchar_t* group; // or nullptr
     const wchar_t* name;
-    int (*run)(const vector<wstring>& argv); // nullptr: only Linux has it
+    int (*run)(const vector<wstring>& argv); // nullptr if only supported on Linux
     const wchar_t* args;
     const wchar_t* about;
     const wchar_t* details;
@@ -2758,7 +2762,7 @@ static void print_commands(DWORD handle, const wstring& group) {
     write_text(handle, s);
 }
 
-// Finds a word among names, any of which can be shortened.
+// Finds a word in names, allowing abbreviations.
 static wstring complete(const wstring& word, const vector<wstring>& names) {
     vector<wstring> matches;
 
@@ -2781,10 +2785,10 @@ static wstring complete(const wstring& word, const vector<wstring>& names) {
 
 struct found_command {
     wstring group;
-    const command* c = nullptr; // nullptr: only a group was given
+    const command* c = nullptr; // nullptr if only a group was given
 };
 
-// Takes the command's words from the front of argv.
+// Removes the command's words from the beginning of argv.
 static found_command find_command(vector<wstring>& argv) {
     found_command f;
     vector<wstring> names;

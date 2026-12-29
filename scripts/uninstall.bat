@@ -24,14 +24,15 @@ if errorlevel 1 (
 set "INSTALL_DIR=%SystemDrive%\opt\bin"
 call :uninstall
 set "RESULT=%errorlevel%"
-rem the window that UAC opened closes at the end
+rem otherwise the window opened by UAC would close at the end
 if defined ELEVATED pause
 if not "%RESULT%"=="0" exit /b 1
 if /I not "%~f0"=="%INSTALL_DIR%\uninstall-winbtrfs.bat" (
     if exist "%INSTALL_DIR%\uninstall-winbtrfs.bat" del /F /Q "%INSTALL_DIR%\uninstall-winbtrfs.bat" >nul 2>&1
     exit /b 0
 )
-rem the installed copy deletes itself: the goto ends the batch file, the line is already read
+rem The installed copy deletes itself. The goto ends the batch file, and the rest of the line has
+rem already been read.
 (goto) 2>nul & del /F /Q "%~f0" & ver >nul
 
 :uninstall
@@ -39,7 +40,8 @@ echo Uninstalling WinBtrfs driver...
 for %%K in (0 1 2 3) do reg delete "HKCR\CLSID\{2690B74F-F353-422D-BB12-401581EEF8F%%K}" /f >nul 2>&1
 reg delete "HKCR\*\ShellEx\PropertySheetHandlers\WinBtrfs" /f >nul 2>&1
 for %%K in ("Directory\Background\ShellEx\ContextMenuHandlers" "Drive\ShellEx\PropertySheetHandlers" "Folder\ShellEx\ContextMenuHandlers" "Folder\ShellEx\PropertySheetHandlers") do reg delete "HKCR\%%~K\WinBtrfs" /f >nul 2>&1
-rem Windows installs the files as TrustedInstaller's, which administrators may not delete: they are taken over first
+rem The installed files belong to TrustedInstaller and administrators can't delete them, so take
+rem ownership first.
 powershell -NoProfile -Command ^
     "Get-ChildItem $env:SystemRoot\INF\oem*.inf | Where-Object { Select-String -Quiet -SimpleMatch -Path $_.FullName 'ROOT\btrfs' } | ForEach-Object { pnputil /delete-driver $_.Name /force | Out-Null };" ^
     "foreach ($s in 'Root', 'TrustedPublisher') { Get-ChildItem ('Cert:\LocalMachine\' + $s) | Where-Object { $_.Subject -eq ('CN=WinBtrfs on ' + $env:COMPUTERNAME) } | Remove-Item };" ^
@@ -51,7 +53,8 @@ powershell -NoProfile -Command ^
     "exit $left"
 set "FILES_LEFT=%errorlevel%"
 sc delete btrfs >nul 2>&1
-rem its device goes when the driver doesn't run any more: removing it from under mounted volumes can hang Windows
+rem Remove the device after a restart, once the driver isn't running. Removing it while volumes are
+rem mounted can hang Windows.
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v WinBtrfs /d "pnputil /remove-device ROOT\BTRFS\0000" /f >nul
 
 echo Removing installed WinBtrfs files from %INSTALL_DIR%...

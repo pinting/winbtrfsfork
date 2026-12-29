@@ -206,7 +206,7 @@ typedef struct _fcb_nonpaged {
 
 struct _root;
 
-typedef struct { // checksums that several extents have, see share_csum
+typedef struct { // checksums shared by several extents, see share_csum
     LONG refcount;
     void* data;
 } shared_csum;
@@ -218,18 +218,19 @@ typedef struct {
     bool ignore;
     bool inserted;
     void* csum;
-    shared_csum* csum_owner; // what csum points into, or NULL: then it's the extent's own
+    shared_csum* csum_owner; // owner of csum, or NULL if it belongs to this extent only
 
     LIST_ENTRY list_entry;
 
     struct btrfs_file_extent_item extent_data;
 } extent;
 
-// Landmarks in an fcb's list of extents, so that one needn't be looked for from the beginning: see first_extent_for
+// Index for an fcb's list of extents, so that we don't have to search it from the beginning. See
+// first_extent_for.
 typedef struct {
     uint32_t num;
     uint8_t shift;
-    extent* ext[1]; // for each 2^shift bytes of the file, an extent that begins there or before, or NULL
+    extent* ext[1]; // one per 2^shift bytes of the file: an extent beginning there or earlier, or NULL
 } extent_index;
 
 typedef struct {
@@ -279,7 +280,7 @@ typedef struct {
     uint64_t end;
 } log_range_t;
 
-// parts of a file that have been written to since they were last logged or committed, in order and apart from each other
+// Sorted, non-overlapping parts of a file which have been written to since it was last logged or committed.
 typedef struct {
     log_range_t* range;
     uint32_t num;
@@ -295,12 +296,12 @@ typedef struct _space {
     struct {
         struct _space* lower;
         struct _space* higher;
-    } node[2]; // in the two trees
+    } node[2]; // one for each tree
 } space;
 
 typedef struct { // see space.c
     LIST_ENTRY list;
-    space* root[2]; // by address, by size
+    space* root[2]; // by address and by size
     ULONG random;
     ULONG num;
 } space_list;
@@ -320,14 +321,14 @@ typedef struct _fcb {
     FILE_LOCK lock;
     bool deleted;
     PKTHREAD lazy_writer_thread;
-    space_list reserved; // ranges of cached data that space has been reserved for, see reserve_data_space
-    uint64_t stale_from; // from here on, the cache may have what was there before the file was cut (UINT64_MAX: nowhere)
-    uint64_t grown_from; // from here on, SetEndOfFile made the file longer, see alloc_grown_part (UINT64_MAX: nowhere)
+    space_list reserved; // ranges of cached data that have space reserved, see reserve_data_space
+    uint64_t stale_from; // from here on the cache might have old data from before the file was truncated, or UINT64_MAX
+    uint64_t grown_from; // where the file ended before SetEndOfFile extended it, or UINT64_MAX. See alloc_grown_part.
     struct {
         uint64_t length, start, end;
-    } unwritten; // cached data on a disk for quick removal, see write_promptly (protected by Header.FastMutex)
-    bool written_unlocked; // somebody has got pages of the cache to write into them later, as a file server does
-    bool mapped_for_writing; // a program has mapped it, at some time (the cache manager's own mapping doesn't count)
+    } unwritten; // cached data on a disk with the quick removal policy, see write_promptly. Protected by Header.FastMutex.
+    bool written_unlocked; // somebody has been given cache pages to write to later on, as file servers do
+    bool mapped_for_writing; // has been mapped by a program at some point, not counting the cache manager's own mapping
     ULONG atts;
     SHARE_ACCESS share_access;
     bool csum_loaded;
@@ -343,15 +344,15 @@ typedef struct _fcb {
     LIST_ENTRY xattrs;
     bool marked_as_orphan;
     bool mapped_orphan; // see keep_while_mapped
-    bool unused; // it's in Vcb->unused_fcbs (protected by unused_mutex)
-    LONG open_count; // handles, by all of the file's names (a file_ref counts those by its own)
-    bool replaced; // another fcb is the inode's now: nothing of this one is written
+    bool unused; // in Vcb->unused_fcbs, protected by unused_mutex
+    LONG open_count; // handles through any of the file's names, whereas file_ref only counts its own
+    bool replaced; // the inode has a new fcb, so don't write this one
     bool case_sensitive;
     bool case_sensitive_set;
     OPLOCK oplock;
 
     LIST_ENTRY dir_children_index;
-    LIST_ENTRY* dir_hash; // the names of a folder: dir_hash_size lists by hash, as many by hash_uc (see add_dir_hash)
+    LIST_ENTRY* dir_hash; // for a directory, dir_hash_size lists of names by hash, followed by the same number by hash_uc. See add_dir_hash.
     uint32_t dir_hash_size;
     uint32_t dir_hash_num;
 
@@ -364,10 +365,10 @@ typedef struct _fcb {
     bool prop_compression_changed;
     bool xattrs_changed;
     bool created;
-    PKTHREAD plain_writer; // the thread that is changing the file by a plain write, which can be logged (see logtree.c)
-    bool log_full; // something else has changed since the last commit: it takes a commit
-    bool log_changed; // since the last commit or the last time it was logged
-    bool logged; // (a new file) it's in the log
+    PKTHREAD plain_writer; // thread currently changing the file through a normal write, which can be logged. See logtree.c.
+    bool log_full; // changed by something that can't be logged since the last commit, so needs a commit
+    bool log_changed; // changed since the last commit or since it was last logged
+    bool logged; // for a new file, whether it's in the log
     log_ranges log_ranges;
 
     bool ads;
@@ -396,14 +397,14 @@ typedef struct _file_ref {
     LONG open_count;
     struct _file_ref* parent;
     dir_child* dc;
-    dir_child* dead_dc; // what dc was, see retire_dir_child
+    dir_child* dead_dc; // previous value of dc, see retire_dir_child
     char* dead_utf8;
 
-    LONG write_to_tell; // a program wrote through the cache, and those who watch the folder haven't been told yet
-    LONG changes_to_tell; // FILE_NOTIFY_CHANGE_ flags: a work item is about to report them (see queue_notification_fcb)
+    LONG write_to_tell; // a program wrote to the cache, and we haven't sent the change notification yet
+    LONG changes_to_tell; // FILE_NOTIFY_CHANGE_ flags which a queued work item is about to report, see queue_notification_fcb
 
     bool dirty;
-    bool unused; // it's in Vcb->unused_filerefs (protected by unused_mutex)
+    bool unused; // in Vcb->unused_filerefs, protected by unused_mutex
 
     LIST_ENTRY list_entry;
     LIST_ENTRY list_entry_dirty;
@@ -416,7 +417,7 @@ typedef struct {
     void* context;
     KEVENT cleared_event;
     bool cancelling;
-    bool finished; // the thread gives no more data, and buffer_event stays set
+    bool finished; // the thread won't produce any more data, and buffer_event stays set
     LIST_ENTRY list_entry;
 } send_info;
 
@@ -425,14 +426,14 @@ typedef struct _ccb {
     CSHORT NodeSize;
     ULONG disposition;
     ULONG options;
-    KMUTEX query_dir_mutex; // for the next four: a handle for asynchronous I/O can list its folder in several threads
+    KMUTEX query_dir_mutex; // protects the next four, as several threads can list a directory through the same asynchronous handle
     uint64_t query_dir_offset;
-    uint32_t query_dir_hash; // of the name before it
+    uint32_t query_dir_hash; // hash of the previous name
     UNICODE_STRING query_string;
     bool has_wildcard;
     bool specific_file;
     bool manage_volume_privilege;
-    bool may_access_device; // (a volume's handle) its device lets the user read or write it
+    bool may_access_device; // for a volume handle, whether the user can read or write the device
     bool allow_extended_dasd_io;
     bool reserving;
     ACCESS_MASK access;
@@ -496,10 +497,10 @@ typedef struct _tree {
     bool write;
     bool is_unique;
     bool uniqueness_determined;
-    bool used; // since trim_memory looked last
-    bool own_data; // no item of this leaf has its data in buf (which it may still have)
+    bool used; // accessed since trim_memory last looked
+    bool own_data; // no item of this leaf has its data in buf, even if that's still allocated
     uint8_t* buf;
-    struct _tree_data** marks; // some of the items of a long leaf, in order: see find_item_in_tree
+    struct _tree_data** marks; // for a long leaf, pointers to some of its items in order. See find_item_in_tree.
     uint32_t num_marks;
     uint32_t max_marks;
 } tree;
@@ -513,9 +514,9 @@ typedef struct {
 typedef struct _root {
     uint64_t id;
     LONGLONG lastinode; // signed so we can use InterlockedIncrement64
-    bool lastinode_unknown; // the end of the tree couldn't be read: nothing new can be created
+    bool lastinode_unknown; // the end of the tree couldn't be read, so nothing new can be created
     tree_holder treeholder;
-    uint64_t committed_address; // where the last commit has the root's tree (0: it has none), see roll_back
+    uint64_t committed_address; // address of this tree's root in the last commit, or 0 if it's not in there. See roll_back.
     uint64_t committed_generation;
     root_nonpaged* nonpaged;
     struct btrfs_root_item root_item;
@@ -526,9 +527,9 @@ typedef struct _root {
     LONG send_ops;
     uint64_t fcbs_version;
     bool checked_for_orphans;
-    bool dropped; // deleted, and the commit is on the disk: its trees and extents are gone, but files in it are still open
+    bool dropped; // deleted and committed. The trees and extents are gone, but there are still open files.
     LIST_ENTRY fcbs;
-    LIST_ENTRY* fcb_hash; // the same fcbs, by their inode: fcb_hash_size lists (see fcb_hash_list)
+    LIST_ENTRY* fcb_hash; // fcbs by inode, with fcb_hash_size lists. See fcb_hash_list.
     uint32_t fcb_hash_size;
     uint32_t num_fcbs;
     LIST_ENTRY first_fcb_hash[FIRST_FCB_HASH_SIZE];
@@ -588,8 +589,8 @@ typedef struct {
     PFILE_OBJECT fileobj;
     struct btrfs_dev_item devitem;
     bool removable;
-    bool sb_known; // sb_csum is set, on a device whose medium can be changed
-    uint8_t sb_csum[2][32]; // checksums of the superblock written last, and of the one before (see same_medium)
+    bool sb_known; // whether sb_csum is valid, for devices with removable media
+    uint8_t sb_csum[2][32]; // checksums of the last superblock written and the one before, see same_medium
     bool seeding;
     bool readonly;
     bool reloc;
@@ -603,8 +604,8 @@ typedef struct {
     LIST_ENTRY list_entry;
     ULONG num_trim_entries;
     LIST_ENTRY trim_list;
-    bool committed; // the last commit has written its superblock, with this in it
-    bool small_sectors; // smaller than a superblock
+    bool committed; // this was included in the last commit's superblock
+    bool small_sectors; // sectors are smaller than a superblock
     struct btrfs_dev_item committed_devitem;
 } device;
 
@@ -635,10 +636,10 @@ typedef struct _chunk {
     fcb* old_cache;
     space_list space;
     space_list deleting;
-    space_list untrimmed; // what commits have freed since trim_freed_space was called; some may be in use again
+    space_list untrimmed; // space freed by commits since the last trim_freed_space, some of which might be in use again
     LIST_ENTRY changed_extents;
     uint32_t num_changed_extents;
-    LIST_ENTRY* changed_index; // the same by address once there are many, see add_changed_extent
+    LIST_ENTRY* changed_index; // by address, used once there are many of them. See add_changed_extent.
     LIST_ENTRY range_locks;
     ERESOURCE range_locks_lock;
     KEVENT range_locks_event;
@@ -651,9 +652,9 @@ typedef struct _chunk {
     bool cache_loaded;
     bool changed;
     bool space_changed;
-    bool cache_outdated; // the free space cache on the disk is from before the last change
+    bool cache_outdated; // the free space cache on disk is out of date
     bool using_fst_bitmaps;
-    bool space_given_back; // of a dropped chunk, see release_dropped_chunks
+    bool space_given_back; // for a dropped chunk, see release_dropped_chunks
     uint64_t last_alloc;
     uint16_t last_stripe;
     LIST_ENTRY partial_stripes;
@@ -718,8 +719,8 @@ typedef struct {
     void* in;
     void* out;
     unsigned int inlen, outlen, off, space_left;
-    LONG left, not_started; // sectors, or 1
-    LONG piece; // of what one thread takes at a time
+    LONG left, not_started; // in sectors, or 1
+    LONG piece; // how much a thread takes at a time
     KEVENT event;
     enum calc_thread_type type;
     NTSTATUS Status;
@@ -760,11 +761,11 @@ typedef struct {
     bool no_root_dir;
     bool nodatacow;
     bool no_log;
-    uint32_t file_mode; // of new files and directories
+    uint32_t file_mode; // mode of new files and directories
     uint32_t dir_mode;
 } mount_options;
 
-#define MODE_INHERIT 0xffffffff // the permissions of the directory it's made in
+#define MODE_INHERIT 0xffffffff // inherit permissions from the parent directory
 
 #define VCB_TYPE_FS         1
 #define VCB_TYPE_CONTROL    2
@@ -855,9 +856,9 @@ typedef struct _device_extension {
     unsigned int csum_size;
     bool readonly;
     bool removing;
-    bool tree_load_failed; // a tree block couldn't be read since this was cleared; some lookups can't tell that from "not there"
+    bool tree_load_failed; // set if a tree block can't be read, as some lookups can't distinguish that from "not found"
     bool locked;
-    bool locked_for_removal; // by IRP_MN_QUERY_REMOVE_DEVICE, until the removal or its cancellation
+    bool locked_for_removal; // set by IRP_MN_QUERY_REMOVE_DEVICE until the device is removed or the removal is cancelled
     bool lock_paused_balance;
     bool disallow_dismount;
     bool direct_mount;
@@ -867,13 +868,14 @@ typedef struct _device_extension {
     fcb* volume_fcb;
     fcb* dummy_fcb;
     file_ref* root_fileref;
-    LONG open_files; // who uses it, open files among others: see release_volume
-    bool gone;       // the last of them has let go of it, after a dismount or removal
+    LONG open_files; // reference count, including open files. See release_volume.
+    bool gone;       // the last reference was dropped after a dismount or removal
     _Has_lock_level_(fcb_lock) ERESOURCE fcb_lock;
     ERESOURCE fileref_lock;
-    // What a file's full name is made of: each fileref's parent and dc, and the dc's name. Whoever changes them (with
-    // fileref_lock, or before anyone else knows of the fileref) also holds this one meanwhile, and fileref_get_filename
-    // needs nothing else. No other lock may be taken with it held: filters ask for names with a file's locks held.
+    // Protects everything that makes up a file's full name, i.e. each fileref's parent and dc, and the dc's
+    // name. This has to be held when changing any of these, in addition to fileref_lock unless nobody else
+    // knows about the fileref yet. fileref_get_filename needs only this lock. Don't take any other lock while
+    // holding it, as filters ask for names while holding a file's locks.
     ERESOURCE name_lock;
     ERESOURCE load_lock;
     _Has_lock_level_(tree_lock) ERESOURCE tree_lock;
@@ -900,19 +902,19 @@ typedef struct _device_extension {
     bool chunk_usage_found;
     LIST_ENTRY sys_chunks;
     LIST_ENTRY chunks;
-    struct _chunk_place* chunk_index; // of chunks, by address; not used if it can't be kept up to date (chunk_index_ok)
+    struct _chunk_place* chunk_index; // chunks by address, not used if chunk_index_ok isn't set
     ULONG chunk_index_num;
     ULONG chunk_index_size;
     bool chunk_index_ok;
-    LIST_ENTRY dropped_chunks; // by the commit in progress
-    bool rolled_back; // a commit failed: the trees are the last one's, see roll_back
+    LIST_ENTRY dropped_chunks; // dropped by the current commit
+    bool rolled_back; // a commit failed, so the trees are those of the previous one. See roll_back.
     LIST_ENTRY trees;
     ULONG num_untrimmed; // 0 if all chunks' lists are empty
-    LIST_ENTRY dirty_trees; // those the next commit writes
-    LIST_ENTRY trees_hash[TREES_HASH_SIZE]; // by the address that they were loaded from; see tree_hash_list
+    LIST_ENTRY dirty_trees; // trees that the next commit will write
+    LIST_ENTRY trees_hash[TREES_HASH_SIZE]; // by the address they were loaded from, see tree_hash_list
     FAST_MUTEX trees_list_mutex;
     LIST_ENTRY all_fcbs;
-    LIST_ENTRY unused_fcbs; // the last reference has gone, though there may be a new one: see reap_fcbs
+    LIST_ENTRY unused_fcbs; // fcbs whose last reference was dropped, though they might have been referenced again since. See reap_fcbs.
     LIST_ENTRY unused_filerefs;
     FAST_MUTEX unused_mutex;
     LIST_ENTRY dirty_fcbs;
@@ -929,10 +931,10 @@ typedef struct _device_extension {
     PDEVICE_OBJECT mounted_on;
     HANDLE flush_thread_handle;
     KTIMER flush_thread_timer;
-    bool quick_removal; // Windows' policy for a device: it may be pulled out at any time
-    volatile LONG commit_soon; // COMMIT_IN_A_..., or 0
+    bool quick_removal; // Windows' policy for the device, i.e. it might be pulled out at any time
+    volatile LONG commit_soon; // one of the COMMIT_IN_A_ values, or 0
     LONG num_fcbs;
-    LONG mapped_orphans; // there may be fcbs with mapped_orphan set
+    LONG mapped_orphans; // set if there might be fcbs with mapped_orphan set
     KEVENT flush_thread_finished;
     drv_calc_threads calcthreads;
     balance_info balance;
@@ -941,8 +943,8 @@ typedef struct _device_extension {
     LONG running_sends;
     LIST_ENTRY send_ops;
     PFILE_OBJECT root_file;
-    PVPB root_file_vpb; // the VPB that counts root_file as a reference, if any (see mount_vol)
-    struct _volume_device_extension* root_file_vde; // the volume device that counted root_file as an open (see vol_close)
+    PVPB root_file_vpb; // VPB with a reference from root_file, if any. See mount_vol.
+    struct _volume_device_extension* root_file_vde; // volume device whose open count includes root_file, see vol_close
     PAGED_LOOKASIDE_LIST tree_data_lookaside;
     PAGED_LOOKASIDE_LIST traverse_ptr_lookaside;
     PAGED_LOOKASIDE_LIST batch_item_lookaside;
@@ -952,26 +954,26 @@ typedef struct _device_extension {
     NPAGED_LOOKASIDE_LIST range_lock_lookaside;
     NPAGED_LOOKASIDE_LIST fcb_np_lookaside;
     LIST_ENTRY list_entry;
-    FILESYSTEM_STATISTICS stats; // counters for FSCTL_FILESYSTEM_GET_STATISTICS, updated with interlocked adds
-    LONG64 data_since_commit; // data allocated since the last commit, see note_data_allocation
-    LONG64 data_to_free; // what the next commit frees, see note_extent_count
-    uint64_t data_free_at_commit; // what data could use when the last commit ended
-    LONG unreserved_since_commit; // a paging write has written data no reservation covered (a mapped view's)
+    FILESYSTEM_STATISTICS stats; // counters for FSCTL_FILESYSTEM_GET_STATISTICS, only changed by interlocked operations
+    LONG64 data_since_commit; // allocated since the last commit, see note_data_allocation
+    LONG64 data_to_free; // to be freed by the next commit, see note_extent_count
+    uint64_t data_free_at_commit; // space available for data after the last commit
+    LONG unreserved_since_commit; // set if a paging write had no reservation, i.e. came from a mapped view
     LONG commit_wanted;
 
-    struct { // see logtree.c; protected by tree_lock
-        bool possible; // superblock is the last commit's
-        bool broken; // it takes a commit before anything can be logged again
+    struct { // see logtree.c. Protected by tree_lock.
+        bool possible; // whether superblock is that of the last commit
+        bool broken; // nothing more can be logged until there's been a commit
         struct btrfs_super_block superblock;
         uint8_t chunk_tree_uuid[BTRFS_UUID_SIZE];
         LIST_ENTRY trees;
-        struct _log_block* top; // the root of the trees' roots
-        LIST_ENTRY space; // what the log's blocks take
+        struct _log_block* top; // root of the tree containing the other trees' roots
+        LIST_ENTRY space; // space used by the log's blocks
         uint32_t num_blocks;
     } log;
 } device_extension;
 
-// The next commit has to write this node. Called with tree_lock held exclusively.
+// Marks a node to be written by the next commit. Called with tree_lock held exclusively.
 static __inline void set_tree_dirty(tree* t) {
     if (!t->write) {
         t->write = true;
@@ -1001,9 +1003,9 @@ typedef struct {
     bool seeding;
     bool had_drive_letter;
     void* notification_entry;
-    PFILE_OBJECT notify_fileobj; // the file object its removal notifications name: only compared, it may be closed
-    bool removal_pending; // fileobj closed for a removal that may yet be cancelled; devobj referenced instead
-    bool locked_for_removal; // ... and the volume mounted on it locked for that
+    PFILE_OBJECT notify_fileobj; // file object named in its removal notifications. Only used for comparisons, as it might have been closed.
+    bool removal_pending; // fileobj has been closed for a removal that could still be cancelled, so we hold a reference to devobj instead
+    bool locked_for_removal; // ... and the volume mounted on it is locked
     ULONG disk_num;
     ULONG part_num;
     bool boot_volume;
@@ -1014,7 +1016,7 @@ struct pdo_device_extension;
 
 typedef struct _volume_device_extension {
     uint32_t type;
-    UNICODE_STRING name; // in name_buf: it can be read without a lock for as long as the device exists
+    UNICODE_STRING name; // points to name_buf, and can be read without a lock for as long as the device exists
     PDEVICE_OBJECT device;
     PDEVICE_OBJECT mounted_device;
     PDEVICE_OBJECT pdo;
@@ -1036,8 +1038,8 @@ typedef struct pdo_device_extension {
     PDEVICE_OBJECT pdo;
     bool removable;
     bool dont_report;
-    bool reported; // the bus has reported it to PnP
-    bool gone; // off pdo_list without a volume device ever made: pdo_pnp deletes it
+    bool reported; // the bus has reported this to PnP
+    bool gone; // removed from pdo_list without ever having had a volume device, so pdo_pnp has to delete it
 
     uint64_t num_children;
     uint64_t children_loaded;
@@ -1088,11 +1090,11 @@ typedef struct _write_data_context {
     PMDL mdl, parity1_mdl, parity2_mdl;
 } write_data_context;
 
-// the parts of one write to a file, see write_part
+// Parts of a single write to a file, see write_part.
 typedef struct {
     LIST_ENTRY writes;
     unsigned int num;
-    NTSTATUS Status; // of those that are done
+    NTSTATUS Status; // of the parts already finished
 } write_batch;
 
 typedef struct {
@@ -1135,9 +1137,10 @@ static __inline void* map_user_buffer(PIRP Irp, ULONG priority) {
     }
 }
 
-/* The file, folder or stream that a handle is for; NULL if it's the volume's (which every user may open, without any
- * access rights) or the control device's: they have no inode, no subvolume and no name, and whoever takes them for a
- * file's gets a bugcheck. The dispatch routines ask this, so that what they call needn't. */
+// Returns the file, directory or stream that a handle is for, or NULL if it's for the volume or the control
+// device. Any user can open a volume without any access rights. These have no inode, subvolume or name, and
+// treating them as a file causes a bugcheck. The dispatch routines check this, so that the functions they
+// call don't have to.
 static __inline fcb* file_of_handle(PFILE_OBJECT FileObject) {
     fcb* f = FileObject ? FileObject->FsContext : NULL;
     ccb* c = FileObject ? FileObject->FsContext2 : NULL;
@@ -1145,14 +1148,15 @@ static __inline fcb* file_of_handle(PFILE_OBJECT FileObject) {
     return f && c && c->fileref && f != f->Vcb->volume_fcb ? f : NULL;
 }
 
-/* Whether it's something with data and a size that programs may change. A folder's size is that of its names: the right to
- * write to a file is the one to add files to a folder, so somebody who has it mustn't get to set that. */
+// Whether programs can change this fcb's data and size. Not true for directories, as their size comes from
+// the names they contain. The right to write to a file is the same as the right to add files to a directory,
+// so anybody with that right would otherwise be able to set the directory's size.
 static __inline bool has_data(fcb* fcb) {
     return fcb->ads || fcb->type == BTRFS_FT_REG_FILE || fcb->type == BTRFS_FT_SYMLINK;
 }
 
-// Whether the output buffer of a control code with a direct method is there: map_user_buffer gives no NULL afterwards,
-// unless the caller has no room for output anyway.
+// Checks that a control code using a direct method has been given an output buffer. If this succeeds
+// map_user_buffer only returns NULL if the output length is zero.
 static __inline NTSTATUS check_output_buffer(PIRP Irp, ULONG code, ULONG length) {
     ULONG method = METHOD_FROM_CTL_CODE(code);
 
@@ -1196,7 +1200,8 @@ static __inline uint64_t make_file_id(root* r, uint64_t inode) {
     return (r->id << 40) | (inode & 0xffffffffff);
 }
 
-// The longest value an xattr of this name can have: it's one item, which has to fit into a node.
+// Returns the maximum length of an xattr's value given the length of its name, as the item has to fit into a
+// node.
 static __inline uint32_t max_xattr_value(device_extension* Vcb, uint32_t namelen) {
     return Vcb->superblock.nodesize - sizeof(struct btrfs_header) - sizeof(struct btrfs_item) - sizeof(struct btrfs_dir_item) - namelen;
 }
@@ -1231,7 +1236,8 @@ __inline static bool is_subvol_readonly(root* r, PIRP Irp) {
     return (!Irp || Irp->RequestorMode == UserMode) && PsGetCurrentProcess() != r->reserved ? true : false;
 }
 
-// A name belongs to the subvolume that it's in: that of a subvolume's root isn't its own.
+// A name belongs to the subvolume containing it, so the name of a subvolume's root isn't part of that
+// subvolume.
 __inline static bool is_name_readonly(file_ref* fileref, PIRP Irp) {
     file_ref* parent = fileref->parent;
 
@@ -1295,27 +1301,27 @@ extern xor_func do_xor;
 
 void mark_fcb_dirty(_In_ fcb* fcb);
 void mark_fileref_dirty(_In_ file_ref* fileref);
-// What an EA adds to EaSize (FILE_EA_INFORMATION, directory entries): its size as a FILE_FULL_EA_INFORMATION,
-// padded to 4 bytes - the buffer it takes to read the EAs back, as NTFS reports it.
+// Returns how much an EA adds to EaSize (FILE_EA_INFORMATION and directory entries). As on NTFS, this is its
+// size as a FILE_FULL_EA_INFORMATION, i.e. the size of the buffer needed to read it, padded to 4 bytes.
 static __inline ULONG ea_entry_size(ULONG namelen, ULONG valuelen) {
     return ((ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + namelen + 1 + valuelen + 3) & ~3u;
 }
 
 uint64_t fcb_extents_end(fcb* fcb);
 
-// The file object type, for ObReferenceObjectByHandle. mingw-w64's headers declare IoFileObjectType
-// dllimport, which makes the name ntoskrnl's variable itself (the type); the WDK's declaration, without
-// dllimport, makes it a pointer to that variable. (*IoFileObjectType with mingw-w64 is the type's list
-// of objects: the type itself while that list is empty, another pointer once Windows keeps it, as under
-// Driver Verifier, and every reference by handle then fails.)
+// File object type for ObReferenceObjectByHandle. The mingw-w64 headers declare IoFileObjectType as
+// dllimport, which makes it ntoskrnl's variable itself, i.e. the type. The WDK doesn't use dllimport here,
+// which makes it a pointer to that variable. With mingw-w64 *IoFileObjectType would be the type's list of
+// objects. This only happens to work while the list is empty. When Windows does use it, such as under Driver
+// Verifier, every reference by handle fails.
 #ifdef __MINGW32__
 #define file_object_type ((POBJECT_TYPE)IoFileObjectType)
 #else
 #define file_object_type (*IoFileObjectType)
 #endif
 
-// FSCTL_FILESYSTEM_GET_STATISTICS: a read or write of a file's data that went to the disk (paging or
-// non-cached I/O, as NTFS counts it), and a write of metadata
+// Counters for FSCTL_FILESYSTEM_GET_STATISTICS. As on NTFS, reads and writes of file data are only counted if
+// they go to disk, i.e. for paging or non-cached I/O. Metadata writes are counted separately.
 static __inline void add_stat(ULONG* counter, ULONG n) {
     InterlockedExchangeAdd((LONG*)counter, (LONG)n);
 }
@@ -1746,7 +1752,7 @@ void write_unwritten(device_extension* Vcb);
 void purge_fcb_caches(device_extension* Vcb);
 void volume_lost(device_extension* Vcb);
 
-// the sectors on the disk that an extent's checksums are of
+// Returns the address of the first sector that an extent's checksums are for.
 static __inline uint64_t csum_address(const extent* ext) {
     const struct btrfs_file_extent_item* ed = &ext->extent_data;
 
@@ -1783,13 +1789,14 @@ void commit_soon(device_extension* Vcb, bool closed);
 bool keep_while_mapped(fcb* fcb);
 bool is_unused_orphan(_In_ fcb* fcb);
 void delete_unused_orphan(_In_ file_ref* fileref, _In_opt_ PIRP Irp);
-#define MAX_CACHED_ORPHANS 16 // at a time
+#define MAX_CACHED_ORPHANS 16 // maximum per call
 #define MAX_FCBS_FOR_CACHE 50000 // see worth_keeping
 #define SMALL_FILE_SIZE 0x100000
 
-/* 64 TiB. Btrfs goes to 2^63, but Windows doesn't: the cache manager walks through a file in steps of 256 KiB when it lets
- * go of it, with our locks held, which took 40 s for one of 2^53 bytes, and near 2^63 its sums overflow (bugcheck 0x34).
- * It counts what a file claims to have: a sparse one is as bad. */
+// 64 TiB. Btrfs allows 2^63 bytes, but Windows can't cope with that. When the cache manager closes a file it
+// goes through it in steps of 256 KiB while we hold our locks, which took 40 s for a file of 2^53 bytes, and
+// near 2^63 its arithmetic overflows (bugcheck 0x34). It uses the file's nominal size, so sparse files are
+// affected too.
 #define MAX_FILE_SIZE (1ull << 46)
 unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached);
 void purge_mapped_orphans(fcb** cached, unsigned int num_cached);
@@ -2031,8 +2038,8 @@ typedef struct {
 #define FSRTL_ADVANCED_FCB_HEADER_NEW FSRTL_ADVANCED_FCB_HEADER
 #endif
 
-// Whether a file that is a reparse point has it as its data, as WinBtrfs stores it. If the file had data of its own, it's
-// in the xattr that folders have it in.
+// Whether a file's data is its reparse point, which is how WinBtrfs stores them. If the file has data of its
+// own, the reparse point is in an xattr as for directories.
 static __inline bool reparse_point_is_data(fcb* fcb) {
     return fcb->type == BTRFS_FT_REG_FILE && !fcb->reparse_xattr.Buffer;
 }
@@ -2083,7 +2090,7 @@ static __inline bool write_fcb_compressed(fcb* fcb) {
     if (fcb->inode_item.flags & BTRFS_INODE_NOCOMPRESS)
         return false;
 
-    // the btrfs.compression property asks for compression too, as the COMPRESS flag does
+    // like the COMPRESS flag, the btrfs.compression property asks for compression
     if (fcb->inode_item.flags & BTRFS_INODE_COMPRESS || fcb->prop_compression != PropCompression_None || fcb->Vcb->options.compress)
         return true;
 

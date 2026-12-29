@@ -22,11 +22,12 @@
 #include <assert.h>
 #include "btrfs.h"
 
-/* What the metadata from a disk has to be like before the driver works with it. Checksums only say that a block is
- * as somebody wrote it. These checks are about what the rest of the driver relies on: that lengths stay within the
- * item, that nothing is divided by zero, that addresses don't wrap around. They aren't a check of the file system.
- *
- * Nothing of Windows is used here, so that the same code can be tested and fuzzed on any computer. */
+// Validates metadata read from disk before the driver uses it. Checksums only tell us that a block is as
+// somebody wrote it. We check what the rest of the driver relies on, i.e. that lengths don't go past the end
+// of the item, that we never divide by zero, and that addresses don't overflow. This isn't a filesystem
+// check.
+//
+// This doesn't depend on Windows, so that the code can be tested and fuzzed anywhere.
 
 typedef struct {
     uint32_t nodesize;
@@ -34,16 +35,17 @@ typedef struct {
     uint32_t csum_size;
 } check_params;
 
-// Each returns NULL if all is well, otherwise what's wrong.
+// These functions return NULL if everything is okay, or otherwise a description of what's wrong.
 const char* check_superblock_values(const struct btrfs_super_block* sb);
 const char* check_chunk(const struct btrfs_chunk* c, uint32_t size, uint64_t address, uint32_t sectorsize);
 const char* check_item(const check_params* p, const struct btrfs_key* key, const uint8_t* data, uint32_t size);
 
-/* A file's extent, before its data is read: the ranges in it are within the extent, and its sizes such that buffers can
- * be made of them. data has passed check_item. The extents of a file have to be checked in their order: *end (0 at the
- * first one) is where the one before ends. This is for whoever reads files, as only the file that's wrong should give
- * an error: check_item's errors make the other files in the same leaf unreadable, too. */
+// Checks an extent of a file before its data is read, i.e. that ranges are within the extent, and that its
+// sizes are reasonable for allocating buffers. data has to have passed check_item. A file's extents have to
+// be checked in order: *end is where the previous one ended, or 0 for the first. This is separate from
+// check_item so that only the damaged file gives an error. If check_item fails, the other files in the same
+// leaf can't be read either.
 const char* check_file_extent(const check_params* p, uint64_t offset, const uint8_t* data, uint32_t size, uint64_t* end);
 
-// buf is a whole node or leaf (nodesize bytes). *item is the number of the item that's wrong.
+// buf is a whole node or leaf of nodesize bytes. *item gets set to the index of the bad item.
 const char* check_tree_block(const check_params* p, const uint8_t* buf, uint32_t* item);

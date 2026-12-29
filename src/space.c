@@ -15,13 +15,15 @@
  * You should have received a copy of the GNU Lesser General Public Licence
  * along with WinBtrfsFork.  If not, see <http://www.gnu.org/licenses/>. */
 
-/* Sets of ranges, as a chunk's free space: sorted by address, apart from each other. A disk that has been in use for long
- * has them in thousands of pieces, and each allocation has to find one of the right size, each range freed its neighbours.
- * The parts of a file that are in the cache, but not yet on the disk, are such a set as well.
- *
- * So there are two search trees over the pieces, by address and by size (then address). They are treaps: each piece has a
- * random rank, and none is below one with a lower rank, which keeps them about as flat as a balanced tree, with little to
- * do when one comes or goes. The list has the same pieces by address, for those who go through all of them. */
+// Sets of ranges, used for a chunk's free space, and for those parts of a file which are in the cache but not
+// yet on disk. The ranges are sorted by address and don't touch each other. On a disk that has been in use
+// for a while these can consist of thousands of pieces, and every allocation has to find one of the right
+// size, and every range that's freed has to find its neighbours.
+//
+// We keep the pieces in two search trees, one by address and one by size and then address. These are treaps.
+// Each piece has a random rank, which is never lower than that of its parent. This keeps the trees about as
+// flat as a balanced tree, while making insertion and deletion simple. The list contains the same pieces by
+// address, for going through all of them.
 
 #include "btrfs_drv.h"
 
@@ -42,7 +44,7 @@ static void link_into(space_list* list, space* s, space_order order) {
         link = goes_before(s, *link, order) ? &(*link)->node[order].lower : &(*link)->node[order].higher;
     }
 
-    // s takes this place. What was here is split into what goes before s and what goes after.
+    // Put s here. Split what was here before into what comes before s and what comes after.
     rest = *link;
     *link = s;
     lower = &s->node[order].lower;
@@ -111,7 +113,7 @@ space* next_space(space_list* list, space* s) {
     return s->list_entry.Flink == &list->list ? NULL : CONTAINING_RECORD(s->list_entry.Flink, space, list_entry);
 }
 
-// The first piece that ends at address or behind it, if any: it's the only one that can contain address.
+// Returns the first piece ending at address or later, or NULL. This is the only one that can contain address.
 space* find_space(space_list* list, uint64_t address) {
     space *s = list->root[BY_ADDRESS], *before = NULL;
 
@@ -129,7 +131,7 @@ space* find_space(space_list* list, uint64_t address) {
     return before->address + before->size >= address ? before : next_space(list, before);
 }
 
-// The smallest piece of at least this size, if any.
+// Returns the smallest piece of at least this size, or NULL.
 space* find_space_of_size(space_list* list, uint64_t size) {
     space *s = list->root[BY_SIZE], *found = NULL;
 
@@ -154,7 +156,7 @@ space* find_largest_space(space_list* list) {
     return s;
 }
 
-// Adds a piece that touches none of the others, before next (or as the last one, if that's NULL).
+// Adds a piece that doesn't touch any others. This goes before next, or at the end if next is NULL.
 static void add_piece(space_list* list, space* s, uint64_t address, uint64_t size, space* next) {
     list->random ^= list->random << 13;
     list->random ^= list->random >> 17;
@@ -179,7 +181,7 @@ static void remove_piece(space_list* list, space* s) {
     ExFreePool(s);
 }
 
-// (without passing one of the others, so its place among the addresses stays the same)
+// This mustn't move the piece past any of the others, as its position in the address tree doesn't change.
 static void change_piece(space_list* list, space* s, uint64_t address, uint64_t size) {
     unlink_from(list, s, BY_SIZE);
     s->address = address;
@@ -217,10 +219,10 @@ NTSTATUS space_list_add2(space_list* list, uint64_t address, uint64_t length, ch
 
     first = find_space(list, address);
 
-    if (first && first->address <= address && first->address + first->size >= end) // it's there already
+    if (first && first->address <= address && first->address + first->size >= end) // it's already there
         return STATUS_SUCCESS;
 
-    if (!first || first->address > end) { // it touches none
+    if (!first || first->address > end) { // doesn't touch any others
         new_piece = alloc_patiently(PagedPool, sizeof(space));
         if (!new_piece) {
             ERR("out of memory\n");
@@ -228,7 +230,7 @@ NTSTATUS space_list_add2(space_list* list, uint64_t address, uint64_t length, ch
         }
     }
 
-    if (rollback) { // what is new, not what they have in common
+    if (rollback) { // only record what is new, not the overlap
         LIST_ENTRY* before = rollback->Blink;
         uint64_t pos = address;
 
@@ -240,7 +242,7 @@ NTSTATUS space_list_add2(space_list* list, uint64_t address, uint64_t length, ch
             if (gap_end > pos) {
                 NTSTATUS Status = add_rollback_space(rollback, true, list, pos, gap_end - pos, c);
 
-                if (!NT_SUCCESS(Status)) { // nothing has been done that could be undone
+                if (!NT_SUCCESS(Status)) { // we haven't done anything yet that needs undoing
                     while (rollback->Blink != before) {
                         ExFreePool(CONTAINING_RECORD(RemoveTailList(rollback), rollback_item, list_entry));
                     }
@@ -287,7 +289,7 @@ NTSTATUS space_list_subtract2(space_list* list, uint64_t address, uint64_t lengt
         uint64_t s_end = s->address + s->size;
         space *next = next_space(list, s), *behind = NULL;
 
-        if (s_end <= address) { // (it only touches)
+        if (s_end <= address) { // only touches, without overlapping
             s = next;
             continue;
         }

@@ -75,9 +75,10 @@ uint32_t __stdcall calc_crc32c_sw(_In_ uint32_t seed, _In_reads_bytes_(msglen) u
 
 #ifdef _AMD64_
 
-/* The CPU's instruction takes three cycles, but a new one can begin in each: so three parts of the data go through it at the
- * same time. The state after a part is put behind another one by the effect that so many zeros have on it: they change the
- * state linearly, which makes four small tables enough for that. A sector's 4096 bytes are three parts and 16 bytes. */
+// The crc32 instruction has a latency of three cycles, but the CPU can start a new one every cycle. So we
+// split the data into three parts and calculate them in parallel. To combine the results we need to know what
+// a CRC state becomes after PART_SIZE zero bytes. This is a linear function, for which four small tables are
+// enough. A sector of 4096 bytes is three parts plus 16 bytes.
 
 #define PART_SIZE 1360
 
