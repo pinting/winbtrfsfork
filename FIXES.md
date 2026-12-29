@@ -366,3 +366,6 @@ image after the test.
 | `b9163d19` | A scrub of a RAID5 or RAID6 volume could crash Windows (0xD1) when memory ran short. | The state of the reads was in paged memory, and disks report finished reads at an interrupt level where nothing can be paged in. | B20 with Driver Verifier |
 | `c8015e9c` | If Linux was the first to mount a volume after a power cut, files with forced writes lost their permissions, attributes and streams. | Linux makes a file's xattrs the same as in the log, and we only logged the ones of new files. | Code review, B39 with a check on Linux |
 | `291fe879` | After a power cut, a volume could be readonly if a program had deleted a new file that was still open and made another one with the same name. | The deleted file stayed in the log, which then had two files with the same name. | Code review |
+| `f24597df` | A program could zero a range of a file that another one had locked. | FSCTL_SET_ZERO_DATA didn't look at the locks. | Code review, F37 |
+| `58a1368a` | A program couldn't clone a range that it had locked itself. | The lock was compared with the handle of the target, not with the one of the source. | Code review, F37 |
+| `4e5bcae7` | A clone that failed leaked memory. | An error path. | Code review |
