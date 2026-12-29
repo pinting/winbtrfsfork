@@ -23,6 +23,7 @@ static const uint64_t superblock_addrs[] = { 0x10000, 0x4000000, 0x4000000000, 0
 #define BTRFS_INODE_EXTREF_KEY          0x0D
 #define BTRFS_XATTR_ITEM_KEY            0x18
 #define BTRFS_ORPHAN_ITEM_KEY           0x30
+#define BTRFS_DIR_LOG_INDEX_KEY         0x48
 #define BTRFS_DIR_ITEM_KEY              0x54
 #define BTRFS_DIR_INDEX_KEY             0x60
 #define BTRFS_EXTENT_DATA_KEY           0x6C

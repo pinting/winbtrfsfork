@@ -312,6 +312,9 @@ const char* check_item(const check_params* p, const struct btrfs_key* key, const
         case BTRFS_DIR_INDEX_KEY:
             return check_dir_items(data, size);
 
+        case BTRFS_DIR_LOG_INDEX_KEY: // only in the log
+            return size == sizeof(uint64_t) ? NULL : "size";
+
         case BTRFS_EXTENT_DATA_KEY:
             return check_extent_data(p, key, data, size);
 

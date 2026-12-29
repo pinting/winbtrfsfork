@@ -650,17 +650,17 @@ end:
 
 // Commits the current transaction, so that flushed data survives a power cut. Writing the data isn't enough
 // on its own, as the metadata has to refer to it.
-NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, bool whole_volume, PIRP Irp) {
+NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, flush_scope scope, PIRP Irp) {
     NTSTATUS Status = STATUS_SUCCESS, flush_status = STATUS_SUCCESS;
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
     if (!Vcb->removing && !Vcb->readonly) {
-        if (whole_volume)
+        if (scope == Flush_Volume)
             flush_status = flush_fcb_caches(Vcb);
 
-        // If only this file has to be safe, it's enough to write its changes to the log.
-        if (Vcb->need_write && (whole_volume || !fcb || !NT_SUCCESS(log_writes(Vcb, fcb)))) {
+        // If only this file or the names have to be safe, it's enough to write their changes to the log.
+        if (Vcb->need_write && ((scope != Flush_File && scope != Flush_Names) || !NT_SUCCESS(log_writes(Vcb, scope == Flush_File ? fcb : NULL)))) {
             Status = do_write(Vcb, Irp);
 
             if (!NT_SUCCESS(Status))
@@ -713,7 +713,7 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
     Irp->IoStatus.Information = 0;
 
     if (fcb == Vcb->volume_fcb) {
-        Status = commit_for_flush(Vcb, NULL, true, Irp);
+        Status = commit_for_flush(Vcb, NULL, Flush_Volume, Irp);
         Irp->IoStatus.Status = Status;
         goto end;
     }
@@ -736,7 +736,7 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
     }
 
     if (NT_SUCCESS(Status)) {
-        Status = commit_for_flush(Vcb, fcb, false, Irp);
+        Status = commit_for_flush(Vcb, fcb, Flush_File, Irp);
         Irp->IoStatus.Status = Status;
     }
 
@@ -1872,12 +1872,7 @@ fail:
         InterlockedExchange(&fileref->changes_to_tell, 0);
 }
 
-void mark_fcb_dirty(_In_ fcb* fcb) {
-    fcb->log_changed = true;
-
-    if (fcb->plain_writer != KeGetCurrentThread())
-        fcb->log_full = true;
-
+static void add_dirty_fcb(_In_ fcb* fcb) {
     if (!fcb->dirty) {
         ExAcquireResourceExclusiveLite(&fcb->Vcb->dirty_fcbs_lock, true);
 
@@ -1901,6 +1896,27 @@ void mark_fcb_dirty(_In_ fcb* fcb) {
     }
 
     fcb->Vcb->need_write = true;
+}
+
+void mark_fcb_dirty(_In_ fcb* fcb) {
+    fcb->log_changed = true;
+
+    if (fcb->plain_writer != KeGetCurrentThread())
+        fcb->log_full = true;
+
+    add_dirty_fcb(fcb);
+}
+
+// For a file with a new name whose INODE_ITEM hasn't changed otherwise, except for its times. The log can
+// have the names of files known to the last commit, so this doesn't need a commit. New files have to be
+// logged again along with their name.
+void mark_renamed_fcb_dirty(_In_ fcb* fcb) {
+    fcb->log_changed = true;
+
+    if (fcb->created)
+        fcb->log_full = true;
+
+    add_dirty_fcb(fcb);
 }
 
 void mark_fileref_dirty(_In_ file_ref* fileref) {
@@ -3356,7 +3372,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         // if a file is deleted through a write-through handle, it has to be gone from the disk when
         // CloseHandle returns
         if (fileref && fileref->delete_on_close && FileObject->Flags & FO_WRITE_THROUGH && top_level)
-            commit_for_flush(fcb->Vcb, NULL, false, Irp);
+            commit_for_flush(fcb->Vcb, NULL, Flush_Names, Irp);
 
         if (fcb->Vcb->quick_removal && fcb->Vcb->need_write && !fcb->Vcb->readonly && !fcb->Vcb->removing)
             commit_soon(fcb->Vcb, true);

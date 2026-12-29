@@ -6882,7 +6882,7 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
     // FILE_FLAG_WRITE_THROUGH: the data has to be on disk, and findable, when the call returns
     if (NT_SUCCESS(Status) && Status != STATUS_PENDING && IrpSp->FileObject->Flags & FO_WRITE_THROUGH &&
         !(Irp->Flags & IRP_PAGING_IO) && IoGetTopLevelIrp() == Irp)
-        Status = commit_for_flush(Vcb, IrpSp->FileObject->FsContext, false, Irp);
+        Status = commit_for_flush(Vcb, IrpSp->FileObject->FsContext, Flush_File, Irp);
 
     return Status;
 }
@@ -6995,7 +6995,7 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
             Status = STATUS_SUCCESS;
 
             if (FileObject->Flags & FO_WRITE_THROUGH && top_level)
-                Status = commit_for_flush(Vcb, fcb, false, Irp);
+                Status = commit_for_flush(Vcb, fcb, Flush_File, Irp);
         } else {
             Status = Irp->Flags & IRP_PAGING_IO ? STATUS_SUCCESS : wait_for_oplock(fcb, Irp, false);
 

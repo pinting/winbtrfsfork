@@ -1255,7 +1255,15 @@ void __stdcall do_xor_avx2(uint8_t* buf1, uint8_t* buf2, uint32_t len);
 _Ret_maybenull_
 device* find_device_from_uuid(_In_ device_extension* Vcb, _In_ uint8_t* uuid);
 
-NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, bool whole_volume, PIRP Irp);
+// What commit_for_flush has to make safe. Everything but Flush_File and Flush_Names always needs a commit.
+typedef enum {
+    Flush_Names, // all names, but not the contents of any file
+    Flush_File, // the file, and all names
+    Flush_Metadata, // everything apart from data that's still in the cache
+    Flush_Volume
+} flush_scope;
+
+NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, flush_scope scope, PIRP Irp);
 
 _Success_(return)
 bool get_file_attributes_from_xattr(_In_reads_bytes_(len) char* val, _In_ uint16_t len, _Out_ ULONG* atts);
@@ -1301,6 +1309,7 @@ extern xor_func do_xor;
 #endif
 
 void mark_fcb_dirty(_In_ fcb* fcb);
+void mark_renamed_fcb_dirty(_In_ fcb* fcb);
 void mark_fileref_dirty(_In_ file_ref* fileref);
 // Returns how much an EA adds to EaSize (FILE_EA_INFORMATION and directory entries). As on NTFS, this is its
 // size as a FILE_FULL_EA_INFORMATION, i.e. the size of the buffer needed to read it, padded to 4 bytes.

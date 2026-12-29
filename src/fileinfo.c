@@ -2815,7 +2815,7 @@ static void touch_renamed_inode(file_ref* fileref, ccb* ccb, const struct btrfs_
         fcb->inode_item.ctime = *now;
 
     fcb->inode_item_changed = true;
-    mark_fcb_dirty(fcb);
+    mark_renamed_fcb_dirty(fcb);
 }
 
 // Updates a directory's INODE_ITEM after the length of its names has changed by the given number of bytes.
@@ -4405,6 +4405,15 @@ static NTSTATUS rename_or_link(device_extension* Vcb, PIRP Irp, bool link, bool 
     return Status;
 }
 
+// Whether this request changes nothing about an ordinary file apart from its name.
+static bool only_changes_names(const fcb* fcb, FILE_INFORMATION_CLASS type) {
+    if (fcb->ads || fcb->type != BTRFS_FT_REG_FILE)
+        return false;
+
+    return type == FileRenameInformation || type == FileRenameInformationEx || type == FileDispositionInformation ||
+           type == FileDispositionInformationEx;
+}
+
 _Dispatch_type_(IRP_MJ_SET_INFORMATION)
 _Function_class_(DRIVER_DISPATCH)
 NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
@@ -4639,7 +4648,7 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
     if (NT_SUCCESS(Status) && IrpSp->FileObject->Flags & FO_WRITE_THROUGH && top_level && !(Irp->Flags & IRP_PAGING_IO) &&
         IrpSp->Parameters.SetFile.FileInformationClass != FilePositionInformation &&
         !(IrpSp->Parameters.SetFile.FileInformationClass == FileEndOfFileInformation && IrpSp->Parameters.SetFile.AdvanceOnly))
-        Status = commit_for_flush(Vcb, NULL, false, Irp);
+        Status = commit_for_flush(Vcb, NULL, only_changes_names(fcb, IrpSp->Parameters.SetFile.FileInformationClass) ? Flush_Names : Flush_Metadata, Irp);
 
     if (Vcb->quick_removal && NT_SUCCESS(Status) && Vcb->need_write && !Vcb->readonly && top_level && !(Irp->Flags & IRP_PAGING_IO))
         commit_soon(Vcb, false);

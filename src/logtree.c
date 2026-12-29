@@ -28,8 +28,11 @@
 // thought of here is slow, but doesn't get lost.
 //
 // Windows programs assume that a forced write also makes every earlier name change safe, regardless of the
-// file. So if there's a name we can't log, i.e. that of a directory or one that was deleted or renamed, we
-// need a commit.
+// file. So the log also has the names of files that were created, renamed or deleted since the last commit.
+// If there's a name we can't log, such as that of a directory or a file with several names, we need a commit.
+//
+// A name that no longer exists is logged as a DIR_LOG_INDEX item. This is a range of a directory's indexes for
+// which the log is complete, so replaying it removes any name in there that the log doesn't have.
 //
 // When Linux replays a log, it makes the xattrs of every file and directory with an INODE_ITEM in there the
 // same as in the log. So we always have to log all of them, even if they haven't changed. They contain the
@@ -1145,6 +1148,22 @@ static bool is_new_file(const file_ref* fileref) {
            !fcb->subvol->dropped;
 }
 
+// Whether this is the old or the new name of an ordinary file that the last commit knows, and which hasn't
+// changed directories that the last commit doesn't know. log_removed_name checks whether it's the only name.
+static bool is_changed_name(const file_ref* fileref) {
+    const fcb* fcb = fileref->fcb;
+
+    if (!fileref->parent || fcb->ads || fcb->created || fcb->replaced || fcb->type != BTRFS_FT_REG_FILE || fcb->reparse_xattr_changed ||
+        fileref->parent->fcb->subvol != fcb->subvol || fileref->parent->fcb->created || fcb->subvol->committed_address == 0 || fcb->subvol->dropped)
+        return false;
+
+    if (fileref->deleted)
+        return fileref->oldutf8.Buffer != NULL;
+
+    // without an old name something else has changed, such as the type
+    return fileref->dc && fcb->inode_item.nlink == 1 && !fcb->deleted && (fileref->created || fileref->oldutf8.Buffer);
+}
+
 // Whether the log can contain every name that has changed since the last commit.
 static bool can_log_names(device_extension* Vcb) {
     unsigned int num = 0;
@@ -1158,7 +1177,7 @@ static bool can_log_names(device_extension* Vcb) {
             return false;
 
         // a file that was created and deleted again has never been on disk
-        if (!(fileref->created && fileref->deleted) && !is_new_file(fileref))
+        if (!(fileref->created && fileref->deleted) && !is_new_file(fileref) && !is_changed_name(fileref))
             return false;
 
         le = le->Flink;
@@ -1167,7 +1186,8 @@ static bool can_log_names(device_extension* Vcb) {
     return true;
 }
 
-// Whether what we'd log contains everything that a program could rely on after a commit.
+// Whether what we'd log contains everything that a program could rely on after a commit. fcb is NULL if only
+// the names matter.
 static bool can_log(device_extension* Vcb, fcb* fcb) {
     LIST_ENTRY* le;
 
@@ -1177,8 +1197,8 @@ static bool can_log(device_extension* Vcb, fcb* fcb) {
     if (Vcb->metadata_flags & (BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6) || Vcb->metadata_flags & BTRFS_BLOCK_GROUP_DATA)
         return false;
 
-    if (fcb->ads || fcb->type != BTRFS_FT_REG_FILE || fcb->deleted || fcb->replaced || (fcb->log_full && !fcb->created) ||
-        fcb->inode_item.nlink == 0 || fcb->subvol->dropped || fcb->subvol->committed_address == 0 || fcb->subvol == Vcb->root_root)
+    if (fcb && (fcb->ads || fcb->type != BTRFS_FT_REG_FILE || fcb->deleted || fcb->replaced || (fcb->log_full && !fcb->created) ||
+        fcb->inode_item.nlink == 0 || fcb->subvol->dropped || fcb->subvol->committed_address == 0 || fcb->subvol == Vcb->root_root))
         return false;
 
     if (!IsListEmpty(&Vcb->drop_roots) || !can_log_names(Vcb))
@@ -1323,48 +1343,6 @@ static NTSTATUS log_new_file(log_tree* lt, const file_ref* fileref) {
     return Status;
 }
 
-// Makes sure that the log has all new files, and none that no longer exist.
-static NTSTATUS log_names(device_extension* Vcb, bool* changed) {
-    LIST_ENTRY* le;
-
-    le = Vcb->dirty_filerefs.Flink;
-    while (le != &Vcb->dirty_filerefs) {
-        file_ref* fileref = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
-        fcb* fcb = fileref->fcb;
-        bool gone = fcb->deleted || fcb->inode_item.nlink == 0; // it might still be open
-        NTSTATUS Status = STATUS_SUCCESS;
-        log_tree* lt;
-
-        if (fileref->deleted ? !(fcb->logged && gone) : fcb->logged && !fcb->log_full) {
-            le = le->Flink;
-            continue;
-        }
-
-        lt = get_log_tree(Vcb, fcb->subvol->id);
-        if (!lt)
-            return STATUS_INSUFFICIENT_RESOURCES;
-
-        ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
-
-        if (fileref->deleted) {
-            remove_logged_file(Vcb, lt, fcb->inode);
-            fcb->logged = false;
-        } else
-            Status = log_new_file(lt, fileref);
-
-        ExReleaseResourceLite(fcb->Header.Resource);
-
-        if (!NT_SUCCESS(Status))
-            return Status;
-
-        *changed = true;
-
-        le = le->Flink;
-    }
-
-    return STATUS_SUCCESS;
-}
-
 // Copies the INODE_ITEM and all xattrs that a file or directory has in the last commit.
 static NTSTATUS log_committed_inode(device_extension* Vcb, log_tree* lt, root* subvol, uint64_t inode) {
     struct btrfs_key key;
@@ -1397,6 +1375,184 @@ static NTSTATUS log_committed_inode(device_extension* Vcb, log_tree* lt, root* s
         return Status;
 
     return found ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
+static bool is_logged(log_tree* lt, const struct btrfs_key* key) {
+    log_pos pos;
+
+    find_log_item(lt, key, &pos);
+
+    return at_log_item(&pos) && keycmp(leaf_items(pos.leaf)[pos.item].key, (*key)) == 0;
+}
+
+static NTSTATUS find_exact(device_extension* Vcb, root* r, const struct btrfs_key* key, tree_data** td, PIRP Irp);
+
+// Logs that a name which the last commit has is gone.
+static NTSTATUS log_removed_name(device_extension* Vcb, log_tree* lt, const file_ref* fileref, uint64_t index, bool* changed) {
+    root* subvol = fileref->fcb->subvol;
+    struct btrfs_key file = { fileref->fcb->inode, BTRFS_INODE_ITEM_KEY, 0 };
+    struct btrfs_key folder = { fileref->parent->fcb->inode, BTRFS_INODE_ITEM_KEY, 0 };
+    struct btrfs_key range = { fileref->parent->fcb->inode, BTRFS_DIR_LOG_INDEX_KEY, index };
+    tree_data* td;
+    NTSTATUS Status;
+
+    if (is_logged(lt, &range))
+        return STATUS_SUCCESS;
+
+    Status = find_exact(Vcb, subvol, &file, &td, NULL);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (!td || td->size < sizeof(struct btrfs_inode_item) || ((struct btrfs_inode_item*)td->data)->nlink != 1)
+        return STATUS_NOT_SUPPORTED;
+
+    if (!is_logged(lt, &folder)) {
+        Status = log_committed_inode(Vcb, lt, subvol, folder.objectid);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    *changed = true;
+
+    return add_log_item(Vcb, lt, &range, &index, sizeof(index)); // the item's data is the last index of the range
+}
+
+// Logs the new name of a file which the last commit has under another one.
+static NTSTATUS log_changed_name(device_extension* Vcb, log_tree* lt, const file_ref* fileref, bool* changed) {
+    const ANSI_STRING* name = &fileref->dc->utf8;
+    uint32_t size = (uint32_t)sizeof(struct btrfs_inode_ref) + name->Length;
+    struct btrfs_key key = { fileref->fcb->inode, BTRFS_INODE_REF_KEY, 0 };
+    fcb* fcb = fileref->fcb;
+    struct btrfs_inode_ref* ref;
+    NTSTATUS Status = STATUS_SUCCESS;
+    log_pos pos;
+    bool more, there = false;
+
+    if (!fcb->logged) {
+        Status = log_committed_inode(Vcb, lt, fcb->subvol, fcb->inode);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        fcb->logged = true;
+        *changed = true;
+    }
+
+    ref = ExAllocatePoolWithTag(PagedPool, size, ALLOC_TAG);
+    if (!ref)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    ref->index = fileref->dc->index;
+    ref->name_len = name->Length;
+    RtlCopyMemory(&ref[1], name->Buffer, name->Length);
+
+    // it might have been logged with another name before
+    find_log_item(lt, &key, &pos);
+    more = at_log_item(&pos);
+
+    while (more) {
+        const struct btrfs_item* item = &leaf_items(pos.leaf)[pos.item];
+
+        if (item->key.objectid != fcb->inode || item->key.type != BTRFS_INODE_REF_KEY)
+            break;
+
+        if (item->key.offset == fileref->parent->fcb->inode && item->size == size && RtlCompareMemory(item_data(pos.leaf, pos.item), ref, size) == size) {
+            there = true;
+            pos.item++;
+            more = at_log_item(&pos);
+        } else {
+            *changed = true;
+            more = drop_log_item(Vcb, &pos);
+        }
+    }
+
+    if (!there) {
+        key.offset = fileref->parent->fcb->inode;
+        Status = add_log_item(Vcb, lt, &key, ref, size);
+        *changed = true;
+    }
+
+    ExFreePool(ref);
+
+    return Status;
+}
+
+// Takes files that have lost their last name out of the log, and logs which names the last commit has that no
+// longer exist. This has to come first, as another file might have the name now.
+static NTSTATUS log_removed_names(device_extension* Vcb, bool* changed) {
+    LIST_ENTRY* le;
+
+    le = Vcb->dirty_filerefs.Flink;
+    while (le != &Vcb->dirty_filerefs) {
+        file_ref* fileref = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
+        fcb* fcb = fileref->fcb;
+        bool gone = fileref->deleted && fcb->logged && (fcb->deleted || fcb->inode_item.nlink == 0);
+        NTSTATUS Status;
+        log_tree* lt;
+
+        le = le->Flink;
+
+        if (!gone && fileref->created)
+            continue;
+
+        lt = get_log_tree(Vcb, fcb->subvol->id);
+        if (!lt)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        if (gone) {
+            remove_logged_file(Vcb, lt, fcb->inode);
+            fcb->logged = false;
+            *changed = true;
+        }
+
+        if (fileref->created)
+            continue;
+
+        Status = log_removed_name(Vcb, lt, fileref, fileref->deleted ? fileref->oldindex : fileref->dc->index, changed);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+// Makes sure that the log has every name that has changed since the last commit, and all new files.
+static NTSTATUS log_names(device_extension* Vcb, bool* changed) {
+    NTSTATUS Status;
+    LIST_ENTRY* le;
+
+    Status = log_removed_names(Vcb, changed);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    le = Vcb->dirty_filerefs.Flink;
+    while (le != &Vcb->dirty_filerefs) {
+        file_ref* fileref = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
+        fcb* fcb = fileref->fcb;
+        log_tree* lt;
+
+        le = le->Flink;
+
+        if (fileref->deleted || (fcb->created && fcb->logged && !fcb->log_full))
+            continue;
+
+        lt = get_log_tree(Vcb, fcb->subvol->id);
+        if (!lt)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        if (fcb->created) {
+            ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+            Status = log_new_file(lt, fileref);
+            ExReleaseResourceLite(fcb->Header.Resource);
+
+            *changed = true;
+        } else
+            Status = log_changed_name(Vcb, lt, fileref, changed);
+
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS log_file(device_extension* Vcb, fcb* fcb) {
@@ -1446,26 +1602,30 @@ static bool has_empty_tree(device_extension* Vcb) {
     return false;
 }
 
-// Makes sure that everything written to the file is on disk, and all names, without doing a commit. Returns
-// STATUS_NOT_SUPPORTED if this needs a commit. This is also the case for any other error, as the log in
-// memory could then be in any state. Vcb->log.broken is set until the commit in that case.
+// Makes sure that everything written to the file is on disk, and all names, without doing a commit. If fcb is
+// NULL this is only about the names. Returns STATUS_NOT_SUPPORTED if this needs a commit. This is also the case
+// for any other error, as the log in memory could then be in any state. Vcb->log.broken is set until the commit
+// in that case.
 NTSTATUS log_writes(device_extension* Vcb, fcb* fcb) {
     NTSTATUS Status;
     bool changed = false;
 
-    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+    if (fcb)
+        ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
     if (!can_log(Vcb, fcb) || !room_for_log(Vcb)) {
-        ExReleaseResourceLite(fcb->Header.Resource);
+        if (fcb)
+            ExReleaseResourceLite(fcb->Header.Resource);
+
         return STATUS_NOT_SUPPORTED;
     }
 
     Status = log_names(Vcb, &changed);
 
-    if (NT_SUCCESS(Status) && fcb->created && !fcb->logged) // its name wasn't in the list
+    if (NT_SUCCESS(Status) && fcb && fcb->created && !fcb->logged) // its name wasn't in the list
         Status = STATUS_NOT_SUPPORTED;
 
-    if (NT_SUCCESS(Status) && fcb->log_changed) {
+    if (NT_SUCCESS(Status) && fcb && fcb->log_changed) {
         Status = log_file(Vcb, fcb);
         changed = true;
     }
@@ -1473,23 +1633,24 @@ NTSTATUS log_writes(device_extension* Vcb, fcb* fcb) {
     if (NT_SUCCESS(Status) && changed)
         Status = has_empty_tree(Vcb) ? STATUS_NOT_SUPPORTED : write_log(Vcb);
 
-    if (NT_SUCCESS(Status)) {
-        fcb->log_ranges.num = 0;
-        fcb->log_changed = false;
-    } else {
+    if (!NT_SUCCESS(Status)) {
         TRACE("not logged (%08lx)\n", Status);
         Vcb->log.broken = true;
+    } else if (fcb) {
+        fcb->log_ranges.num = 0;
+        fcb->log_changed = false;
     }
 
-    ExReleaseResourceLite(fcb->Header.Resource);
+    if (fcb)
+        ExReleaseResourceLite(fcb->Header.Resource);
 
     return Status;
 }
 
 // Replaying the log when mounting
 //
-// We read and check the whole log first. Linux logs more than we do, such as directories, attributes and
-// deletions. If there's anything that we don't know for certain how to handle, we leave the log for Linux to
+// We read and check the whole log first. Linux logs more than we do, such as new directories and changed
+// attributes. If there's anything that we don't know for certain how to handle, we leave the log for Linux to
 // replay, and mount the volume readonly.
 
 typedef struct {
@@ -1497,6 +1658,7 @@ typedef struct {
     root* subvol;
     struct btrfs_key key;
     bool new_file; // for an INODE_ITEM, the last commit doesn't have this file
+    bool new_name; // for an INODE_REF of a file that the last commit has, it has another name there
     uint32_t size;
     uint8_t data[1];
 } replay_item;
@@ -1512,8 +1674,20 @@ typedef struct {
     bool several; // more than one inode refers to it
 } replay_extent;
 
+// A name in the last commit that no longer exists. It's always the file's only one.
+typedef struct {
+    LIST_ENTRY list_entry;
+    root* subvol;
+    uint64_t folder;
+    uint64_t index;
+    uint64_t inode;
+    uint16_t name_len;
+    char name[1];
+} replay_removal;
+
 typedef struct {
     LIST_ENTRY items; // all files' items, in log order
+    LIST_ENTRY removals;
     LIST_ENTRY csums;
     LIST_ENTRY blocks; // replay_extents, the log's own blocks
     LIST_ENTRY extents;
@@ -1576,6 +1750,7 @@ static NTSTATUS add_replay_item(LIST_ENTRY* list, root* subvol, const tree_data*
 
     ri->subvol = subvol;
     ri->new_file = false;
+    ri->new_name = false;
     ri->key = td->key;
     ri->size = td->size;
 
@@ -1857,8 +2032,200 @@ static bool has_name(const tree_data* td, const char* name, uint16_t name_len) {
     return left > 0;
 }
 
-// Whether a new file's name can be created, i.e. whether its directory exists and doesn't already have that
-// name.
+static replay_removal* find_removal(const replay* rp, const root* subvol, uint64_t inode) {
+    LIST_ENTRY* le;
+
+    le = rp->removals.Flink;
+    while (le != &rp->removals) {
+        replay_removal* rr = CONTAINING_RECORD(le, replay_removal, list_entry);
+
+        if (rr->subvol == subvol && rr->inode == inode)
+            return rr;
+
+        le = le->Flink;
+    }
+
+    return NULL;
+}
+
+static bool is_index_removed(const replay* rp, const root* subvol, uint64_t folder, uint64_t index) {
+    LIST_ENTRY* le;
+
+    le = rp->removals.Flink;
+    while (le != &rp->removals) {
+        const replay_removal* rr = CONTAINING_RECORD(le, replay_removal, list_entry);
+
+        if (rr->subvol == subvol && rr->folder == folder && rr->index == index)
+            return true;
+
+        le = le->Flink;
+    }
+
+    return false;
+}
+
+static bool is_name_removed(const replay* rp, const root* subvol, uint64_t folder, const char* name, uint16_t name_len) {
+    LIST_ENTRY* le;
+
+    le = rp->removals.Flink;
+    while (le != &rp->removals) {
+        const replay_removal* rr = CONTAINING_RECORD(le, replay_removal, list_entry);
+
+        if (rr->subvol == subvol && rr->folder == folder && rr->name_len == name_len && RtlCompareMemory(rr->name, name, name_len) == name_len)
+            return true;
+
+        le = le->Flink;
+    }
+
+    return false;
+}
+
+// Notes that a name is to be removed. td is its DIR_INDEX item. We only know how to do this for ordinary files
+// that don't have any other names.
+static NTSTATUS add_removal(device_extension* Vcb, replay* rp, root* subvol, const tree_data* td, PIRP Irp) {
+    const struct btrfs_dir_item* di = (const struct btrfs_dir_item*)td->data;
+    struct btrfs_key key;
+    const struct btrfs_inode_item* ii;
+    const struct btrfs_inode_ref* ref;
+    replay_removal* rr;
+    tree_data* td2;
+    NTSTATUS Status;
+
+    if (td->size < sizeof(struct btrfs_dir_item) || di->name_len == 0 || di->name_len > MAX_NAME_LEN ||
+        td->size != sizeof(struct btrfs_dir_item) + di->name_len || di->location.type != BTRFS_INODE_ITEM_KEY || di->type != BTRFS_FT_REG_FILE)
+        return STATUS_NOT_SUPPORTED;
+
+    rr = ExAllocatePoolWithTag(PagedPool, offsetof(replay_removal, name) + di->name_len, ALLOC_TAG);
+    if (!rr)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    rr->subvol = subvol;
+    rr->folder = td->key.objectid;
+    rr->index = td->key.offset;
+    rr->inode = di->location.objectid;
+    rr->name_len = di->name_len;
+    RtlCopyMemory(rr->name, &di[1], di->name_len);
+
+    // td might be gone after the next lookup
+    key.objectid = rr->inode;
+    key.type = BTRFS_INODE_ITEM_KEY;
+    key.offset = 0;
+
+    Status = find_exact(Vcb, subvol, &key, &td2, Irp);
+
+    if (NT_SUCCESS(Status)) {
+        ii = td2 ? (const struct btrfs_inode_item*)td2->data : NULL;
+
+        if (!ii || td2->size < sizeof(struct btrfs_inode_item) || (ii->mode & __S_IFMT) != __S_IFREG || ii->nlink != 1 ||
+            find_removal(rp, subvol, rr->inode))
+            Status = STATUS_NOT_SUPPORTED;
+    }
+
+    if (NT_SUCCESS(Status)) {
+        key.type = BTRFS_INODE_REF_KEY;
+        key.offset = rr->folder;
+
+        Status = find_exact(Vcb, subvol, &key, &td2, Irp);
+    }
+
+    if (NT_SUCCESS(Status)) {
+        ref = td2 ? (const struct btrfs_inode_ref*)td2->data : NULL;
+
+        if (!ref || td2->size != sizeof(struct btrfs_inode_ref) + rr->name_len || ref->index != rr->index || ref->name_len != rr->name_len ||
+            RtlCompareMemory(&ref[1], rr->name, rr->name_len) != rr->name_len)
+            Status = STATUS_NOT_SUPPORTED;
+    }
+
+    if (!NT_SUCCESS(Status)) {
+        ExFreePool(rr);
+        return Status;
+    }
+
+    InsertTailList(&rp->removals, &rr->list_entry);
+
+    return STATUS_SUCCESS;
+}
+
+// Finds the names in the last commit within the ranges that the log has for directories. We don't replay logs
+// containing DIR_INDEX items, so none of these exist any more, or they are the old names of renamed files.
+static NTSTATUS find_removals(device_extension* Vcb, replay* rp, PIRP Irp) {
+    LIST_ENTRY* le;
+
+    le = rp->items.Flink;
+    while (le != &rp->items) {
+        const replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
+        struct btrfs_key key;
+        uint64_t last;
+
+        le = le->Flink;
+
+        if (ri->key.type != BTRFS_DIR_LOG_INDEX_KEY)
+            continue;
+
+        if (ri->size != sizeof(uint64_t))
+            return STATUS_NOT_SUPPORTED;
+
+        last = *(const uint64_t*)ri->data;
+        key.objectid = ri->key.objectid;
+        key.type = BTRFS_DIR_INDEX_KEY;
+        key.offset = ri->key.offset;
+
+        while (key.offset <= last) {
+            traverse_ptr tp;
+            NTSTATUS Status = find_item(Vcb, ri->subvol, &tp, &key, false, Irp);
+            bool end = false;
+
+            // this can also find the item before the one we're looking for
+            while (NT_SUCCESS(Status) && !end && keycmp(tp.item->key, key) == -1) {
+                Status = advance_item(Vcb, &tp, &end, Irp);
+            }
+
+            if (!NT_SUCCESS(Status))
+                return Status;
+
+            if (end || tp.item->key.objectid != key.objectid || tp.item->key.type != key.type || tp.item->key.offset > last)
+                break;
+
+            key.offset = tp.item->key.offset;
+
+            Status = add_removal(Vcb, rp, ri->subvol, tp.item, Irp);
+            if (!NT_SUCCESS(Status))
+                return Status;
+
+            if (key.offset == UINT64_MAX)
+                break;
+
+            key.offset++;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+// Counts the xattrs of a file or directory in the last commit.
+static NTSTATUS count_xattr_items(device_extension* Vcb, root* subvol, uint64_t inode, unsigned int* num, PIRP Irp) {
+    struct btrfs_key key = { inode, BTRFS_XATTR_ITEM_KEY, 0 };
+    traverse_ptr tp;
+    bool end = false;
+    NTSTATUS Status;
+
+    *num = 0;
+
+    Status = find_item(Vcb, subvol, &tp, &key, false, Irp);
+
+    while (NT_SUCCESS(Status) && !end) {
+        if (tp.item->key.objectid == inode && tp.item->key.type == BTRFS_XATTR_ITEM_KEY)
+            (*num)++;
+        else if (keycmp(tp.item->key, key) == 1)
+            break;
+
+        Status = advance_item(Vcb, &tp, &end, Irp);
+    }
+
+    return Status;
+}
+
+// Whether a file's name can be created, i.e. whether its directory exists and doesn't already have that name.
 static NTSTATUS check_new_name(device_extension* Vcb, replay* rp, const replay_item* ri, PIRP Irp) {
     const struct btrfs_inode_ref* ref = (const struct btrfs_inode_ref*)ri->data;
     struct btrfs_key folder;
@@ -1890,7 +2257,7 @@ static NTSTATUS check_new_name(device_extension* Vcb, replay* rp, const replay_i
     if (!NT_SUCCESS(Status))
         return Status;
 
-    if (td)
+    if (td && !is_index_removed(rp, ri->subvol, ri->key.offset, ref->index))
         return STATUS_NOT_SUPPORTED;
 
     key.type = BTRFS_DIR_ITEM_KEY;
@@ -1900,7 +2267,7 @@ static NTSTATUS check_new_name(device_extension* Vcb, replay* rp, const replay_i
     if (!NT_SUCCESS(Status))
         return Status;
 
-    if (td && has_name(td, (const char*)&ref[1], ref->name_len))
+    if (td && has_name(td, (const char*)&ref[1], ref->name_len) && !is_name_removed(rp, ri->subvol, ri->key.offset, (const char*)&ref[1], ref->name_len))
         return STATUS_NOT_SUPPORTED;
 
     le = rp->items.Flink;
@@ -1943,9 +2310,15 @@ static NTSTATUS check_logged_inode(device_extension* Vcb, replay_item* ri, PIRP 
 
     old = (const struct btrfs_inode_item*)td->data;
 
+    if (ii->mode != old->mode || ii->uid != old->uid || ii->gid != old->gid || ii->nlink != old->nlink || ii->nlink == 0 ||
+        ii->generation != old->generation)
+        return STATUS_NOT_SUPPORTED;
+
+    if ((ii->mode & __S_IFMT) == __S_IFDIR)
+        return STATUS_SUCCESS;
+
     // if a file has got shorter, there might be extents past its end that the log doesn't mention
-    if ((ii->mode & __S_IFMT) != __S_IFREG || ii->mode != old->mode || ii->uid != old->uid || ii->gid != old->gid ||
-        ii->nlink != old->nlink || ii->nlink == 0 || ii->generation != old->generation || ii->size < old->size)
+    if ((ii->mode & __S_IFMT) != __S_IFREG || ii->size < old->size)
         return STATUS_NOT_SUPPORTED;
 
     return STATUS_SUCCESS;
@@ -1997,36 +2370,20 @@ static bool is_whole_inline_file(const replay_item* ri, const struct btrfs_inode
            (ed->compression != BTRFS_COMPRESS_NONE || ri->size - offsetof(struct btrfs_file_extent_item, disk_bytenr) == ed->ram_bytes);
 }
 
-// Counts the xattrs of a file or directory in the last commit.
-static NTSTATUS count_xattr_items(device_extension* Vcb, root* subvol, uint64_t inode, unsigned int* num, PIRP Irp) {
-    struct btrfs_key key = { inode, BTRFS_XATTR_ITEM_KEY, 0 };
-    traverse_ptr tp;
-    bool end = false;
-    NTSTATUS Status;
-
-    *num = 0;
-
-    Status = find_item(Vcb, subvol, &tp, &key, false, Irp);
-
-    while (NT_SUCCESS(Status) && !end) {
-        if (tp.item->key.objectid == inode && tp.item->key.type == BTRFS_XATTR_ITEM_KEY)
-            (*num)++;
-        else if (keycmp(tp.item->key, key) == 1)
-            break;
-
-        Status = advance_item(Vcb, &tp, &end, Irp);
-    }
-
-    return Status;
+static bool is_folder(const replay_item* inode) {
+    return (((const struct btrfs_inode_item*)inode->data)->mode & __S_IFMT) == __S_IFDIR;
 }
 
-// Called after the last item of an inode.
-static NTSTATUS check_whole_inode(device_extension* Vcb, const replay_item* inode, unsigned int names, unsigned int xattrs, PIRP Irp) {
+// Called after the last item of an inode. The number of names is without those that the last commit has too.
+static NTSTATUS check_whole_inode(device_extension* Vcb, const replay* rp, const replay_item* inode, unsigned int names, unsigned int xattrs, PIRP Irp) {
     unsigned int num;
     NTSTATUS Status;
 
     if (inode->new_file)
         return names == 1 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+
+    if (names != (find_removal(rp, inode->subvol, inode->key.objectid) ? 1u : 0u))
+        return STATUS_NOT_SUPPORTED;
 
     // the log always has all xattrs, so if there are fewer now some have been removed
     Status = count_xattr_items(Vcb, inode->subvol, inode->key.objectid, &num, Irp);
@@ -2040,15 +2397,21 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
     replay_item* inode = NULL;
     uint64_t from = 0;
     unsigned int names = 0, xattrs = 0;
+    NTSTATUS Status;
     LIST_ENTRY* le;
+
+    Status = find_removals(Vcb, rp, Irp);
+    if (!NT_SUCCESS(Status)) {
+        WARN("find_removals returned %08lx\n", Status);
+        return Status;
+    }
 
     le = rp->items.Flink;
     while (le != &rp->items) {
         replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
-        NTSTATUS Status;
 
         if (ri->key.type == BTRFS_INODE_ITEM_KEY) {
-            Status = inode ? check_whole_inode(Vcb, inode, names, xattrs, Irp) : STATUS_SUCCESS;
+            Status = inode ? check_whole_inode(Vcb, rp, inode, names, xattrs, Irp) : STATUS_SUCCESS;
 
             if (NT_SUCCESS(Status))
                 Status = check_logged_inode(Vcb, ri, Irp);
@@ -2058,8 +2421,9 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
             names = xattrs = 0;
         } else if (!inode || inode->subvol != ri->subvol || inode->key.objectid != ri->key.objectid)
             Status = STATUS_NOT_SUPPORTED;
-        else if (inode->new_file && ri->key.type == BTRFS_INODE_REF_KEY) {
+        else if (ri->key.type == BTRFS_INODE_REF_KEY && (inode->new_file || find_removal(rp, ri->subvol, ri->key.objectid))) {
             Status = check_new_name(Vcb, rp, ri, Irp);
+            ri->new_name = !inode->new_file;
             names++;
         } else if (inode->new_file && ri->key.type == BTRFS_XATTR_ITEM_KEY)
             Status = STATUS_SUCCESS; // already validated by check_tree_item
@@ -2078,7 +2442,9 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
 
             if (ri->key.type == BTRFS_XATTR_ITEM_KEY)
                 xattrs++;
-        } else if (ri->key.type == BTRFS_EXTENT_DATA_KEY) {
+        } else if (is_folder(inode))
+            Status = ri->key.type == BTRFS_DIR_LOG_INDEX_KEY ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED; // see find_removals
+        else if (ri->key.type == BTRFS_EXTENT_DATA_KEY) {
             Status = check_logged_extent(Vcb, rp, ri, (struct btrfs_inode_item*)inode->data, from);
 
             if (NT_SUCCESS(Status))
@@ -2095,7 +2461,7 @@ static NTSTATUS check_log(device_extension* Vcb, replay* rp, PIRP Irp) {
         le = le->Flink;
     }
 
-    return inode ? check_whole_inode(Vcb, inode, names, xattrs, Irp) : STATUS_SUCCESS;
+    return inode ? check_whole_inode(Vcb, rp, inode, names, xattrs, Irp) : STATUS_SUCCESS;
 }
 
 // Allocates the space used by the log, and checks that there are checksums for all new data.
@@ -2225,7 +2591,210 @@ static NTSTATUS insert_copy(device_extension* Vcb, root* r, uint64_t inode, uint
     return Status;
 }
 
-// Adds a new file's name to its directory in the tree.
+static NTSTATUS delete_item(device_extension* Vcb, root* r, uint64_t inode, uint8_t type, uint64_t offset, PIRP Irp) {
+    struct btrfs_key key = { inode, type, offset };
+    traverse_ptr tp;
+    NTSTATUS Status;
+
+    Status = find_item(Vcb, r, &tp, &key, false, Irp);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (keycmp(tp.item->key, key) != 0)
+        return STATUS_INTERNAL_ERROR;
+
+    return delete_tree_item(Vcb, &tp);
+}
+
+// Removes a name from its directory's DIR_ITEM, which can also have other names with the same hash.
+static NTSTATUS remove_dir_item_name(device_extension* Vcb, const replay_removal* rr, PIRP Irp) {
+    struct btrfs_key key = { rr->folder, BTRFS_DIR_ITEM_KEY, calc_crc32c(0xfffffffe, (uint8_t*)rr->name, rr->name_len) };
+    uint32_t at = 0, left, size;
+    tree_data* td;
+    uint8_t* data;
+    NTSTATUS Status;
+
+    Status = find_exact(Vcb, rr->subvol, &key, &td, Irp);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (!td)
+        return STATUS_INTERNAL_ERROR;
+
+    size = td->size;
+
+    while (true) {
+        const struct btrfs_dir_item* di = (const struct btrfs_dir_item*)(td->data + at);
+        uint32_t length;
+
+        if (size - at < sizeof(struct btrfs_dir_item))
+            return STATUS_INTERNAL_ERROR;
+
+        length = (uint32_t)sizeof(struct btrfs_dir_item) + di->name_len + di->data_len;
+
+        if (length > size - at)
+            return STATUS_INTERNAL_ERROR;
+
+        if (di->name_len == rr->name_len && RtlCompareMemory(&di[1], rr->name, rr->name_len) == rr->name_len) {
+            left = size - length;
+
+            if (left == 0)
+                return delete_item(Vcb, rr->subvol, key.objectid, key.type, key.offset, Irp);
+
+            data = ExAllocatePoolWithTag(PagedPool, left, ALLOC_TAG);
+            if (!data)
+                return STATUS_INSUFFICIENT_RESOURCES;
+
+            RtlCopyMemory(data, td->data, at);
+            RtlCopyMemory(data + at, td->data + at + length, left - at);
+            break;
+        }
+
+        at += length;
+    }
+
+    Status = delete_item(Vcb, rr->subvol, key.objectid, key.type, key.offset, Irp);
+
+    if (NT_SUCCESS(Status))
+        Status = insert_copy(Vcb, rr->subvol, key.objectid, key.type, key.offset, data, left, Irp);
+
+    ExFreePool(data);
+
+    return Status;
+}
+
+// Updates a directory's INODE_ITEM after a name was added or removed.
+static void change_folder_size(fcb* folder, int32_t change) {
+    ExAcquireResourceExclusiveLite(folder->Header.Resource, true);
+    folder->inode_item.size += (int64_t)change * 2;
+    folder->inode_item.transid = folder->Vcb->superblock.generation;
+    folder->inode_item.sequence++;
+    folder->inode_item_changed = true;
+    mark_fcb_dirty(folder);
+    ExReleaseResourceLite(folder->Header.Resource);
+}
+
+// Removes a name from the tree, and from the directory in memory.
+static NTSTATUS replay_removed_name(device_extension* Vcb, const replay_removal* rr, PIRP Irp) {
+    NTSTATUS Status;
+    LIST_ENTRY* le;
+    fcb* folder;
+
+    // this loads the directory's names, so it has to come first
+    ExAcquireResourceExclusiveLite(&Vcb->fcb_lock, true);
+    Status = open_fcb(Vcb, rr->subvol, rr->folder, BTRFS_FT_DIR, NULL, false, NULL, &folder, PagedPool, Irp);
+    ExReleaseResourceLite(&Vcb->fcb_lock);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = remove_dir_item_name(Vcb, rr, Irp);
+
+    if (NT_SUCCESS(Status))
+        Status = delete_item(Vcb, rr->subvol, rr->folder, BTRFS_DIR_INDEX_KEY, rr->index, Irp);
+
+    if (NT_SUCCESS(Status))
+        Status = delete_item(Vcb, rr->subvol, rr->inode, BTRFS_INODE_REF_KEY, rr->folder, Irp);
+
+    if (!NT_SUCCESS(Status)) {
+        free_fcb(folder);
+        return Status;
+    }
+
+    ExAcquireResourceExclusiveLite(&folder->nonpaged->dir_children_lock, true);
+
+    le = folder->dir_children_index.Flink;
+    while (le != &folder->dir_children_index) {
+        dir_child* dc = CONTAINING_RECORD(le, dir_child, list_entry_index);
+
+        if (dc->index == rr->index) {
+            RemoveEntryList(&dc->list_entry_index);
+            remove_dir_child_from_hash_lists(folder, dc);
+            ExFreePool(dc->utf8.Buffer);
+            ExFreePool(dc->name.Buffer);
+            ExFreePool(dc->name_uc.Buffer);
+            ExFreePool(dc);
+            break;
+        }
+
+        le = le->Flink;
+    }
+
+    ExReleaseResourceLite(&folder->nonpaged->dir_children_lock);
+
+    change_folder_size(folder, -(int32_t)rr->name_len);
+    free_fcb(folder);
+
+    return STATUS_SUCCESS;
+}
+
+// Deletes a file that has lost its only name.
+static NTSTATUS replay_deletion(device_extension* Vcb, const replay_removal* rr, PIRP Irp) {
+    NTSTATUS Status;
+    uint64_t end;
+    fcb* fcb;
+
+    ExAcquireResourceExclusiveLite(&Vcb->fcb_lock, true);
+    Status = open_fcb(Vcb, rr->subvol, rr->inode, BTRFS_FT_REG_FILE, NULL, false, NULL, &fcb, PagedPool, Irp);
+    ExReleaseResourceLite(&Vcb->fcb_lock);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    end = fcb_extents_end(fcb);
+    if (end > 0)
+        Status = excise_extents(Vcb, fcb, 0, end, Irp, NULL);
+
+    if (NT_SUCCESS(Status)) {
+        fcb->inode_item.nlink = 0;
+        fcb->deleted = true;
+        mark_fcb_dirty(fcb);
+    }
+
+    ExReleaseResourceLite(fcb->Header.Resource);
+    free_fcb(fcb);
+
+    return Status;
+}
+
+// Deletes the files that have lost their name and don't have a new one. This has to come last, as new files
+// can share extents with them.
+static NTSTATUS replay_deletions(device_extension* Vcb, const replay* rp, PIRP Irp) {
+    LIST_ENTRY* le;
+
+    le = rp->removals.Flink;
+    while (le != &rp->removals) {
+        const replay_removal* rr = CONTAINING_RECORD(le, replay_removal, list_entry);
+        bool renamed = false;
+        LIST_ENTRY* le2;
+
+        le2 = rp->items.Flink;
+        while (le2 != &rp->items && !renamed) {
+            const replay_item* ri = CONTAINING_RECORD(le2, replay_item, list_entry);
+
+            renamed = ri->key.type == BTRFS_INODE_ITEM_KEY && ri->key.objectid == rr->inode && ri->subvol == rr->subvol;
+
+            le2 = le2->Flink;
+        }
+
+        if (!renamed) {
+            NTSTATUS Status = replay_deletion(Vcb, rr, Irp);
+
+            if (!NT_SUCCESS(Status)) {
+                ERR("could not delete inode %I64x (%08lx)\n", rr->inode, Status);
+                return Status;
+            }
+        }
+
+        le = le->Flink;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+// Adds a file's name to its directory in the tree.
 static NTSTATUS replay_name_items(device_extension* Vcb, const replay_item* ri, PIRP Irp) {
     const struct btrfs_inode_ref* ref = (const struct btrfs_inode_ref*)ri->data;
     struct btrfs_key key;
@@ -2342,13 +2911,7 @@ static NTSTATUS replay_name(device_extension* Vcb, const replay_item* ri, PIRP I
     InsertHeadList(place, &dc->list_entry_index);
     ExReleaseResourceLite(&folder->nonpaged->dir_children_lock);
 
-    ExAcquireResourceExclusiveLite(folder->Header.Resource, true);
-    folder->inode_item.size += (uint64_t)utf8.Length * 2;
-    folder->inode_item.transid = Vcb->superblock.generation;
-    folder->inode_item.sequence++;
-    folder->inode_item_changed = true;
-    mark_fcb_dirty(folder);
-    ExReleaseResourceLite(folder->Header.Resource);
+    change_folder_size(folder, utf8.Length);
 
 end:
     free_fcb(folder);
@@ -2391,6 +2954,32 @@ static NTSTATUS replay_new_file(device_extension* Vcb, replay* rp, replay_item* 
         ERR("could not create new file %I64x (%08lx)\n", inode->key.objectid, Status);
 
     return Status;
+}
+
+// Gives a file that the last commit has its new name. The old one has already been removed.
+static NTSTATUS replay_changed_name(device_extension* Vcb, const replay* rp, const replay_item* inode, PIRP Irp) {
+    LIST_ENTRY* le;
+
+    le = inode->list_entry.Flink;
+    while (le != &rp->items) {
+        const replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
+
+        if (ri->key.type == BTRFS_INODE_ITEM_KEY)
+            break;
+
+        if (ri->new_name) {
+            NTSTATUS Status = insert_copy(Vcb, ri->subvol, ri->key.objectid, ri->key.type, ri->key.offset, ri->data, ri->size, Irp);
+
+            if (NT_SUCCESS(Status))
+                Status = replay_name(Vcb, ri, Irp);
+
+            return Status;
+        }
+
+        le = le->Flink;
+    }
+
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS replay_file(device_extension* Vcb, replay* rp, replay_item* inode, PIRP Irp) {
@@ -2484,6 +3073,7 @@ void replay_log(device_extension* Vcb, PIRP Irp) {
     NTSTATUS Status;
 
     InitializeListHead(&rp.items);
+    InitializeListHead(&rp.removals);
     InitializeListHead(&rp.csums);
     InitializeListHead(&rp.blocks);
     InitializeListHead(&rp.extents);
@@ -2499,6 +3089,18 @@ void replay_log(device_extension* Vcb, PIRP Irp) {
     if (NT_SUCCESS(Status)) {
         LIST_ENTRY* le;
 
+        // remove the old names first, as other files might have them now
+        le = rp.removals.Flink;
+        while (le != &rp.removals && NT_SUCCESS(Status)) {
+            const replay_removal* rr = CONTAINING_RECORD(le, replay_removal, list_entry);
+
+            Status = replay_removed_name(Vcb, rr, Irp);
+            if (!NT_SUCCESS(Status))
+                ERR("could not remove the name of inode %I64x (%08lx)\n", rr->inode, Status);
+
+            le = le->Flink;
+        }
+
         le = rp.items.Flink;
         while (le != &rp.items && NT_SUCCESS(Status)) {
             replay_item* ri = CONTAINING_RECORD(le, replay_item, list_entry);
@@ -2508,14 +3110,24 @@ void replay_log(device_extension* Vcb, PIRP Irp) {
                 continue;
             }
 
+            if (is_folder(ri)) { // only its names have changed
+                le = le->Flink;
+                continue;
+            }
+
             if (ri->new_file)
                 Status = replay_new_file(Vcb, &rp, ri, Irp);
+            else
+                Status = replay_changed_name(Vcb, &rp, ri, Irp);
 
             if (NT_SUCCESS(Status))
                 Status = replay_file(Vcb, &rp, ri, Irp);
 
             le = le->Flink;
         }
+
+        if (NT_SUCCESS(Status))
+            Status = replay_deletions(Vcb, &rp, Irp);
 
         if (NT_SUCCESS(Status))
             Status = do_write(Vcb, Irp); // this makes the volume readonly if it fails
@@ -2533,6 +3145,7 @@ void replay_log(device_extension* Vcb, PIRP Irp) {
     free_trees(Vcb);
 
     free_replay_list(&rp.items);
+    free_replay_list(&rp.removals);
     free_replay_list(&rp.csums);
     free_replay_list(&rp.blocks);
     free_replay_list(&rp.extents);
