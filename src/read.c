@@ -2036,8 +2036,9 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         ExFreePool(stripeoff);
     } else if (type == BTRFS_BLOCK_GROUP_DUP) {
         uint64_t orig_ls;
+        bool take_turns = c && !(ci->type & BTRFS_BLOCK_GROUP_DUP); // these copies are on the same disk, which would have to seek
 
-        if (c)
+        if (take_turns)
             orig_ls = i = c->last_stripe;
         else
             orig_ls = i = 0;
@@ -2052,7 +2053,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             }
         }
 
-        if (c)
+        if (take_turns)
             c->last_stripe = (i + 1) % ci->num_stripes;
 
         context.stripes[i].stripestart = addr - offset;
@@ -2948,13 +2949,14 @@ static NTSTATUS __stdcall read_at_once_completion(PDEVICE_OBJECT DeviceObject, P
 // returns -1.
 static int choose_copy(chunk* c) {
     const struct btrfs_chunk* ci = c->chunk_item;
+    uint16_t first = ci->type & BTRFS_BLOCK_GROUP_DUP ? 0 : c->last_stripe; // see read_data
     uint16_t n;
 
     if (ci->type & (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6))
         return -1;
 
     for (n = 0; n < ci->num_stripes; n++) {
-        uint16_t i = (c->last_stripe + n) % ci->num_stripes;
+        uint16_t i = (first + n) % ci->num_stripes;
 
         if (c->devices[i] && c->devices[i]->devobj) {
             c->last_stripe = (i + 1) % ci->num_stripes;
