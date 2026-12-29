@@ -179,6 +179,7 @@ static NTSTATUS snapshot_tree_copy(device_extension* Vcb, uint64_t addr, root* s
     KeInitializeEvent(&wtc.Event, NotificationEvent, false);
     InitializeListHead(&wtc.stripes);
     wtc.stripes_left = 0;
+    wtc.when_done = NULL;
     wtc.parity1 = wtc.parity2 = wtc.scratch = NULL; // free_write_data_stripes frees these if they're not NULL
     wtc.mdl = wtc.parity1_mdl = wtc.parity2_mdl = NULL;
 

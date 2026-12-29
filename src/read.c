@@ -1611,6 +1611,9 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
     bool need_to_wait, straight, again = false;
     uint64_t lockaddr, locklen;
 
+    if (!is_tree)
+        wait_for_side_writes(Vcb, addr, length);
+
     if (Vcb->log_to_phys_loaded) {
         if (!c) {
             c = get_chunk_from_address(Vcb, addr);

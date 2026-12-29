@@ -2768,6 +2768,7 @@ static void init_write_context(write_data_context* wtc) {
     wtc->stripes_left = 0;
     wtc->parity1 = wtc->parity2 = wtc->scratch = NULL;
     wtc->mdl = wtc->parity1_mdl = wtc->parity2_mdl = NULL;
+    wtc->when_done = NULL;
 }
 
 // Sends a write to the devices. If this succeeds, finish_write has to be called.
@@ -2813,7 +2814,8 @@ static NTSTATUS finish_write(device_extension* Vcb, chunk* c, write_data_context
     if (IsListEmpty(&wtc->stripes))
         return STATUS_SUCCESS;
 
-    KeWaitForSingleObject(&wtc->Event, Executive, KernelMode, false, NULL);
+    if (!wtc->when_done) // otherwise it's done already
+        KeWaitForSingleObject(&wtc->Event, Executive, KernelMode, false, NULL);
 
     // If a paging write fails, the cached data is lost. So don't fail it if another copy was written
     // successfully.
@@ -2962,8 +2964,12 @@ static NTSTATUS __stdcall write_data_completion(PDEVICE_OBJECT DeviceObject, PIR
     stripe->iosb = Irp->IoStatus;
     stripe->status = NT_SUCCESS(Irp->IoStatus.Status) ? WriteDataStatus_Success : WriteDataStatus_Error;
 
-    if (InterlockedDecrement(&context->stripes_left) == 0)
-        KeSetEvent(&context->Event, 0, false);
+    if (InterlockedDecrement(&context->stripes_left) == 0) {
+        if (context->when_done)
+            context->when_done(context);
+        else
+            KeSetEvent(&context->Event, 0, false);
+    }
 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -5913,6 +5919,10 @@ void free_copy_buffers(device_extension* Vcb) {
     while ((kept = InterlockedPopEntrySList(&Vcb->copy_buffers))) {
         ExFreePool(kept);
     }
+
+    while ((kept = InterlockedPopEntrySList(&Vcb->kept_side_writes))) {
+        ExFreePool(kept);
+    }
 }
 
 // Programs can change their buffer while it's being written, as can anybody writing to the file through the
@@ -5947,6 +5957,96 @@ static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool
     return data;
 }
 
+static bool may_write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, uint64_t start, ULONG length) {
+    fcb* fcb = FileObject->FsContext;
+    ccb* ccb = FileObject->FsContext2;
+
+    return ccb && ccb->fileref && !fcb->ads && fcb->type == BTRFS_FT_REG_FILE && !(fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE) &&
+           !((start | length) & (Vcb->superblock.sectorsize - 1)) && length <= MAX_EXTENT_SIZE &&
+           !ExIsResourceAcquiredSharedLite(&Vcb->tree_lock) && !ExIsResourceAcquiredSharedLite(fcb->Header.Resource);
+}
+
+// The second half of write_beside: makes the file refer to data that has been written to address. The caller
+// holds tree_lock, and the file's lock exclusively. If this succeeds the checksums belong to the file, and
+// *csum gets set to NULL. Otherwise the caller has to call do_rollback before unlocking the file, but not while
+// the data is still being written.
+static NTSTATUS refer_to_data(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP Irp, uint64_t start, ULONG length, chunk* c, uint64_t address,
+                              void** csum, LIST_ENTRY* rollback) {
+    fcb* fcb = FileObject->FsContext;
+    ccb* ccb = FileObject->FsContext2;
+    uint64_t end = start + length;
+    struct btrfs_file_extent_item ed;
+    NTSTATUS Status;
+    PKTHREAD outer_writer;
+    LARGE_INTEGER time;
+    struct btrfs_timespec now;
+
+    // the file might have been truncated, deleted or cached in the meantime
+    if (!goes_elsewhere(FileObject, fcb, start, end) || !*csum != !!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM))
+        return STATUS_NOT_SUPPORTED;
+
+    outer_writer = fcb->plain_writer;
+    fcb->plain_writer = KeGetCurrentThread(); // see write_file2
+    add_log_range(fcb, start, end);
+
+    Status = excise_extents(Vcb, fcb, start, end, Irp, rollback);
+
+    if (NT_SUCCESS(Status)) {
+        RtlZeroMemory(&ed, sizeof(ed));
+        ed.generation = Vcb->superblock.generation;
+        ed.ram_bytes = ed.disk_num_bytes = ed.num_bytes = length;
+        ed.compression = BTRFS_COMPRESS_NONE;
+        ed.type = BTRFS_FILE_EXTENT_REG;
+        ed.disk_bytenr = address;
+
+        Status = add_extent_to_fcb(fcb, start, &ed, sizeof(ed), true, *csum, rollback);
+    }
+
+    if (NT_SUCCESS(Status)) {
+        *csum = NULL; // belongs to the extent now
+        fcb->inode_item.nbytes += length;
+
+        ExAcquireResourceExclusiveLite(&c->changed_extents_lock, true);
+        Status = add_changed_extent_ref(c, address, length, fcb->subvol->id, fcb->inode, start, 1,
+                                        fcb->inode_item.flags & BTRFS_INODE_NODATASUM, rollback);
+        ExReleaseResourceLite(&c->changed_extents_lock);
+    }
+
+    if (NT_SUCCESS(Status)) {
+        note_data_allocation(Vcb, length);
+
+        KeQuerySystemTime(&time);
+        win_time_to_unix(time, &now);
+
+        fcb->inode_item.transid = Vcb->superblock.generation;
+        fcb->inode_item.sequence++;
+
+        if (!ccb->user_set_change_time)
+            fcb->inode_item.ctime = now;
+
+        if (!ccb->user_set_write_time) {
+            fcb->inode_item.mtime = now;
+            queue_notification_fcb(ccb->fileref, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
+        }
+
+        fcb->subvol->root_item.ctransid = Vcb->superblock.generation;
+        fcb->subvol->root_item.ctime = now;
+
+        Irp->IoStatus.Information = length;
+    } else {
+        ERR("could not update file to refer to its new data (%08lx)\n", Status);
+        fcb->log_full = true;
+    }
+
+    fcb->extents_changed = true;
+    fcb->inode_item_changed = true;
+    mark_fcb_dirty(fcb);
+
+    fcb->plain_writer = outer_writer;
+
+    return Status;
+}
+
 // Allows databases and virtual machines to have several non-cached writes to a file in progress. The data
 // gets newly allocated space, so it can be written without locking the file. We then lock it only to change
 // its extents. Until then readers see the old data. tree_lock is held throughout, so that a commit includes
@@ -5956,28 +6056,21 @@ static uint8_t* copy_changing_data(fcb* fcb, const void* buf, ULONG length, bool
 static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP Irp, uint64_t start, ULONG length, void* buf,
                              LIST_ENTRY* rollback) {
     fcb* fcb = FileObject->FsContext;
-    ccb* ccb = FileObject->FsContext2;
-    uint64_t end = start + length, address;
-    struct btrfs_file_extent_item ed;
+    uint64_t address;
     NTSTATUS Status;
     void* csum = NULL;
     uint8_t* copy;
     chunk* c;
-    PKTHREAD outer_writer;
-    LARGE_INTEGER time;
-    struct btrfs_timespec now;
     bool possible;
 
-    if (!ccb || !ccb->fileref || fcb->ads || fcb->type != BTRFS_FT_REG_FILE || fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ||
-        (start | length) & (Vcb->superblock.sectorsize - 1) || length > MAX_EXTENT_SIZE || !Irp->MdlAddress ||
-        !(Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL)) ||
-        ExIsResourceAcquiredSharedLite(&Vcb->tree_lock) || ExIsResourceAcquiredSharedLite(fcb->Header.Resource))
+    if (!may_write_beside(Vcb, FileObject, start, length) || !Irp->MdlAddress ||
+        !(Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL)))
         return STATUS_NOT_SUPPORTED;
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
-    possible = !Vcb->readonly && !Vcb->removing && goes_elsewhere(FileObject, fcb, start, end);
+    possible = !Vcb->readonly && !Vcb->removing && goes_elsewhere(FileObject, fcb, start, start + length);
     ExReleaseResourceLite(fcb->Header.Resource);
 
     c = possible ? take_data_space(Vcb, length, &address, rollback) : NULL;
@@ -6011,87 +6104,14 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
     }
 
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
-
-    // the file might have been truncated, deleted or cached in the meantime
-    if (!goes_elsewhere(FileObject, fcb, start, end) || !csum != !!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
-        ExReleaseResourceLite(fcb->Header.Resource);
-        Status = STATUS_NOT_SUPPORTED;
-        goto fail;
-    }
-
-    outer_writer = fcb->plain_writer;
-    fcb->plain_writer = KeGetCurrentThread(); // see write_file2
-    add_log_range(fcb, start, end);
-
-    Status = excise_extents(Vcb, fcb, start, end, Irp, rollback);
-
-    if (NT_SUCCESS(Status)) {
-        RtlZeroMemory(&ed, sizeof(ed));
-        ed.generation = Vcb->superblock.generation;
-        ed.ram_bytes = ed.disk_num_bytes = ed.num_bytes = length;
-        ed.compression = BTRFS_COMPRESS_NONE;
-        ed.type = BTRFS_FILE_EXTENT_REG;
-        ed.disk_bytenr = address;
-
-        Status = add_extent_to_fcb(fcb, start, &ed, sizeof(ed), true, csum, rollback);
-    }
-
-    if (NT_SUCCESS(Status)) {
-        csum = NULL; // belongs to the extent now
-        fcb->inode_item.nbytes += length;
-
-        ExAcquireResourceExclusiveLite(&c->changed_extents_lock, true);
-        Status = add_changed_extent_ref(c, address, length, fcb->subvol->id, fcb->inode, start, 1,
-                                        fcb->inode_item.flags & BTRFS_INODE_NODATASUM, rollback);
-        ExReleaseResourceLite(&c->changed_extents_lock);
-    }
-
-    if (NT_SUCCESS(Status)) {
-        note_data_allocation(Vcb, length);
-
-        KeQuerySystemTime(&time);
-        win_time_to_unix(time, &now);
-
-        fcb->inode_item.transid = Vcb->superblock.generation;
-        fcb->inode_item.sequence++;
-
-        if (!ccb->user_set_change_time)
-            fcb->inode_item.ctime = now;
-
-        if (!ccb->user_set_write_time) {
-            fcb->inode_item.mtime = now;
-            queue_notification_fcb(ccb->fileref, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
-        }
-
-        fcb->subvol->root_item.ctransid = Vcb->superblock.generation;
-        fcb->subvol->root_item.ctime = now;
-
-        Irp->IoStatus.Information = length;
-    } else {
-        ERR("could not update file to refer to its new data (%08lx)\n", Status);
+    Status = refer_to_data(Vcb, FileObject, Irp, start, length, c, address, &csum, rollback);
+    if (!NT_SUCCESS(Status))
         do_rollback(Vcb, rollback);
-        fcb->log_full = true;
-    }
-
-    fcb->extents_changed = true;
-    fcb->inode_item_changed = true;
-    mark_fcb_dirty(fcb);
-
-    fcb->plain_writer = outer_writer;
-
     ExReleaseResourceLite(fcb->Header.Resource);
-    ExReleaseResourceLite(&Vcb->tree_lock);
-
-    if (csum)
-        ExFreePool(csum);
-
-    if (copy)
-        free_copy_buffer(Vcb, copy, length);
-
-    return Status;
 
 fail:
-    do_rollback(Vcb, rollback);
+    if (!NT_SUCCESS(Status))
+        do_rollback(Vcb, rollback);
     ExReleaseResourceLite(&Vcb->tree_lock);
 
     if (csum)
@@ -6819,6 +6839,28 @@ end:
     return Status;
 }
 
+static void count_write(device_extension* Vcb, PIRP Irp) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    fcb* fcb = IrpSp->FileObject ? IrpSp->FileObject->FsContext : NULL;
+
+    if (Irp->Flags & IRP_NOCACHE && fcb && fcb != Vcb->volume_fcb)
+        count_disk_io(Vcb, true, IrpSp->Parameters.Write.Length);
+
+    if (diskacc && Irp->Flags & IRP_NOCACHE) {
+        PETHREAD thread = NULL;
+
+        if (Irp->Tail.Overlay.Thread && !IoIsSystemThread(Irp->Tail.Overlay.Thread))
+            thread = Irp->Tail.Overlay.Thread;
+        else if (!IoIsSystemThread(PsGetCurrentThread()))
+            thread = PsGetCurrentThread();
+        else if (IoIsSystemThread(PsGetCurrentThread()) && IoGetTopLevelIrp() == Irp)
+            thread = PsGetCurrentThread();
+
+        if (thread)
+            fPsUpdateDiskCounters(PsGetThreadProcess(thread), 0, IrpSp->Parameters.Write.Length, 0, 1, 0);
+    }
+}
+
 __attribute__((nonnull(1,2)))
 static NTSTATUS write_file_once(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_write) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -6867,24 +6909,7 @@ static NTSTATUS write_file_once(device_extension* Vcb, PIRP Irp, bool wait, bool
         goto exit;
     }
 
-    if (NT_SUCCESS(Status)) {
-        if (Irp->Flags & IRP_NOCACHE && fcb && fcb != Vcb->volume_fcb)
-            count_disk_io(Vcb, true, IrpSp->Parameters.Write.Length);
-
-        if (diskacc && Status != STATUS_PENDING && Irp->Flags & IRP_NOCACHE) {
-            PETHREAD thread = NULL;
-
-            if (Irp->Tail.Overlay.Thread && !IoIsSystemThread(Irp->Tail.Overlay.Thread))
-                thread = Irp->Tail.Overlay.Thread;
-            else if (!IoIsSystemThread(PsGetCurrentThread()))
-                thread = PsGetCurrentThread();
-            else if (IoIsSystemThread(PsGetCurrentThread()) && IoGetTopLevelIrp() == Irp)
-                thread = PsGetCurrentThread();
-
-            if (thread)
-                fPsUpdateDiskCounters(PsGetThreadProcess(thread), 0, IrpSp->Parameters.Write.Length, 0, 1, 0);
-        }
-    }
+    count_write(Vcb, Irp);
 
 exit:
     if (NT_SUCCESS(Status))
@@ -6925,6 +6950,303 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
         Status = commit_for_flush(Vcb, IrpSp->FileObject->FsContext, Flush_File, Irp);
 
     return Status;
+}
+
+// Small non-cached writes that the caller doesn't wait for. A worker thread takes longer than a fast disk to
+// write 4 KB, so we do without one. As in write_beside the data gets newly allocated space. But we change the
+// file's extents while the data is still on its way, so that the request can be completed as soon as the disk
+// is done.
+//
+// In the meantime nobody can use the data's address:
+//
+// - tree_lock is still held, by the side_write rather than by the caller's thread. So a commit, or anything
+//   else which needs it exclusively, waits until all of these writes are done.
+// - read_data calls wait_for_side_writes.
+//
+// If the disk can't write the data then the file's old data is lost, as if it had been overwritten in place.
+// The write returns an error, and so does reading it, because of the checksum.
+
+#define MAX_SIDE_WRITE 0x10000 // 64 KB
+#define MAX_KEPT_SIDE_WRITES 64
+
+typedef struct {
+    SLIST_ENTRY kept; // has to be first
+    write_data_context wtc;
+    LIST_ENTRY list_entry;
+    device_extension* Vcb;
+    PIRP Irp;
+    chunk* c;
+    uint64_t address;
+    ULONG length;
+    uint8_t* copy; // small_copy if it fits
+    WORK_QUEUE_ITEM item;
+    uint8_t small_copy[0x1000];
+} side_write;
+
+#define side_write_owner(sw) ((ULONG_PTR)(sw) | 3) // the lowest bits tell it from a thread
+
+// These get allocated on one processor and freed on another, which the pool is slow at. So we keep them until
+// the flush thread next runs.
+static side_write* new_side_write(device_extension* Vcb, ULONG length) {
+    side_write* sw = (side_write*)InterlockedPopEntrySList(&Vcb->kept_side_writes);
+
+    if (!sw)
+        sw = ExAllocatePoolWithTag(NonPagedPool, sizeof(side_write), ALLOC_TAG);
+
+    if (!sw)
+        return NULL;
+
+    sw->Vcb = Vcb;
+    sw->length = length;
+    sw->copy = length <= sizeof(sw->small_copy) ? sw->small_copy : take_copy_buffer(Vcb, length);
+
+    if (!sw->copy) {
+        ExFreePool(sw);
+        return NULL;
+    }
+
+    return sw;
+}
+
+static void free_side_write(side_write* sw) {
+    device_extension* Vcb = sw->Vcb;
+
+    if (sw->copy != sw->small_copy)
+        free_copy_buffer(Vcb, sw->copy, sw->length);
+
+    if (QueryDepthSList(&Vcb->kept_side_writes) < MAX_KEPT_SIDE_WRITES)
+        InterlockedPushEntrySList(&Vcb->kept_side_writes, &sw->kept);
+    else
+        ExFreePool(sw);
+}
+
+void init_side_writes(device_extension* Vcb) {
+    InitializeSListHead(&Vcb->kept_side_writes);
+    InitializeListHead(&Vcb->side_writes);
+    KeInitializeSpinLock(&Vcb->side_writes_lock);
+    KeInitializeEvent(&Vcb->side_write_done, NotificationEvent, false);
+}
+
+// Waits until none of this data is still being written.
+void wait_for_side_writes(device_extension* Vcb, uint64_t address, uint64_t length) {
+    while (!IsListEmpty(&Vcb->side_writes)) {
+        LIST_ENTRY* le;
+        KIRQL irql;
+        bool found = false;
+
+        KeAcquireSpinLock(&Vcb->side_writes_lock, &irql);
+
+        le = Vcb->side_writes.Flink;
+        while (le != &Vcb->side_writes && !found) {
+            side_write* sw = CONTAINING_RECORD(le, side_write, list_entry);
+
+            found = sw->address < address + length && address < sw->address + sw->length;
+
+            le = le->Flink;
+        }
+
+        if (found)
+            KeClearEvent(&Vcb->side_write_done);
+
+        KeReleaseSpinLock(&Vcb->side_writes_lock, irql);
+
+        if (!found)
+            break;
+
+        KeWaitForSingleObject(&Vcb->side_write_done, Executive, KernelMode, false, NULL);
+    }
+}
+
+static void forget_side_write(side_write* sw) {
+    device_extension* Vcb = sw->Vcb;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Vcb->side_writes_lock, &irql);
+    RemoveEntryList(&sw->list_entry);
+    KeSetEvent(&Vcb->side_write_done, 0, false);
+    KeReleaseSpinLock(&Vcb->side_writes_lock, irql);
+}
+
+// Called at up to DISPATCH_LEVEL, with the stripes already freed.
+static void complete_side_write(side_write* sw, NTSTATUS Status) {
+    device_extension* Vcb = sw->Vcb;
+    PIRP Irp = sw->Irp;
+
+    forget_side_write(sw);
+    ExReleaseResourceForThreadLite(&Vcb->tree_lock, side_write_owner(sw));
+
+    free_side_write(sw);
+
+    Irp->IoStatus.Information = NT_SUCCESS(Status) ? IoGetCurrentIrpStackLocation(Irp)->Parameters.Write.Length : 0;
+    Irp->IoStatus.Status = Status;
+
+    IoCompleteRequest(Irp, IO_DISK_INCREMENT); // the volume can go away after this
+}
+
+_Function_class_(WORKER_THREAD_ROUTINE)
+static void __stdcall side_write_failed(void* context) {
+    side_write* sw = context;
+    NTSTATUS Status;
+
+    FsRtlEnterFileSystem();
+
+    Status = finish_write(sw->Vcb, sw->c, &sw->wtc);
+
+    if (!NT_SUCCESS(Status))
+        ERR("writing %x bytes to %I64x failed with %08lx\n", sw->length, sw->address, Status);
+
+    complete_side_write(sw, Status);
+
+    FsRtlExitFileSystem();
+}
+
+static void side_write_done(write_data_context* wtc) {
+    side_write* sw = CONTAINING_RECORD(wtc, side_write, wtc);
+    LIST_ENTRY* le;
+
+    le = wtc->stripes.Flink;
+    while (le != &wtc->stripes) {
+        // the errors get counted, which can't be done here
+        if (CONTAINING_RECORD(le, write_data_stripe, list_entry)->status != WriteDataStatus_Success) {
+            // threads of the other queue might be waiting for this in read_data
+            ExInitializeWorkItem(&sw->item, side_write_failed, sw);
+            ExQueueWorkItem(&sw->item, CriticalWorkQueue);
+            return;
+        }
+
+        le = le->Flink;
+    }
+
+    free_write_data_stripes(wtc);
+    complete_side_write(sw, STATUS_SUCCESS);
+}
+
+// Returns false if nothing has changed, and the request has to be done by a worker thread. This includes all
+// cases where we'd have to wait for a lock. Otherwise the request is pending, and might already have been completed.
+static bool start_side_write(device_extension* Vcb, PIRP Irp) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    fcb* fcb = FileObject->FsContext;
+    uint64_t start = IrpSp->Parameters.Write.ByteOffset.QuadPart;
+    ULONG length = IrpSp->Parameters.Write.Length;
+    side_write* sw;
+    void *buf, *csum = NULL;
+    LIST_ENTRY rollback;
+    NTSTATUS Status;
+    KIRQL irql;
+
+    if (!(Irp->Flags & IRP_NOCACHE) || Irp->Flags & IRP_PAGING_IO || FileObject->Flags & FO_WRITE_THROUGH || !Irp->MdlAddress ||
+        !(Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL)) || length == 0 ||
+        length > MAX_SIDE_WRITE || IrpSp->Parameters.Write.ByteOffset.QuadPart < 0 || IoGetTopLevelIrp() != Irp ||
+        !may_write_beside(Vcb, FileObject, start, length) || !FsRtlCheckLockForWriteAccess(&fcb->lock, Irp))
+        return false;
+
+    buf = map_user_buffer(Irp, NormalPagePriority);
+    if (!buf)
+        return false;
+
+    sw = new_side_write(Vcb, length);
+    if (!sw)
+        return false;
+
+    sw->Irp = Irp;
+    InitializeListHead(&rollback);
+
+    if (!NT_SUCCESS(reserve_data_space(fcb, start, start + length, true)))
+        goto fail;
+
+    if (!ExAcquireResourceSharedLite(&Vcb->tree_lock, false))
+        goto fail2;
+
+    if (!ExAcquireResourceExclusiveLite(fcb->Header.Resource, false))
+        goto fail3;
+
+    if (Vcb->readonly || Vcb->removing || !goes_elsewhere(FileObject, fcb, start, start + length))
+        goto fail4;
+
+    sw->c = take_data_space(Vcb, length, &sw->address, &rollback);
+
+    // a write to these has to lock and read the rest of the stripe first
+    if (!sw->c || sw->c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6))
+        goto fail4;
+
+    RtlCopyMemory(sw->copy, buf, length);
+
+    if (!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
+        ULONG sectors = length >> Vcb->sector_shift;
+
+        csum = ExAllocatePoolWithTag(PagedPool, sectors * Vcb->csum_size, ALLOC_TAG);
+        if (!csum)
+            goto fail4;
+
+        do_calc_job(Vcb, sw->copy, sectors, csum);
+    }
+
+    init_write_context(&sw->wtc);
+    sw->wtc.when_done = side_write_done;
+    sw->wtc.stripes_left = 1; // so that it isn't done before we are
+
+    KeAcquireSpinLock(&Vcb->side_writes_lock, &irql);
+    InsertTailList(&Vcb->side_writes, &sw->list_entry);
+    KeReleaseSpinLock(&Vcb->side_writes_lock, irql);
+
+    Status = start_write(Vcb, sw->address, sw->copy, length, &sw->wtc, NULL, sw->c, false, 0, NormalPagePriority);
+    if (!NT_SUCCESS(Status)) {
+        forget_side_write(sw);
+        goto fail4;
+    }
+
+    Status = refer_to_data(Vcb, FileObject, Irp, start, length, sw->c, sw->address, &csum, &rollback);
+
+    if (!NT_SUCCESS(Status)) {
+        sw->wtc.when_done = NULL; // nobody looks at this until stripes_left is 0
+
+        if (InterlockedDecrement(&sw->wtc.stripes_left) == 0)
+            KeSetEvent(&sw->wtc.Event, 0, false);
+
+        finish_write(Vcb, sw->c, &sw->wtc);
+        forget_side_write(sw);
+        goto fail4;
+    }
+
+    clear_rollback(&rollback);
+    release_data_space2(fcb, start, start + length, true);
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    count_write(Vcb, Irp);
+
+    if (Vcb->quick_removal)
+        commit_soon(Vcb, false);
+
+    IoMarkIrpPending(Irp);
+    ExSetResourceOwnerPointer(&Vcb->tree_lock, (void*)side_write_owner(sw));
+
+    // It can complete as of here, and then we can't touch the file or the volume any more.
+    if (InterlockedDecrement(&sw->wtc.stripes_left) == 0) {
+        KeRaiseIrql(DISPATCH_LEVEL, &irql);
+        side_write_done(&sw->wtc);
+        KeLowerIrql(irql);
+    }
+
+    return true;
+
+fail4:
+    do_rollback(Vcb, &rollback);
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+fail3:
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+fail2:
+    release_data_space2(fcb, start, start + length, false);
+
+fail:
+    if (csum)
+        ExFreePool(csum);
+
+    free_side_write(sw);
+
+    return false;
 }
 
 _Dispatch_type_(IRP_MJ_WRITE)
@@ -7043,6 +7365,11 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
             // deadlocks in CcCopyWrite.
             if (Irp->Flags & IRP_PAGING_IO)
                 wait = true;
+
+            if (NT_SUCCESS(Status) && !wait && start_side_write(Vcb, Irp)) {
+                Status = STATUS_PENDING;
+                goto exit;
+            }
 
             if (NT_SUCCESS(Status))
                 Status = write_file(Vcb, Irp, wait, false);

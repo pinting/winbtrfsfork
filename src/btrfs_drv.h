@@ -882,6 +882,10 @@ typedef struct _device_extension {
     PNOTIFY_SYNC NotifySync;
     LIST_ENTRY DirNotifyList;
     SLIST_HEADER copy_buffers; // see copy_changing_data
+    LIST_ENTRY side_writes; // see start_side_write
+    KSPIN_LOCK side_writes_lock;
+    KEVENT side_write_done;
+    SLIST_HEADER kept_side_writes;
     bool need_write;
     bool stats_changed;
     uint64_t data_flags;
@@ -1088,6 +1092,7 @@ typedef struct _write_data_context {
     bool need_wait;
     uint8_t *parity1, *parity2, *scratch;
     PMDL mdl, parity1_mdl, parity2_mdl;
+    void (*when_done)(struct _write_data_context* wtc); // called instead of setting Event, at up to DISPATCH_LEVEL
 } write_data_context;
 
 // Parts of a single write to a file, see write_part.
@@ -1587,6 +1592,8 @@ extern CACHE_MANAGER_CALLBACKS cache_callbacks;
 
 // in write.c
 NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_write) __attribute__((nonnull(1,2)));
+void init_side_writes(device_extension* Vcb);
+void wait_for_side_writes(device_extension* Vcb, uint64_t address, uint64_t length);
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2,4,5,11)));
 void note_write_time(fcb* fcb, ccb* ccb) __attribute__((nonnull(1)));

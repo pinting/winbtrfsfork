@@ -2530,6 +2530,7 @@ static void init_volume(_Out_ device_extension* Vcb) {
     InitializeListHead(&Vcb->send_ops);
     InitializeListHead(&Vcb->DirNotifyList);
     InitializeSListHead(&Vcb->copy_buffers);
+    init_side_writes(Vcb);
     InitializeListHead(&Vcb->scrub.errors);
 
     ExInitializePagedLookasideList(&Vcb->tree_data_lookaside, NULL, NULL, 0, sizeof(tree_data), ALLOC_TAG, 0);
