@@ -234,39 +234,41 @@ btrfs filesystem usage E:\
 From an elevated prompt:
 
 ```
-mkbtrfs <device> [label] [options]
+mkbtrfs <device> [--label NAME] [options] [--yes]
 ```
 
 | Argument | Meaning |
 |---|---|
-| `<device>` | A drive (`E:`), partition M of disk N (`\Device\HarddiskN\PartitionM`) or a disk without partitions (`\Device\HarddiskN\Partition0`) |
-| `label` | Name of the volume, up to 255 bytes in UTF-8, without `/` and `\`. Put it in quotes if it has spaces |
-| `/csum:NAME` | Checksums: `crc32c` (default), `xxhash`, `sha256` or `blake2` |
-| `/sectorsize:N` | Sector size in bytes (default: 4096) |
-| `/nodesize:N` | Size of the metadata blocks in bytes (default: 16384) |
-| `/blockgrouptree` | Makes large volumes mount faster. Linux needs a kernel from 6.1 on |
-| `/mixed` | Keeps data and metadata together, for very small volumes |
-| `/yes` | Formats without asking first, for scripts |
+| `<device>` | A drive (`E:`), partition M of disk N (`diskNpM`) or a disk without partitions (`diskN`) |
+| `--label NAME` | Name of the volume, up to 255 bytes in UTF-8, without `/` and `\` |
+| `--csum NAME` | Checksums: `crc32c` (default), `xxhash`, `sha256` or `blake2` |
+| `--sectorsize N` | Sector size in bytes (default: 4096) |
+| `--nodesize N` | Size of the metadata blocks in bytes (default: 16384) |
+| `--blockgrouptree` | Makes large volumes mount faster. Linux needs a kernel from 6.1 on |
+| `--mixed` | Keeps data and metadata together, for very small volumes |
+| `--yes` | Formats without asking first, for scripts |
 
 ```
-C:\> mkbtrfs E: Games
-E:, 931.5 GiB, holds the NTFS volume "Old".
+C:\> mkbtrfs disk1p1 --label Games
+disk1p1, 931.5 GiB, holds data that Windows doesn't recognize.
 EVERYTHING ON IT WILL BE LOST. Type yes in uppercase to go on: YES
 Completed successfully.
 ```
 
-* If files on the volume are open, it warns you first. If you go on, the programs lose them.
-* It refuses mounted Btrfs volumes with several devices. Give the others by their drive letter, not by
-  the number of the partition.
+* It refuses the Windows volume, partitions that Windows needs to start, disks that still have
+  partitions, volumes with open files and Btrfs volumes with several devices.
+* Give a Btrfs volume that already has a drive letter by its letter.
 * On an SSD the whole partition is TRIMmed first.
 * For RAID, add devices with `btrfs device add` and run
   `btrfs balance start -dconvert=raid1 -mconvert=raid1 E:\`.
 * In an open LUKS container, give the container's drive letter. `winluks format --fs btrfs`
   [creates both](https://github.com/pinting/winluks#creating-containers) in one go.
 * Windows' own `format E: /fs:btrfs /q` works as well. Explorer's Format menu doesn't offer Btrfs.
+* The options of WinBtrfs such as `/csum:sha256` still work.
 
-`mkbtrfs` without arguments lists the options for turning single features on and off. Exit codes: 0
-success, 1 error or cancelled.
+`mkbtrfs` without arguments lists the options for turning single features on and off.
+
+Exit codes: 0 success, 1 usage, 2 nothing was changed, 5 error.
 
 ## Troubleshooting
 

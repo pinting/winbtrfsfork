@@ -26,15 +26,17 @@
 #include <stdbool.h>
 #include <stringapiset.h>
 #include <wincon.h>
+#include <shellapi.h>
 #include "resource.h"
+#include "device.h"
 #include "../btrfs.h"
 
 #define UBTRFS_DLL L"ubtrfs.dll"
 
-#ifndef FSCTL_LOCK_VOLUME
-#define FSCTL_LOCK_VOLUME               CTL_CODE(FILE_DEVICE_FILE_SYSTEM,  6, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define FSCTL_UNLOCK_VOLUME             CTL_CODE(FILE_DEVICE_FILE_SYSTEM,  7, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#endif
+// exit codes, the same as those of mkext4
+#define EXIT_USAGE      1
+#define EXIT_UNCHANGED  2
+#define EXIT_ERROR      5
 
 // These are undocumented, and what comes from format.exe
 typedef struct {
@@ -66,6 +68,18 @@ typedef void (__stdcall* pSetSizes)(ULONG sector, ULONG node);
 typedef void (__stdcall* pSetIncompatFlags)(uint64_t incompat_flags);
 typedef void (__stdcall* pSetCompatROFlags)(uint64_t compat_ro_flags);
 typedef void (__stdcall* pSetCsumType)(uint16_t csum_type);
+typedef void (__stdcall* pSetKeepOpen)(BOOL keep_open);
+
+typedef struct {
+    const WCHAR* device;
+    const WCHAR* label;
+    ULONG sector_size;
+    ULONG node_size;
+    uint64_t incompat_flags;
+    uint64_t compat_ro_flags;
+    uint16_t csum_type;
+    bool ask;
+} mkbtrfs_options;
 
 static void print_string(FILE* f, int resid, ...) {
     WCHAR s[1024], t[1024 + 1];
@@ -95,77 +109,30 @@ static void print_string(FILE* f, int resid, ...) {
         fwprintf(f, L"%s", t);
 }
 
-// other programs often have something open for a moment, such as virus scanners
-static bool is_in_use(HANDLE h) {
-    DWORD ret;
-
-    for (unsigned int i = 0; i < 10; i++) {
-        if (DeviceIoControl(h, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL)) {
-            DeviceIoControl(h, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL);
-            return false;
-        }
-
-        Sleep(200);
-    }
-
-    return true;
-}
-
-// Shows what is on the device and asks whether to go on. nt_path is \??\X: or \Device\...
-static bool confirm_format(const WCHAR* nt_path) {
-    static const WCHAR dos_prefix[] = L"\\??\\";
-    const size_t dos_len = (sizeof(dos_prefix) / sizeof(WCHAR)) - 1;
-    bool dos = !wcsncmp(nt_path, dos_prefix, dos_len);
-    const WCHAR* name = dos ? nt_path + dos_len : nt_path;
-    WCHAR path[300], fs[MAX_PATH + 1], label[MAX_PATH + 1], answer[16];
-    HANDLE h, in = GetStdHandle(STD_INPUT_HANDLE);
-    GET_LENGTH_INFORMATION gli;
-    DWORD mode, ret;
-    double size;
+// Shows what is on the device and asks whether to go on
+static bool confirm_format(const WCHAR* device, const device_info* info) {
+    WCHAR name[MAX_PATH + 5], answer[16];
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    double size = (double)info->size / (1 << 20);
     const WCHAR* unit = L"MiB";
-    bool in_use;
+    DWORD mode, ret;
 
     if (!GetConsoleMode(in, &mode)) {
-        print_string(stderr, IDS_NOBODY_TO_ASK, name);
+        print_string(stderr, IDS_NOBODY_TO_ASK, device);
         return false;
     }
-
-    wcscpy(path, dos ? L"\\\\.\\" : L"\\\\?\\GLOBALROOT");
-    wcscat(path, name);
-
-    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-
-    if (h == INVALID_HANDLE_VALUE || !DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), &ret, NULL)) {
-        print_string(stderr, IDS_CANT_OPEN, name, GetLastError());
-
-        if (h != INVALID_HANDLE_VALUE)
-            CloseHandle(h);
-
-        return false;
-    }
-
-    size = (double)gli.Length.QuadPart / (1 << 20);
 
     if (size >= 1024) {
         size /= 1024;
         unit = L"GiB";
     }
 
-    in_use = is_in_use(h);
-    CloseHandle(h);
-
-    wcscat(path, L"\\");
-
-    if (!GetVolumeInformationW(path, label, sizeof(label) / sizeof(WCHAR), NULL, NULL, NULL, fs, sizeof(fs) / sizeof(WCHAR)))
-        print_string(stdout, IDS_HOLDS_NOTHING, name, size, unit);
-    else if (label[0] != 0)
-        print_string(stdout, IDS_HOLDS_LABEL, name, size, unit, fs, label);
+    if (info->letter && device[1] != 0 && device[1] != ':')
+        swprintf(name, sizeof(name) / sizeof(WCHAR), L"%ls (%c:)", device, info->letter);
     else
-        print_string(stdout, IDS_HOLDS, name, size, unit, fs);
+        wcscpy(name, device);
 
-    if (in_use)
-        print_string(stdout, IDS_IN_USE);
-
+    print_string(stdout, info->contents, name, size, unit, info->fs, info->label);
     print_string(stdout, IDS_CONFIRM);
     fflush(stdout);
 
@@ -180,209 +147,197 @@ static bool confirm_format(const WCHAR* nt_path) {
     return true;
 }
 
-int main(int argc, char** argv) {
+static bool parse_size(const WCHAR* s, ULONG* num) {
+    WCHAR* end;
+
+    if (*s < '0' || *s > '9')
+        return false;
+
+    *num = wcstoul(s, &end, 10);
+
+    return *end == 0 && *num != 0;
+}
+
+static bool parse_csum(const WCHAR* s, uint16_t* csum_type) {
+    static const struct {
+        const WCHAR* name;
+        uint16_t type;
+    } types[] = {
+        { L"crc32c", BTRFS_CSUM_TYPE_CRC32 },
+        { L"xxhash", BTRFS_CSUM_TYPE_XXHASH },
+        { L"sha256", BTRFS_CSUM_TYPE_SHA256 },
+        { L"blake2", BTRFS_CSUM_TYPE_BLAKE2 },
+    };
+
+    for (unsigned int i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        if (!_wcsicmp(s, types[i].name)) {
+            *csum_type = types[i].type;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Features are turned on by their name, and off by the name with "not" before it
+static bool parse_feature(const WCHAR* s, mkbtrfs_options* mo) {
+    static const struct {
+        const WCHAR* name;
+        uint64_t incompat;
+        uint64_t compat_ro;
+    } features[] = {
+        { L"mixed", BTRFS_FEATURE_INCOMPAT_MIXED_GROUPS, 0 },
+        { L"extiref", BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF, 0 },
+        { L"skinnymetadata", BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA, 0 },
+        { L"noholes", BTRFS_FEATURE_INCOMPAT_NO_HOLES, 0 },
+        { L"freespacetree", 0, BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE },
+        { L"blockgrouptree", 0, BTRFS_FEATURE_COMPAT_RO_BLOCK_GROUP_TREE },
+    };
+
+    for (unsigned int i = 0; i < sizeof(features) / sizeof(features[0]); i++) {
+        if (!_wcsicmp(s, features[i].name)) {
+            mo->incompat_flags |= features[i].incompat;
+            mo->compat_ro_flags |= features[i].compat_ro;
+            return true;
+        } else if (!_wcsnicmp(s, L"not", 3) && !_wcsicmp(s + 3, features[i].name)) {
+            mo->incompat_flags &= ~features[i].incompat;
+            mo->compat_ro_flags &= ~features[i].compat_ro;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool is_label_valid(const WCHAR* label) {
+    return !wcschr(label, '/') && !wcschr(label, '\\') &&
+           WideCharToMultiByte(CP_UTF8, 0, label, -1, NULL, 0, NULL, NULL) <= BTRFS_LABEL_SIZE;
+}
+
+// Returns 0, or the string that says what is wrong. Options are given like --csum sha256. The older forms
+// /csum:sha256 and "mkbtrfs E: label" work as well.
+static int parse_args(int argc, WCHAR** argv, mkbtrfs_options* mo) {
+    for (int i = 1; i < argc; i++) {
+        WCHAR cmd[32];
+        const WCHAR *name, *value = NULL;
+        size_t len;
+        bool slash = argv[i][0] == '/' && argv[i][1] != 0;
+
+        if (!slash && wcsncmp(argv[i], L"--", 2)) {
+            if (!mo->device)
+                mo->device = argv[i];
+            else if (!mo->label)
+                mo->label = argv[i];
+            else
+                return IDS_TOO_MANY_ARGS;
+
+            continue;
+        }
+
+        name = argv[i] + (slash ? 1 : 2);
+        len = slash ? wcscspn(name, L":") : wcslen(name);
+
+        if (len >= sizeof(cmd) / sizeof(WCHAR))
+            return IDS_UNKNOWN_ARG;
+
+        memcpy(cmd, name, len * sizeof(WCHAR));
+        cmd[len] = 0;
+
+        if (!_wcsicmp(cmd, L"yes")) {
+            mo->ask = false;
+            continue;
+        } else if (parse_feature(cmd, mo))
+            continue;
+
+        if (slash)
+            value = name[len] == ':' && name[len + 1] != 0 ? &name[len + 1] : NULL;
+        else if (i + 1 < argc)
+            value = argv[i + 1];
+
+        if (!_wcsicmp(cmd, L"label")) {
+            if (!value || mo->label)
+                return value ? IDS_TOO_MANY_ARGS : IDS_NO_LABEL;
+
+            mo->label = value;
+        } else if (!_wcsicmp(cmd, L"sectorsize")) {
+            if (!value || !parse_size(value, &mo->sector_size))
+                return IDS_NO_SECTOR_SIZE;
+        } else if (!_wcsicmp(cmd, L"nodesize")) {
+            if (!value || !parse_size(value, &mo->node_size))
+                return IDS_NO_NODE_SIZE;
+        } else if (!_wcsicmp(cmd, L"csum")) {
+            if (!value)
+                return IDS_NO_CSUM;
+
+            if (!parse_csum(value, &mo->csum_type))
+                return IDS_INVALID_CSUM_TYPE;
+        } else
+            return IDS_UNKNOWN_ARG;
+
+        if (!slash)
+            i++;
+    }
+
+    if (mo->label && !is_label_valid(mo->label))
+        return IDS_INVALID_LABEL;
+
+    return 0;
+}
+
+static void print_usage(void) {
+    WCHAR* s;
+    int len = LoadStringW(GetModuleHandle(NULL), IDS_USAGE, (WCHAR*)&s, 0);
+
+    if (!len) {
+        fprintf(stderr, "LoadString failed (error %lu)\n", GetLastError());
+        return;
+    }
+
+    fwprintf(stdout, L"%.*s\n", len, s);
+}
+
+int main(void) {
     HMODULE ubtrfs;
-    bool baddrive = false, success;
-    char *ds = NULL, *labels = NULL;
-    WCHAR dsw[10], labelw[255], dsw2[255];
-    UNICODE_STRING drive, label;
+    WCHAR** argv;
+    WCHAR nt_path[MAX_PATH];
+    int argc, reason;
+    DWORD err = 0;
     pFormatEx FormatEx;
     options opts;
     DSTRING labelds, rootds;
-    ULONG sector_size = 0, node_size = 0;
-    int i;
-    bool invalid_args = false, ask = true;
-    uint64_t incompat_flags = BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF | BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA |
-                              BTRFS_FEATURE_INCOMPAT_NO_HOLES;
-    uint64_t compat_ro_flags = BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE;
-    uint16_t csum_type = BTRFS_CSUM_TYPE_CRC32;
+    device_info info;
+    mkbtrfs_options mo;
     pSetIncompatFlags SetIncompatFlags;
     pSetCsumType SetCsumType;
+    pSetKeepOpen SetKeepOpen;
 
-    if (argc >= 2) {
-        for (i = 1; i < argc; i++) {
-            if (argv[i][0] == '/' && argv[i][1] != 0) {
-                char cmd[255], *colon;
+    memset(&mo, 0, sizeof(mo));
+    mo.incompat_flags = BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF | BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA |
+                        BTRFS_FEATURE_INCOMPAT_NO_HOLES;
+    mo.compat_ro_flags = BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE;
+    mo.csum_type = BTRFS_CSUM_TYPE_CRC32;
+    mo.ask = true;
 
-                colon = strstr(argv[i], ":");
+    // the arguments of main lose the characters that aren't in the code page
+    argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv)
+        return EXIT_ERROR;
 
-                if (colon) {
-                    memcpy(cmd, argv[i] + 1, colon - argv[i] - 1);
-                    cmd[colon - argv[i] - 1] = 0;
-                } else
-                    strcpy(cmd, argv[i] + 1);
+    reason = parse_args(argc, argv, &mo);
 
-                if (!_stricmp(cmd, "yes"))
-                    ask = false;
-                else if (!_stricmp(cmd, "sectorsize")) {
-                    if (!colon || colon[1] == 0) {
-                        print_string(stdout, IDS_NO_SECTOR_SIZE);
-                        invalid_args = true;
-                        break;
-                    } else
-                        sector_size = atoi(&colon[1]);
-                } else if (!_stricmp(cmd, "nodesize")) {
-                    if (!colon || colon[1] == 0) {
-                        print_string(stdout, IDS_NO_NODE_SIZE);
-                        invalid_args = true;
-                        break;
-                    } else
-                        node_size = atoi(&colon[1]);
-                } else if (!_stricmp(cmd, "csum")) {
-                    char* v;
-
-                    if (!colon || colon[1] == 0) {
-                        print_string(stdout, IDS_NO_CSUM);
-                        invalid_args = true;
-                        break;
-                    }
-
-                    v = &colon[1];
-
-                    if (!_stricmp(v, "crc32c"))
-                        csum_type = BTRFS_CSUM_TYPE_CRC32;
-                    else if (!_stricmp(v, "xxhash"))
-                        csum_type = BTRFS_CSUM_TYPE_XXHASH;
-                    else if (!_stricmp(v, "sha256"))
-                        csum_type = BTRFS_CSUM_TYPE_SHA256;
-                    else if (!_stricmp(v, "blake2"))
-                        csum_type = BTRFS_CSUM_TYPE_BLAKE2;
-                    else {
-                        print_string(stdout, IDS_INVALID_CSUM_TYPE);
-                        invalid_args = true;
-                        break;
-                    }
-                } else if (!_stricmp(cmd, "mixed"))
-                    incompat_flags |= BTRFS_FEATURE_INCOMPAT_MIXED_GROUPS;
-                else if (!_stricmp(cmd, "notmixed"))
-                    incompat_flags &= ~BTRFS_FEATURE_INCOMPAT_MIXED_GROUPS;
-                else if (!_stricmp(cmd, "extiref"))
-                    incompat_flags |= BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF;
-                else if (!_stricmp(cmd, "notextiref"))
-                    incompat_flags &= ~BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF;
-                else if (!_stricmp(cmd, "skinnymetadata"))
-                    incompat_flags |= BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA;
-                else if (!_stricmp(cmd, "notskinnymetadata"))
-                    incompat_flags &= ~BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA;
-                else if (!_stricmp(cmd, "noholes"))
-                    incompat_flags |= BTRFS_FEATURE_INCOMPAT_NO_HOLES;
-                else if (!_stricmp(cmd, "notnoholes"))
-                    incompat_flags &= ~BTRFS_FEATURE_INCOMPAT_NO_HOLES;
-                else if (!_stricmp(cmd, "freespacetree"))
-                    compat_ro_flags |= BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE;
-                else if (!_stricmp(cmd, "notfreespacetree"))
-                    compat_ro_flags &= ~BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE;
-                else if (!_stricmp(cmd, "blockgrouptree"))
-                    compat_ro_flags |= BTRFS_FEATURE_COMPAT_RO_BLOCK_GROUP_TREE;
-                else if (!_stricmp(cmd, "notblockgrouptree"))
-                    compat_ro_flags &= ~BTRFS_FEATURE_COMPAT_RO_BLOCK_GROUP_TREE;
-                else {
-                    print_string(stdout, IDS_UNKNOWN_ARG);
-                    invalid_args = true;
-                    break;
-                }
-            } else {
-                if (!ds)
-                    ds = argv[i];
-                else if (!labels)
-                    labels = argv[i];
-                else {
-                    print_string(stdout, IDS_TOO_MANY_ARGS);
-                    invalid_args = true;
-                    break;
-                }
-            }
-        }
-    } else
-        invalid_args = true;
-
-    if (!ds)
-        invalid_args = true;
-
-    if (invalid_args) {
-        char* c = argv[0] + strlen(argv[0]) - 1;
-        char* fn = NULL;
-        WCHAR fnw[MAX_PATH], *s;
-        int ret;
-
-        while (c > argv[0]) {
-            if (*c == '/' || *c == '\\') {
-                fn = c + 1;
-                break;
-            }
-            c--;
-        }
-
-        if (!fn)
-            fn = argv[0];
-
-        if (!MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, fn, -1, fnw, sizeof(fnw) / sizeof(WCHAR))) {
-            print_string(stderr, IDS_MULTIBYTE_FAILED, GetLastError());
-            return 1;
-        }
-
-        print_string(stdout, IDS_USAGE, fnw);
-
-        ret = LoadStringW(GetModuleHandle(NULL), IDS_USAGE2, (WCHAR*)&s, 0);
-
-        if (!ret) {
-            fprintf(stderr, "LoadString failed (error %lu)\n", GetLastError());
-            return 1;
-        }
-
-        fwprintf(stdout, L"%.*s\n", ret, s);
-
-        return argc < 2 ? 0 : 1; // nothing was formatted
+    if (reason != 0) {
+        print_string(stderr, reason);
+        return EXIT_USAGE;
     }
 
-    if (ds[0] != '\\') {
-        if ((ds[0] >= 'A' && ds[0] <= 'Z') || (ds[0] >= 'a' && ds[0] <= 'z')) {
-            if (ds[1] == 0 || (ds[1] == ':' && ds[2] == 0) || (ds[1] == ':' && ds[2] == '\\' && ds[3] == 0)) {
-                dsw[0] = '\\';
-                dsw[1] = '?';
-                dsw[2] = '?';
-                dsw[3] = '\\';
-                dsw[4] = ds[0];
-                dsw[5] = ':';
-                dsw[6] = 0;
-
-                drive.Buffer = dsw;
-                drive.Length = drive.MaximumLength = (USHORT)(wcslen(drive.Buffer) * sizeof(WCHAR));
-            } else
-                baddrive = true;
-        } else
-            baddrive = true;
-    } else {
-        if (!MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, ds, -1, dsw2, sizeof(dsw2) / sizeof(WCHAR))) {
-            print_string(stderr, IDS_MULTIBYTE_FAILED, GetLastError());
-            return 1;
-        }
-
-        drive.Buffer = dsw2;
-        drive.Length = drive.MaximumLength = (USHORT)(wcslen(drive.Buffer) * sizeof(WCHAR));
+    if (!mo.device) {
+        print_usage();
+        return EXIT_USAGE;
     }
 
-    if (baddrive) {
-        if (!MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, ds, -1, dsw2, sizeof(dsw2) / sizeof(WCHAR))) {
-            print_string(stderr, IDS_MULTIBYTE_FAILED, GetLastError());
-            return 1;
-        }
-
-        print_string(stderr, IDS_CANT_RECOGNIZE_DRIVE, dsw2);
-        return 1;
-    }
-
-    if (labels) {
-        if (!MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, labels, -1, labelw, sizeof(labelw) / sizeof(WCHAR))) {
-            print_string(stderr, IDS_MULTIBYTE_FAILED, GetLastError());
-            return 1;
-        }
-
-        label.Buffer = labelw;
-        label.Length = label.MaximumLength = (USHORT)(wcslen(labelw) * sizeof(WCHAR));
-    } else {
-        label.Buffer = NULL;
-        label.Length = label.MaximumLength = 0;
+    if (!find_device(mo.device, nt_path)) {
+        print_string(stderr, IDS_CANT_RECOGNIZE_DRIVE, mo.device);
+        return EXIT_USAGE;
     }
 
     ubtrfs = LoadLibraryW(UBTRFS_DLL);
@@ -397,85 +352,108 @@ int main(int argc, char** argv) {
 
     if (!ubtrfs) {
         print_string(stderr, IDS_CANT_LOAD_DLL, UBTRFS_DLL);
-        return 1;
+        return EXIT_ERROR;
     }
 
-    if (node_size != 0 || sector_size != 0) {
+    if (mo.node_size != 0 || mo.sector_size != 0) {
         pSetSizes SetSizes;
 
         SetSizes = (pSetSizes)GetProcAddress(ubtrfs, "SetSizes");
 
         if (!SetSizes) {
-            print_string(stderr, IDS_CANT_FIND_SETSIZES, UBTRFS_DLL);
-            return 1;
+            print_string(stderr, IDS_CANT_FIND_FUNCTION, L"SetSizes", UBTRFS_DLL);
+            return EXIT_ERROR;
         }
 
-        SetSizes(sector_size, node_size);
+        SetSizes(mo.sector_size, mo.node_size);
     }
 
     // From Linux btrfs/disk-io.c: "Artificial requirement for block-group-tree to force
     // newer features (free-space-tree, no-holes) so the test matrix is smaller."
-    if (compat_ro_flags & BTRFS_FEATURE_COMPAT_RO_BLOCK_GROUP_TREE) {
-        compat_ro_flags |= BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE;
-        incompat_flags |= BTRFS_FEATURE_INCOMPAT_NO_HOLES;
+    if (mo.compat_ro_flags & BTRFS_FEATURE_COMPAT_RO_BLOCK_GROUP_TREE) {
+        mo.compat_ro_flags |= BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE;
+        mo.incompat_flags |= BTRFS_FEATURE_INCOMPAT_NO_HOLES;
     }
 
-    if (compat_ro_flags & BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE)
-        compat_ro_flags |= BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE_VALID;
+    if (mo.compat_ro_flags & BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE)
+        mo.compat_ro_flags |= BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE_VALID;
 
     SetIncompatFlags = (pSetIncompatFlags)GetProcAddress(ubtrfs, "SetIncompatFlags");
 
     if (!SetIncompatFlags) {
-        print_string(stderr, IDS_CANT_FIND_FUNCTION, "SetIncompatFlags", UBTRFS_DLL);
-        return 1;
+        print_string(stderr, IDS_CANT_FIND_FUNCTION, L"SetIncompatFlags", UBTRFS_DLL);
+        return EXIT_ERROR;
     }
 
-    SetIncompatFlags(incompat_flags);
+    SetIncompatFlags(mo.incompat_flags);
 
-    if (compat_ro_flags != 0) {
-        pSetCompatROFlags SetCompatROFlags = (pSetIncompatFlags)GetProcAddress(ubtrfs, "SetCompatROFlags");
+    if (mo.compat_ro_flags != 0) {
+        pSetCompatROFlags SetCompatROFlags = (pSetCompatROFlags)GetProcAddress(ubtrfs, "SetCompatROFlags");
 
         if (!SetCompatROFlags) {
-            print_string(stderr, IDS_CANT_FIND_FUNCTION, "SetCompatROFlags", UBTRFS_DLL);
-            return 1;
+            print_string(stderr, IDS_CANT_FIND_FUNCTION, L"SetCompatROFlags", UBTRFS_DLL);
+            return EXIT_ERROR;
         }
 
-        SetCompatROFlags(compat_ro_flags);
+        SetCompatROFlags(mo.compat_ro_flags);
     }
 
     SetCsumType = (pSetCsumType)GetProcAddress(ubtrfs, "SetCsumType");
 
     if (!SetCsumType) {
-        print_string(stderr, IDS_CANT_FIND_FUNCTION, "SetCsumType", UBTRFS_DLL);
-        return 1;
+        print_string(stderr, IDS_CANT_FIND_FUNCTION, L"SetCsumType", UBTRFS_DLL);
+        return EXIT_ERROR;
     }
 
-    SetCsumType(csum_type);
+    SetCsumType(mo.csum_type);
+
+    // or else FormatEx would dismount a volume with open files
+    SetKeepOpen = (pSetKeepOpen)GetProcAddress(ubtrfs, "SetKeepOpen");
+
+    if (!SetKeepOpen) {
+        print_string(stderr, IDS_CANT_FIND_FUNCTION, L"SetKeepOpen", UBTRFS_DLL);
+        return EXIT_ERROR;
+    }
+
+    SetKeepOpen(true);
 
     FormatEx = (pFormatEx)GetProcAddress(ubtrfs, "FormatEx");
 
     if (!FormatEx) {
-        print_string(stderr, IDS_CANT_FIND_FORMATEX, UBTRFS_DLL);
-        return 1;
+        print_string(stderr, IDS_CANT_FIND_FUNCTION, L"FormatEx", UBTRFS_DLL);
+        return EXIT_ERROR;
     }
+
+    reason = check_device(nt_path, &info, &err);
+
+    if (reason != 0) {
+        print_string(stderr, reason, mo.device, err);
+        return EXIT_UNCHANGED;
+    }
+
+    if (mo.ask && !confirm_format(mo.device, &info))
+        return EXIT_UNCHANGED;
 
     memset(&opts, 0, sizeof(options));
 
-    if (label.Length > 0) {
-        labelds.string = label.Buffer;
+    if (mo.label && mo.label[0] != 0) {
+        labelds.string = (WCHAR*)mo.label;
         opts.label = &labelds;
     }
 
-    rootds.string = drive.Buffer;
+    rootds.string = nt_path;
 
-    if (ask && !confirm_format(drive.Buffer))
-        return 1;
+    if (!FormatEx(&rootds, NULL, &opts, 0)) {
+        err = GetLastError();
 
-    success = FormatEx(&rootds, NULL, &opts, 0);
+        // this comes from locking the volume, before anything is written
+        if (err == ERROR_ACCESS_DENIED) {
+            print_string(stderr, IDS_IN_USE, mo.device);
+            return EXIT_UNCHANGED;
+        }
 
-    if (!success) {
-        print_string(stderr, IDS_FORMATEX_ERROR, GetLastError());
-        return 1;
+        print_string(stderr, IDS_FORMATEX_ERROR, err);
+        return EXIT_ERROR;
     }
 
     print_string(stdout, IDS_SUCCESS);

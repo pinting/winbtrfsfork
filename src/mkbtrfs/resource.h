@@ -3,29 +3,35 @@
 // Used by mkbtrfs.rc
 //
 #define IDS_USAGE                       101
-#define IDS_MULTIBYTE_FAILED            102
-#define IDS_CANT_RECOGNIZE_DRIVE        103
-#define IDS_CANT_LOAD_DLL               104
-#define IDS_CANT_FIND_FORMATEX          105
-#define IDS_FORMATEX_ERROR              106
-#define IDS_SUCCESS                     107
-#define IDS_CANT_FIND_SETSIZES          108
-#define IDS_TOO_MANY_ARGS               109
-#define IDS_UNKNOWN_ARG                 110
-#define IDS_NO_SECTOR_SIZE              111
-#define IDS_NO_NODE_SIZE                112
-#define IDS_CANT_FIND_FUNCTION          113
-#define IDS_USAGE2                      114
-#define IDS_NO_CSUM                     115
-#define IDS_INVALID_CSUM_TYPE           116
-#define IDS_CANT_OPEN                   117
-#define IDS_NOBODY_TO_ASK               118
-#define IDS_HOLDS                       119
-#define IDS_HOLDS_LABEL                 120
-#define IDS_HOLDS_NOTHING               121
-#define IDS_IN_USE                      122
-#define IDS_CONFIRM                     123
-#define IDS_NOT_CONFIRMED               124
+#define IDS_CANT_RECOGNIZE_DRIVE        102
+#define IDS_CANT_LOAD_DLL               103
+#define IDS_FORMATEX_ERROR              104
+#define IDS_SUCCESS                     105
+#define IDS_TOO_MANY_ARGS               106
+#define IDS_UNKNOWN_ARG                 107
+#define IDS_NO_SECTOR_SIZE              108
+#define IDS_NO_NODE_SIZE                109
+#define IDS_CANT_FIND_FUNCTION          110
+#define IDS_NO_CSUM                     111
+#define IDS_INVALID_CSUM_TYPE           112
+#define IDS_CANT_OPEN                   113
+#define IDS_NOBODY_TO_ASK               114
+#define IDS_HOLDS                       115
+#define IDS_HOLDS_LABEL                 116
+#define IDS_HOLDS_LUKS                  117
+#define IDS_HOLDS_ZEROS                 118
+#define IDS_HOLDS_DATA                  119
+#define IDS_HOLDS_UNREADABLE            120
+#define IDS_IN_USE                      121
+#define IDS_CONFIRM                     122
+#define IDS_NOT_CONFIRMED               123
+#define IDS_NO_LABEL                    124
+#define IDS_INVALID_LABEL               125
+#define IDS_WINDOWS_VOLUME              126
+#define IDS_RESERVED                    127
+#define IDS_HAS_PARTITIONS              128
+#define IDS_SEVERAL_DEVICES             129
+#define IDS_READ_ONLY                   130
 
 // Next default values for new objects
 //

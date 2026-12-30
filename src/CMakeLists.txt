@@ -344,6 +344,7 @@ set_target_properties(ubtrfs PROPERTIES PREFIX "")
 # mkbtrfs.exe
 
 set(MKBTRFS_SRC_FILES mkbtrfs/mkbtrfs.c
+    mkbtrfs/device.c
     ${CMAKE_CURRENT_BINARY_DIR}/mkbtrfs.rc)
 
 configure_file(mkbtrfs/mkbtrfs.rc.in mkbtrfs.rc)

@@ -157,6 +157,7 @@ typedef struct {
 
 HMODULE module;
 ULONG def_sector_size = 0, def_node_size = 0;
+static bool def_keep_open = false;
 uint64_t def_incompat_flags = BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF | BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA;
 uint64_t def_compat_ro_flags = 0;
 uint16_t def_csum_type = BTRFS_CSUM_TYPE_CRC32;
@@ -1324,7 +1325,8 @@ static NTSTATUS try_lock(HANDLE h, unsigned int tries, DWORD wait) {
 // The volume can only be written to while it's locked, and it can't be locked while programs have files open
 // on it. Many of these, such as virus scanners, will close them in a moment. For the rest we dismount the
 // volume, as its contents are going to be replaced anyway. It then gets mounted again, and we have to open it
-// again. If this fails, *h is either NULL or not locked.
+// again. If this fails, *h is either NULL or not locked. mkbtrfs doesn't want volumes in use to be formatted,
+// so for that we give up instead.
 //
 // Many programs also look at volumes that have just been mounted. Give them time to do so, as dismounting it
 // again straight away would only bring them back.
@@ -1333,8 +1335,8 @@ static NTSTATUS lock_volume(PUNICODE_STRING name, HANDLE* h) {
     IO_STATUS_BLOCK iosb;
     unsigned int i;
 
-    Status = try_lock(*h, 20, 100);
-    if (NT_SUCCESS(Status))
+    Status = try_lock(*h, def_keep_open ? 50 : 20, 100);
+    if (NT_SUCCESS(Status) || def_keep_open)
         return Status;
 
     for (i = 0; i < 20; i++) {
@@ -1613,6 +1615,10 @@ void __stdcall SetSizes(ULONG sector, ULONG node) {
 
     if (node != 0)
         def_node_size = node;
+}
+
+void __stdcall SetKeepOpen(BOOL keep_open) {
+    def_keep_open = keep_open;
 }
 
 void __stdcall SetIncompatFlags(uint64_t incompat_flags) {

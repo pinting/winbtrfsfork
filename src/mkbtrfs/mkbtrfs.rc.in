@@ -90,34 +90,40 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_USAGE               "Usage: %s device [label]\n"
-    IDS_MULTIBYTE_FAILED    "MultiByteToWideChar failed (error %lu)"
-    IDS_CANT_RECOGNIZE_DRIVE "Could not recognize drive %s"
+    IDS_USAGE               "usage: mkbtrfs <device> [--label NAME] [options] [--yes]\n\n<device>              E:, disk1p2 (partition 2 of disk 1), disk1 (a disk without\n                      partitions) or a device path (\\Device\\...)\n--label NAME          Name of the volume, up to 255 bytes in UTF-8.\n--yes                 Formats without asking first.\n--csum NAME           Checksums: crc32c (default), xxhash, sha256 or blake2.\n--sectorsize N        Sector size, a multiple of the one of the disk. The default\n                      of 4096 should be used unless you have a good reason.\n--nodesize N          Size of the metadata blocks: the sector size or a power of\n                      two multiple of it. The default is 16384.\n--mixed               Keeps data and metadata in the same chunks, which is only\n                      useful for very small volumes. Off by default.\n--extiref             Allows more hard links to a file. On by default.\n--skinnymetadata      Stores references to metadata in less space. On by default.\n--noholes             Doesn't store the holes of sparse files. On by default.\n--freespacetree       Keeps the free space in a tree, for Linux 4.5 and later. On\n                      by default.\n--blockgrouptree      Makes large volumes mount faster, for Linux 6.1 and later.\n                      Off by default, needs --noholes and --freespacetree.\n\n""not"" before a name turns that feature off, for instance --notextiref.\nexit codes: 0 ok, 1 usage, 2 nothing was changed, 5 error"
+    IDS_CANT_RECOGNIZE_DRIVE "Could not recognize the device %s."
     IDS_CANT_LOAD_DLL       "Unable to load %s"
-    IDS_CANT_FIND_FORMATEX  "Could not load function FormatEx in %s"
     IDS_FORMATEX_ERROR      "FormatEx failed (error %lu)"
     IDS_SUCCESS             "Completed successfully."
-    IDS_CANT_FIND_SETSIZES  "Could not load function SetSizes in %s"
     IDS_TOO_MANY_ARGS       "Too many arguments."
     IDS_UNKNOWN_ARG         "Unknown argument."
-    IDS_NO_SECTOR_SIZE      "No sector size specified."
+    IDS_NO_SECTOR_SIZE      "No valid sector size specified."
 END
 
 STRINGTABLE
 BEGIN
-    IDS_NO_NODE_SIZE        "No node size specified."
+    IDS_NO_NODE_SIZE        "No valid node size specified."
     IDS_CANT_FIND_FUNCTION  "Could not load function %s in %s"
-    IDS_USAGE2              "The device parameter can either be a drive letter, e.g. D:, or a device path,\nsuch as \\Device\\Harddisk0\\Partition2.\n\nTo format the whole of the first hard disk without using partitions, you would\nneed to use the parameter \\Device\\Harddisk0\\Partition0.\n\nSupported flags:\n\n/yes                                Formats without asking first.\n\n/sectorsize:num                     Sets the sector size. This must be a\n                                    multiple of the size that the disk itself\n                                    reports. The default is 4096, which should\n                                    be used unless you have a good reason.\n\n/nodesize:num                       Sets the node size, i.e. the size of the\n                                    metadata trees. The default is 16384. This\n                                    needs to either be the same as sector size,\n                                    or a power of two multiple.\n                                    \n/csum:id                            Sets the checksum algorithm to use. Valid\n                                    values are crc32c, xxhash, sha256, and\n                                    blake2.\n\n/mixed                              Enables or disables mixed block groups,\n/notmixed                           which store data and and metadata in the\n                                    same chunks. The default is disabled. This\n                                    is only useful for very small filesystems.\n\n/extiref                            Enables or disables extended inode refs,\n/notextiref                         which increase the number of hardlinks\n                                    allowed. The default is enabled.\n\n/skinnymetadata                     Enables or disable skinny metadata, which\n/notskinnymetadata                  allows more efficient storage of metadata\n                                    refs. The default is enabled.\n\n/noholes                            Enables or disables whether sparse extents\n/notnoholes                         should be stored implicitly, which can save\n                                    a little space. The default is enabled.\n\n/freespacetree                      Enables or disables storing the free-space\n/notfreespacetree                   cache in a tree rather than a blob.\n                                    Supported from Linux 4.5. The default is\n                                    enabled.\n\n/blockgrouptree                     Enables or disables the block group tree,\n/notblockgrouptree                  which can decrease mount times. Supported\n                                    from Linux 6.1. The default is disabled.\n                                    Implies /noholes and /freespacetree."
     IDS_NO_CSUM             "No csum value given. Valid values are crc32c, xxhash, sha256, and blake2."
     IDS_INVALID_CSUM_TYPE   "Invalid csum value. Valid values are crc32c, xxhash, sha256, and blake2."
-    IDS_CANT_OPEN           "Could not open %s (error %lu)."
-    IDS_NOBODY_TO_ASK       "There is nobody to ask. Use /yes to format %s without asking."
+    IDS_CANT_OPEN           "Could not open %s (error %lu). Are you running this as administrator?"
+    IDS_NOBODY_TO_ASK       "There is nobody to ask. Use --yes to format %s without asking."
     IDS_HOLDS               "%s, %.1f %s, holds %s."
     IDS_HOLDS_LABEL         "%s, %.1f %s, holds the %s volume ""%s""."
-    IDS_HOLDS_NOTHING       "%s, %.1f %s, holds nothing that Windows recognizes."
-    IDS_IN_USE              "It is in use. Programs that have files on it open will lose them."
+    IDS_HOLDS_LUKS          "%s, %.1f %s, holds a LUKS container."
+    IDS_HOLDS_ZEROS         "%s, %.1f %s, holds only zeros at its start, so it's probably empty."
+    IDS_HOLDS_DATA          "%s, %.1f %s, holds data that Windows doesn't recognize."
+    IDS_HOLDS_UNREADABLE    "%s, %.1f %s, holds something that can't be read."
+    IDS_IN_USE              "%s is in use. Close the programs that have files open on it and any container on it.\nIf it already has a drive letter, use that instead of the number of the partition."
     IDS_CONFIRM             "EVERYTHING ON IT WILL BE LOST. Type yes in uppercase to go on: "
     IDS_NOT_CONFIRMED       "Nothing was changed."
+    IDS_NO_LABEL            "No label specified."
+    IDS_INVALID_LABEL       "Labels can have up to 255 bytes in UTF-8 and no slashes."
+    IDS_WINDOWS_VOLUME      "Windows needs the volume %s."
+    IDS_RESERVED            "%s is a partition that Windows or the computer needs, or part of something else."
+    IDS_HAS_PARTITIONS      "%s has partitions. Choose one of them, or delete them first."
+    IDS_SEVERAL_DEVICES     "%s is a volume with several devices. Remove them first with btrfs device remove."
+    IDS_READ_ONLY           "%s is read-only."
 END
 
 #endif    // English (United Kingdom) resources

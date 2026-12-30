@@ -6,3 +6,4 @@ EXPORTS
     SetIncompatFlags		PRIVATE
     SetCsumType			PRIVATE
     SetCompatROFlags		PRIVATE
+    SetKeepOpen			PRIVATE
