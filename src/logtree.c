@@ -1267,7 +1267,9 @@ static bool can_log(device_extension* Vcb) {
     while (le != &Vcb->devices) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
-        if (dev->devobj && !dev->readonly && !dev->committed)
+        // The superblock of a missing device would have the same generation as the others', but not know of the
+        // log. When it's back, there would be no telling which of them is right.
+        if (!dev->devobj || (!dev->readonly && !dev->committed))
             return false;
 
         le = le->Flink;
