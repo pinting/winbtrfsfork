@@ -683,8 +683,8 @@ static void log_error(device_extension* Vcb, uint64_t addr, uint64_t devid, bool
     }
 }
 
-// Whether a read failed because the disk is missing, as opposed to a bad sector.
-static bool is_disk_gone(NTSTATUS Status) {
+// Whether a request failed because the disk is missing, as opposed to a bad sector.
+bool is_disk_gone(NTSTATUS Status) {
     switch (Status) {
         case STATUS_NO_SUCH_DEVICE:
         case STATUS_DEVICE_DOES_NOT_EXIST:

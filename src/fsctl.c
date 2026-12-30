@@ -1471,6 +1471,7 @@ static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
     while (le != &Vcb->devices) {
         device* dev2 = CONTAINING_RECORD(le, device, list_entry);
         ULONG structlen;
+        bool missing = !dev2->devobj;
 
         if (length < sizeof(btrfs_device)) {
             Status = STATUS_BUFFER_OVERFLOW;
@@ -1486,11 +1487,32 @@ static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
 
         structlen = length - offsetof(btrfs_device, namelen);
 
-        if (dev2->devobj) {
-            Status = dev_ioctl(dev2->devobj, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, NULL, 0, &dev->namelen, structlen, true, NULL);
-            if (!NT_SUCCESS(Status))
-                goto end;
+        // It can take a moment until we're told that a disk has been pulled out. It's missing already, but that
+        // shouldn't stop us from listing the others.
 
+        if (!missing) {
+            Status = dev_ioctl(dev2->devobj, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, NULL, 0, &dev->namelen, structlen, true, NULL);
+
+            if (is_disk_gone(Status))
+                missing = true;
+            else if (!NT_SUCCESS(Status))
+                goto end;
+        }
+
+        if (!missing) {
+            GET_LENGTH_INFORMATION gli;
+
+            Status = dev_ioctl(dev2->devobj, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), true, NULL);
+
+            if (is_disk_gone(Status))
+                missing = true;
+            else if (!NT_SUCCESS(Status))
+                goto end;
+            else
+                dev->max_size = gli.Length.QuadPart;
+        }
+
+        if (!missing) {
             // this buffer is mapped from user mode, so read the value only once before checking it
             entry_len = sizeof(btrfs_device) - sizeof(WCHAR) + *(volatile USHORT*)&dev->namelen;
 
@@ -1498,31 +1520,20 @@ static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
                 Status = STATUS_BUFFER_OVERFLOW;
                 goto end;
             }
-
-            dev->missing = false;
         } else {
             dev->namelen = 0;
-            dev->missing = true;
+            dev->max_size = dev2->devitem.total_bytes;
             entry_len = sizeof(btrfs_device) - sizeof(WCHAR);
+            Status = STATUS_SUCCESS;
         }
 
+        dev->missing = missing;
         dev->next_entry = 0;
         dev->dev_id = dev2->devitem.devid;
         dev->readonly = (Vcb->readonly || dev2->readonly) ? true : false;
         dev->device_number = dev2->disk_num;
         dev->partition_number = dev2->part_num;
         dev->size = dev2->devitem.total_bytes;
-
-        if (dev2->devobj) {
-            GET_LENGTH_INFORMATION gli;
-
-            Status = dev_ioctl(dev2->devobj, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), true, NULL);
-            if (!NT_SUCCESS(Status))
-                goto end;
-
-            dev->max_size = gli.Length.QuadPart;
-        } else
-            dev->max_size = dev->size;
 
         RtlCopyMemory(dev->stats, dev2->stats, sizeof(uint64_t) * 5);
 
