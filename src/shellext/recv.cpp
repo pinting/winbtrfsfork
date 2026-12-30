@@ -1177,34 +1177,39 @@ void BtrfsRecv::cmd_utimes(btrfs_cmd_header* cmd, uint8_t* data) {
         throw ntstatus_error(Status);
 }
 
+// Deletes a directory with everything in it. Directories can be nested thousands of levels deep, so this
+// can't call itself for each level.
 static void delete_directory(const wstring& dir) {
-    WIN32_FIND_DATAW fff;
+    vector<wstring> dirs = { dir };
 
-    fff_handle h = FindFirstFileW((dir + L"*").c_str(), &fff);
+    for (size_t i = 0; i < dirs.size(); i++) {
+        wstring cur = dirs[i];
+        WIN32_FIND_DATAW fff;
+        fff_handle h = FindFirstFileW((cur + L"*").c_str(), &fff);
 
-    if (h == INVALID_HANDLE_VALUE)
-        return;
+        if (h == INVALID_HANDLE_VALUE)
+            continue;
 
-    do {
-        wstring file;
+        do {
+            wstring file = fff.cFileName;
 
-        file = fff.cFileName;
+            if (file != L"." && file != L"..") {
+                if (fff.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+                    SetFileAttributesW((cur + file).c_str(), fff.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
 
-        if (file != L"." && file != L"..") {
-            if (fff.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
-                SetFileAttributesW((dir + file).c_str(), fff.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
-
-            if (fff.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                if (!(fff.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-                    delete_directory(dir + file + L"\\");
+                if (!(fff.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                    DeleteFileW((cur + file).c_str());
+                else if (fff.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                    RemoveDirectoryW((cur + file).c_str());
                 else
-                    RemoveDirectoryW((dir + file).c_str());
-            } else
-                DeleteFileW((dir + file).c_str());
-        }
-    } while (FindNextFileW(h, &fff));
+                    dirs.push_back(cur + file + L"\\");
+            }
+        } while (FindNextFileW(h, &fff));
+    }
 
-    RemoveDirectoryW(dir.c_str());
+    for (auto d = dirs.rbegin(); d != dirs.rend(); d++) {
+        RemoveDirectoryW(d->c_str());
+    }
 }
 
 static bool check_csum(btrfs_cmd_header* cmd, uint8_t* data) {
