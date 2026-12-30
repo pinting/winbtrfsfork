@@ -432,3 +432,5 @@ image after the test.
 | `8a89f202` | `mkbtrfs` reported success if an argument was wrong, although it had not formatted anything. | It returned 0 after showing the usage. | B2 |
 | `4af97b09` | `mkbtrfs` formatted volumes on which programs had files open. It also had no check for a whole disk that has partitions. | It dismounted the volume by force. Now it looks for what else needs the device and refuses. | B2 |
 | `f424da52` | `mkbtrfs` could format the wrong disk. If the disk was replaced while the question was on the screen, the other one was formatted. | It opened the device again by its name after the answer, and a new disk can get the same number. The device stays open now from the check to the end. | B53 |
+| `0192112e` | `mkbtrfs` formatted a disk that had been partitioned while the question was on the screen. A label with control characters could also hide what it was asking about. | It only checked who uses the device before asking. | B53 |
+| `5000644f` | A power cut during `mkbtrfs` could leave a volume whose trees had never been written. | It didn't flush the disk's cache, so the disk could write the superblocks first. | B55 |
