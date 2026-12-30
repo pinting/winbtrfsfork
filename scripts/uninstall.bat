@@ -63,7 +63,7 @@ if exist "%INSTALL_DIR%\btrfs.exe" del /F /Q "%INSTALL_DIR%\btrfs.exe" >nul 2>&1
 echo Checking system PATH cleanup...
 powershell -NoProfile -Command ^
     "$dir = $env:INSTALL_DIR.TrimEnd('\');" ^
-    "$other = @(Get-ChildItem -Path $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'uninstall-winluks.bat', 'uninstall-winext4.bat', 'uninstall-winbtrfs.bat' });" ^
+    "$other = @(Get-ChildItem -Path $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'uninstall-winluks.bat', 'uninstall-winext4.bat', 'uninstall-winbtrfs.bat', 'uninstall-volume-drivers.bat' });" ^
     "if ($other.Count -eq 0) {" ^
     "  $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');" ^
     "  if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -ne '' };" ^
