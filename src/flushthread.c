@@ -5078,6 +5078,29 @@ static NTSTATUS move_extent_ref(fcb* fcb, chunk* c, extent* ext, uint64_t new_ad
                                   1, fcb->inode_item.flags & BTRFS_INODE_NODATASUM, NULL);
 }
 
+// Whether the parts of the file in er account for every reference to the extent. If somebody else had one, we
+// mustn't move or trim it.
+static bool has_all_refs(fcb* fcb, const extent_range* er, extent** exts, PIRP Irp) {
+    const extent* ext = exts[er->first];
+    bool no_csum = fcb->inode_item.flags & BTRFS_INODE_NODATASUM;
+    changed_extent* ce;
+
+    // this doesn't change anything, but loads the number of references
+    if (!NT_SUCCESS(update_changed_extent_ref(fcb->Vcb, er->chunk, er->address, er->length, fcb->subvol->id, fcb->inode,
+                                              ext->offset - ext->extent_data.offset, 0, no_csum, false, Irp, NULL)))
+        return false;
+
+    ce = get_changed_extent_item(er->chunk, er->address, er->length, no_csum);
+
+    if (!ce || ce->count != er->num) {
+        ERR("extent %I64x of inode %I64x in subvol %I64x has %I64u references, expected %u\n", er->address, fcb->inode,
+            fcb->subvol->id, ce ? ce->count : 0, er->num);
+        return false;
+    }
+
+    return true;
+}
+
 // Trims unused space from the beginning and end of the file's extents, and merges those which are contiguous
 // both on disk and in the file. If we're out of memory, leave them as they are.
 //
@@ -5187,7 +5210,7 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
             uint64_t new_length = er->length - er->skip_start - er->skip_end;
             uint32_t j;
 
-            if (er->skip_start == 0 && er->skip_end == 0)
+            if ((er->skip_start == 0 && er->skip_end == 0) || !has_all_refs(fcb, er, exts, Irp))
                 continue;
 
             for (j = er->first; j < er->first + er->num; j++) {
@@ -5222,7 +5245,8 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
         extent_range* er2 = &ranges[i];
 
         if (er->chunk == er2->chunk && er2->address == er->address + er->length &&
-            er2->offset == er->offset + er->length && er->length + er2->length <= MAX_EXTENT_SIZE) {
+            er2->offset == er->offset + er->length && er->length + er2->length <= MAX_EXTENT_SIZE &&
+            (er->changed || has_all_refs(fcb, er, exts, Irp)) && has_all_refs(fcb, er2, exts, Irp)) {
             er->length += er2->length;
             er->num += er2->num;
             er->changed = true;
