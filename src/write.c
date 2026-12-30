@@ -7389,6 +7389,24 @@ fail:
     return false;
 }
 
+// If a paging write fails because of a bad sector, Windows tries it again about 30 times and then page by page,
+// so that only what's in this sector is lost. But if the device doesn't accept anything any more, this can go
+// on for minutes. We hold tree_lock for all this time, so nobody else can write to the volume, and the commit
+// that would make it readonly can't start either. So once this many writes have failed in a row, return an
+// error for which Windows gives up immediately.
+#define MAX_FAILED_WRITES 100
+
+static NTSTATUS check_failing_device(device_extension* Vcb, NTSTATUS Status) {
+    if (NT_SUCCESS(Status))
+        InterlockedExchange(&Vcb->failed_writes, 0);
+    else if (Status == STATUS_CRC_ERROR || Status == STATUS_DEVICE_DATA_ERROR) {
+        if (InterlockedIncrement(&Vcb->failed_writes) > MAX_FAILED_WRITES)
+            return STATUS_IO_DEVICE_ERROR;
+    }
+
+    return Status;
+}
+
 _Dispatch_type_(IRP_MJ_WRITE)
 _Function_class_(DRIVER_DISPATCH)
 __attribute__((nonnull(1,2)))
@@ -7517,6 +7535,9 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     } except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
     }
+
+    if (Irp->Flags & IRP_PAGING_IO)
+        Status = check_failing_device(Vcb, Status);
 
 end:
     Irp->IoStatus.Status = Status;

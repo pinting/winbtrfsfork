@@ -917,6 +917,7 @@ typedef struct _device_extension {
     ULONG chunk_index_size;
     bool chunk_index_ok;
     LIST_ENTRY dropped_chunks; // dropped by the current commit
+    LONG failed_writes; // paging writes that failed since the last one that didn't, see check_failing_device
     bool rolled_back; // a commit failed, so the trees are those of the previous one. See roll_back.
     LIST_ENTRY trees;
     ULONG num_untrimmed; // 0 if all chunks' lists are empty
