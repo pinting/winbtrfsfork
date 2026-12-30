@@ -327,12 +327,12 @@ int main(int argc, char** argv) {
 
         if (!ret) {
             fprintf(stderr, "LoadString failed (error %lu)\n", GetLastError());
-            return 0;
+            return 1;
         }
 
         fwprintf(stdout, L"%.*s\n", ret, s);
 
-        return 0;
+        return argc < 2 ? 0 : 1; // nothing was formatted
     }
 
     if (ds[0] != '\\') {

@@ -288,7 +288,7 @@ Completed successfully.
 * Windows' own `format E: /fs:btrfs /q` works as well and asks first.
 
 `mkbtrfs` without arguments lists the options for turning single features on and off. Exit codes: 0
-success, 1 error.
+success, 1 error or nothing was formatted.
 
 Explorer's Format menu doesn't offer Btrfs.
 
