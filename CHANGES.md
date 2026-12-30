@@ -431,3 +431,4 @@ image after the test.
 | `80ea84f9` | `mkbtrfs \Device\HarddiskN\PartitionM` formatted a partition whose Btrfs volume was still mounted, and the driver kept writing to it. | Only volumes with several devices were checked. | B2 |
 | `8a89f202` | `mkbtrfs` reported success if an argument was wrong, although it had not formatted anything. | It returned 0 after showing the usage. | B2 |
 | `4af97b09` | `mkbtrfs` formatted volumes on which programs had files open. It also had no check for a whole disk that has partitions. | It dismounted the volume by force. Now it looks for what else needs the device and refuses. | B2 |
+| `f424da52` | `mkbtrfs` could format the wrong disk. If the disk was replaced while the question was on the screen, the other one was formatted. | It opened the device again by its name after the answer, and a new disk can get the same number. The device stays open now from the check to the end. | B53 |
