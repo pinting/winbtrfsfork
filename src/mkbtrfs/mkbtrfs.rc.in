@@ -116,7 +116,7 @@ BEGIN
     IDS_HOLDS_LABEL         "%s, %.1f %s, holds the %s volume ""%s""."
     IDS_HOLDS_NOTHING       "%s, %.1f %s, holds nothing that Windows recognizes."
     IDS_IN_USE              "It is in use. Programs that have files on it open will lose them."
-    IDS_CONFIRM             "EVERYTHING ON IT WILL BE LOST. Type YES to go on: "
+    IDS_CONFIRM             "EVERYTHING ON IT WILL BE LOST. Type yes in uppercase to go on: "
     IDS_NOT_CONFIRMED       "Nothing was changed."
 END
 
