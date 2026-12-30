@@ -430,4 +430,4 @@ image after the test.
 | `fd4c6148` | The same with a big file: writing it to such a disk could still take half a minute until the program got the error. | Windows tries every page by itself after a failure. | F49 |
 | `80ea84f9` | `mkbtrfs \Device\HarddiskN\PartitionM` formatted a partition whose Btrfs volume was still mounted, and the driver kept writing to it. | Only volumes with several devices were checked. | B2 |
 | `8a89f202` | `mkbtrfs` reported success if an argument was wrong, although it had not formatted anything. | It returned 0 after showing the usage. | B2 |
-| `4af97b09` | `mkbtrfs` formatted volumes on which programs had files open, and would have done so with a whole disk that has partitions. | It dismounted the volume by force. It looks now for what else needs the device, and leaves it alone. | B2 |
+| `4af97b09` | `mkbtrfs` formatted volumes on which programs had files open. It also had no check for a whole disk that has partitions. | It dismounted the volume by force. Now it looks for what else needs the device and refuses. | B2 |
