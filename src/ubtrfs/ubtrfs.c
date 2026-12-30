@@ -64,6 +64,8 @@ extern "C" {
 NTSTATUS NTAPI NtWriteFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer,
                            ULONG Length, PLARGE_INTEGER ByteOffset, PULONG Key);
 
+NTSTATUS NTAPI NtFlushBuffersFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock);
+
 NTSTATUS NTAPI NtReadFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer,
                           ULONG Length, PLARGE_INTEGER ByteOffset, PULONG Key);
 
@@ -1034,6 +1036,17 @@ static void populate_free_space_root(LIST_ENTRY* chunks, btrfs_root* free_space_
     }
 }
 
+// Makes the disk write out its cache.
+static NTSTATUS flush_device(HANDLE h) {
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status = NtFlushBuffersFile(h, &iosb);
+
+    if (Status == STATUS_INVALID_DEVICE_REQUEST || Status == STATUS_NOT_IMPLEMENTED) // there's no cache
+        return STATUS_SUCCESS;
+
+    return Status;
+}
+
 static NTSTATUS write_btrfs(HANDLE h, uint64_t size, PUNICODE_STRING label, uint32_t sector_size, uint32_t node_size, uint64_t incompat_flags,
                             uint64_t compat_ro_flags) {
     NTSTATUS Status;
@@ -1106,17 +1119,32 @@ static NTSTATUS write_btrfs(HANDLE h, uint64_t size, PUNICODE_STRING label, uint
     if (free_space_root)
         populate_free_space_root(&chunks, free_space_root);
 
+    // The old superblock has to go before its trees get overwritten, and the new one mustn't be there before
+    // its own trees are, as the power might fail.
+
+    Status = clear_first_megabyte(h);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = flush_device(h);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
     Status = write_roots(h, &roots, node_size, fsuuid, chunkuuid);
     if (!NT_SUCCESS(Status))
         return Status;
 
-    Status = clear_first_megabyte(h);
+    Status = flush_device(h);
     if (!NT_SUCCESS(Status))
         return Status;
 
     Status = write_superblocks(h, &dev, chunk_root, root_root, extent_root, sys_chunk,
                                node_size, fsuuid, sector_size, label,
                                incompat_flags, compat_ro_flags);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = flush_device(h);
     if (!NT_SUCCESS(Status))
         return Status;
 
