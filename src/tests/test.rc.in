@@ -46,7 +46,7 @@ BEGIN
     END
 END
 
-1 RT_MANIFEST "@CMAKE_CURRENT_SOURCE_DIR@/src/tests/manifest.xml"
+1 RT_MANIFEST "@CMAKE_CURRENT_SOURCE_DIR@/tests/manifest.xml"
 
 #endif    // English (United Kingdom) resources
 /////////////////////////////////////////////////////////////////////////////

@@ -13,7 +13,7 @@
 #define FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE  0x00000010
 #endif
 
-// The driver is compiled with Clang (see clang-mingw64.cmake). Its MinGW target has no __cpuidex, and doesn't
+// The driver is compiled with Clang (see cmake/clang-mingw64.cmake). Its MinGW target has no __cpuidex, and doesn't
 // inline functions from headers inside a __try, so each file gets its own copy.
 #if defined(__clang__) && !defined(__cplusplus) && !defined(__ASSEMBLER__)
 #define FORCEINLINE static __inline__

@@ -14,7 +14,7 @@ BUILD_TYPE ?= Release
 BUILD := build/$(BUILD_TYPE)
 CERT := build/test-signing
 
-# The driver is compiled with Clang (see clang-mingw64.cmake), and everything else with GCC.
+# The driver is compiled with Clang (see src/cmake/clang-mingw64.cmake), and everything else with GCC.
 # src/mingw-compat.h adds things that are missing from the compilers of some distributions.
 FLAGS := -idirafter /usr/x86_64-w64-mingw32/include/ddk -include $(CURDIR)/src/mingw-compat.h
 
@@ -23,12 +23,15 @@ FLAGS := -idirafter /usr/x86_64-w64-mingw32/include/ddk -include $(CURDIR)/src/m
 all:
 	[ -f src/zstd/lib/zstd.h ] && [ -f src/zlib/zlib.h ] || {
 		echo "The sources of zstd or zlib are missing: git submodule update --init" >&2; exit 1; }
-	cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/mingw-amd64.cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DWITH_TEST=ON \
-		-DCMAKE_C_FLAGS="$(FLAGS)" -DCMAKE_CXX_FLAGS="$(FLAGS)" -S . -B $(BUILD)/tools >/dev/null
+	cmake -G Ninja -S src -B $(BUILD)/tools -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DWITH_TEST=ON \
+		-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
+		-DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
+		-DCMAKE_C_FLAGS="$(FLAGS)" -DCMAKE_CXX_FLAGS="$(FLAGS)" >/dev/null
 	cmake --build $(BUILD)/tools --target shellbtrfs ubtrfs mkbtrfs btrfs-cli test
-	cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/clang-mingw64.cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
+	cmake -G Ninja -S src -B $(BUILD)/driver -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/src/cmake/clang-mingw64.cmake \
 		-DCMAKE_C_FLAGS="$(FLAGS) -fms-extensions -mllvm -trap-unreachable -Xclang -fasync-exceptions" \
-		-DCMAKE_CXX_FLAGS="$(FLAGS)" -S . -B $(BUILD)/driver >/dev/null
+		-DCMAKE_CXX_FLAGS="$(FLAGS)" >/dev/null
 	cmake --build $(BUILD)/driver --target btrfs
 	# Windows loads a test-signed driver with test signing on (bcdedit /set testsigning on)
 	[ -f $(CERT).key ] || openssl req -x509 -newkey rsa:2048 -nodes -keyout $(CERT).key -out $(CERT).crt \

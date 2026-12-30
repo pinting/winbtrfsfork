@@ -1,6 +1,6 @@
 // Microsoft Visual C++ generated resource script.
 //
-#include "@CMAKE_CURRENT_SOURCE_DIR@/src/ubtrfs/resource.h"
+#include "@CMAKE_CURRENT_SOURCE_DIR@/ubtrfs/resource.h"
 
 #define APSTUDIO_READONLY_SYMBOLS
 /////////////////////////////////////////////////////////////////////////////
