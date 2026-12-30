@@ -208,18 +208,7 @@ static NTSTATUS snapshot_tree_copy(device_extension* Vcb, uint64_t addr, root* s
         if (need_wait)
             KeWaitForSingleObject(&wtc.Event, Executive, KernelMode, false, NULL);
 
-        le = wtc.stripes.Flink;
-        while (le != &wtc.stripes) {
-            write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
-
-            if (stripe->status != WriteDataStatus_Ignore && !NT_SUCCESS(stripe->iosb.Status)) {
-                Status = stripe->iosb.Status;
-                log_device_error(Vcb, stripe->device, BTRFS_DEV_STAT_WRITE_ERRS);
-                break;
-            }
-
-            le = le->Flink;
-        }
+        Status = check_write(Vcb, c, &wtc);
 
         free_write_data_stripes(&wtc);
         buf = NULL;

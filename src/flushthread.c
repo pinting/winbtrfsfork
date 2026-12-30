@@ -2556,17 +2556,33 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, const st
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS flush_disk_caches(device_extension* Vcb);
+static NTSTATUS flush_disk_caches(device_extension* Vcb, bool log);
 
 static bool has_superblock_copy(const device* dev) {
     return dev->devobj && !dev->readonly &&
            dev->devitem.total_bytes >= superblock_addrs[1] + sizeof(struct btrfs_super_block);
 }
 
+// Whether a commit can go on after dev failed. It can if everything written since the last one is also on other
+// devices. If the volume gets mounted with dev later, its superblock is older than the others' and doesn't get
+// used. This isn't the case if a log can't be written, as the superblocks of the same commit can have
+// different logs. In that case there has to be a commit instead.
+static bool can_do_without(device_extension* Vcb, device* dev, int error, bool log) {
+    log_device_error(Vcb, dev, error);
+
+    if (log || !can_write_all_chunks(Vcb))
+        return false;
+
+    WARN("device %I64x failed, carrying on without it\n", dev->devitem.devid);
+
+    return true;
+}
+
 static NTSTATUS send_superblocks2(device_extension* Vcb, const struct btrfs_super_block* values, bool log, bool copies) {
     NTSTATUS Status;
     LIST_ENTRY* le;
     write_superblocks_context context;
+    bool written = false;
 
     KeInitializeEvent(&context.Event, NotificationEvent, false);
     InitializeListHead(&context.stripes);
@@ -2610,15 +2626,18 @@ static NTSTATUS send_superblocks2(device_extension* Vcb, const struct btrfs_supe
 
         if (!NT_SUCCESS(stripe->Status)) {
             ERR("device %I64x returned %08lx\n", stripe->device->devitem.devid, stripe->Status);
-            log_device_error(Vcb, stripe->device, BTRFS_DEV_STAT_WRITE_ERRS);
             Status = stripe->Status;
-            goto end;
-        }
+
+            if (!can_do_without(Vcb, stripe->device, BTRFS_DEV_STAT_WRITE_ERRS, log))
+                goto end;
+        } else
+            written = true;
 
         le = le->Flink;
     }
 
-    Status = STATUS_SUCCESS;
+    if (written)
+        Status = STATUS_SUCCESS;
 
 end:
     while (!IsListEmpty(&context.stripes)) {
@@ -2662,7 +2681,7 @@ static NTSTATUS send_superblocks(device_extension* Vcb, const struct btrfs_super
         NTSTATUS Status = send_superblocks2(Vcb, values, false, true);
 
         if (NT_SUCCESS(Status) && !Vcb->options.no_barrier)
-            Status = flush_disk_caches(Vcb);
+            Status = flush_disk_caches(Vcb, false);
 
         if (!NT_SUCCESS(Status))
             return Status;
@@ -7496,7 +7515,7 @@ static NTSTATUS flush_fileref(file_ref* fileref, LIST_ENTRY* batchlist, PIRP Irp
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS flush_disk_caches(device_extension* Vcb) {
+static NTSTATUS flush_disk_caches(device_extension* Vcb, bool log) {
     NTSTATUS Status;
     LIST_ENTRY* le;
     flush_context context;
@@ -7572,7 +7591,8 @@ static NTSTATUS flush_disk_caches(device_extension* Vcb) {
     for (unsigned int i = 0; i < num; i++) {
         NTSTATUS Status2 = context.stripes[i].Irp->IoStatus.Status;
 
-        if (!NT_SUCCESS(Status2) && Status2 != STATUS_INVALID_DEVICE_REQUEST && Status2 != STATUS_NOT_SUPPORTED)
+        if (!NT_SUCCESS(Status2) && Status2 != STATUS_INVALID_DEVICE_REQUEST && Status2 != STATUS_NOT_SUPPORTED &&
+            !can_do_without(Vcb, context.stripes[i].dev, BTRFS_DEV_STAT_FLUSH_ERRS, log))
             Status = Status2;
 
         IoFreeIrp(context.stripes[i].Irp);
@@ -7781,7 +7801,7 @@ NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t
     NTSTATUS Status;
 
     if (!Vcb->options.no_barrier) {
-        Status = flush_disk_caches(Vcb);
+        Status = flush_disk_caches(Vcb, true);
         if (!NT_SUCCESS(Status))
             return Status;
     }
@@ -7794,7 +7814,7 @@ NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t
         return Status;
 
     if (!Vcb->options.no_barrier) {
-        Status = flush_disk_caches(Vcb);
+        Status = flush_disk_caches(Vcb, true);
         if (!NT_SUCCESS(Status))
             return Status;
     }
@@ -7857,7 +7877,7 @@ void repair_superblocks(device_extension* Vcb) {
     ExFreePool(sb);
 
     if (repaired)
-        flush_disk_caches(Vcb);
+        flush_disk_caches(Vcb, false);
 }
 
 // Keep a copy of the last commit's superblock for the log, as from now on Vcb->superblock belongs to the next
@@ -8604,7 +8624,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
         Vcb->superblock.cache_generation = Vcb->superblock.generation;
 
     if (!Vcb->options.no_barrier) {
-        Status = flush_disk_caches(Vcb);
+        Status = flush_disk_caches(Vcb, false);
         if (!NT_SUCCESS(Status)) {
             ERR("flush_disk_caches returned %08lx\n", Status);
             goto end;
@@ -8648,7 +8668,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
     }
 
     if (!Vcb->options.no_barrier) {
-        Status = flush_disk_caches(Vcb);
+        Status = flush_disk_caches(Vcb, false);
         if (!NT_SUCCESS(Status)) {
             ERR("flush_disk_caches returned %08lx\n", Status);
             goto end;
@@ -8675,6 +8695,13 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
         c->changed = false;
         c->space_changed = false;
+
+        le = le->Flink;
+    }
+
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices) {
+        CONTAINING_RECORD(le, device, list_entry)->missed_writes = false;
 
         le = le->Flink;
     }

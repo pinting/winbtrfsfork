@@ -4680,6 +4680,7 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
     dev->reloc = false;
     dev->num_trim_entries = 0;
     dev->stats_changed = false;
+    dev->missed_writes = false;
     if (!dev->readonly) {
         Status = dev_ioctl(dev->devobj, IOCTL_DISK_IS_WRITABLE, NULL, 0,
                         NULL, 0, true, NULL);
@@ -4711,8 +4712,9 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
     RtlZeroMemory(dev->stats, sizeof(uint64_t) * 5);
 }
 
-// Whether each chunk has enough of its devices for writing to it, see start_write.
-static bool can_write_all_chunks(device_extension* Vcb) {
+// Whether each chunk has enough of its devices for writing to it, see start_write. Devices that something
+// couldn't be written to since the last commit count as missing.
+bool can_write_all_chunks(device_extension* Vcb) {
     LIST_ENTRY* le;
 
     le = Vcb->chunks.Flink;
@@ -4721,7 +4723,7 @@ static bool can_write_all_chunks(device_extension* Vcb) {
         uint16_t missing = 0;
 
         for (uint16_t i = 0; i < c->chunk_item->num_stripes; i++) {
-            if (!c->devices[i]->devobj)
+            if (!c->devices[i]->devobj || c->devices[i]->missed_writes)
                 missing++;
         }
 
@@ -7253,6 +7255,9 @@ void chunk_unlock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64_t
 }
 
 void log_device_error(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ int error) {
+    if (error == BTRFS_DEV_STAT_WRITE_ERRS || error == BTRFS_DEV_STAT_FLUSH_ERRS)
+        dev->missed_writes = true;
+
     dev->stats[error]++;
     dev->stats_changed = true;
     Vcb->stats_changed = true;

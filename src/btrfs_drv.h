@@ -602,6 +602,7 @@ typedef struct {
     ULONG part_num;
     uint64_t stats[5];
     bool stats_changed;
+    bool missed_writes; // since the last commit, see can_do_without
     space_list space;
     LIST_ENTRY list_entry;
     ULONG num_trim_entries;
@@ -1634,6 +1635,7 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data, ui
 void index_chunks(device_extension* Vcb);
 bool chunk_may_have_room(const chunk* c, uint64_t type, uint64_t length);
 uint16_t max_missing_devices(const chunk* c);
+bool can_write_all_chunks(device_extension* Vcb);
 chunk* get_chunk_from_address(device_extension* Vcb, uint64_t address) __attribute__((nonnull(1)));
 NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool full_size) __attribute__((nonnull(1,3)));
 NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads_bytes_(length) void* data, _In_ uint32_t length, _In_ write_data_context* wtc,
