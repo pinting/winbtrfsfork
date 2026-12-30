@@ -5715,6 +5715,13 @@ void note_write_time(fcb* fcb, ccb* ccb) {
 
 #define WRITE_AT_ONCE 0x100000 // 1 MB
 
+// If a paging write fails because of a bad sector, Windows tries it again about 30 times and then page by page,
+// so that only what's in this sector is lost. But if the device doesn't accept anything any more, this can go
+// on for minutes. We hold tree_lock for all this time, so nobody else can write to the volume, and the commit
+// that would make it readonly can't start either. So once this many writes have failed in a row, return an
+// error for which Windows gives up immediately.
+#define MAX_FAILED_WRITES 100
+
 // Flushes a file's cached data from start onwards, or all of it if length is 0. Returns the first error.
 //
 // CcFlushCache would take the file's lock by itself (see fast_io_acquire_for_ccflush), but only after
@@ -5746,9 +5753,17 @@ NTSTATUS flush_cached_data(fcb* fcb, uint64_t start, uint64_t length) {
             uint64_t piece = min(size - start, min(max(FLUSH_PIECE, size / 256), 0x40000000));
             LARGE_INTEGER offset = { .QuadPart = (LONGLONG)start };
 
+            fcb->failed_flushes = 0;
+            fcb->flushing_thread = KeGetCurrentThread();
+
             CcFlushCache(&fcb->nonpaged->segment_object, &offset, (ULONG)piece, &iosb);
 
+            fcb->flushing_thread = NULL;
             start += piece;
+
+            // see check_failing_device
+            if (fcb->failed_flushes > MAX_FAILED_WRITES)
+                more = false;
         }
 
         ExReleaseResourceLite(fcb->Header.Resource);
@@ -7389,17 +7404,25 @@ fail:
     return false;
 }
 
-// If a paging write fails because of a bad sector, Windows tries it again about 30 times and then page by page,
-// so that only what's in this sector is lost. But if the device doesn't accept anything any more, this can go
-// on for minutes. We hold tree_lock for all this time, so nobody else can write to the volume, and the commit
-// that would make it readonly can't start either. So once this many writes have failed in a row, return an
-// error for which Windows gives up immediately.
-#define MAX_FAILED_WRITES 100
+// Even without waiting, Windows still tries every single page, which takes 40 seconds for 16 MB. So
+// flush_cached_data gives up after as many failures of its own. Programs get the error either way, and have to
+// write the data again: after a failed flush Windows treats the pages as if they had been written.
+static bool has_flush_failed(fcb* fcb) {
+    return fcb->flushing_thread == KeGetCurrentThread() && fcb->failed_flushes > MAX_FAILED_WRITES;
+}
 
-static NTSTATUS check_failing_device(device_extension* Vcb, NTSTATUS Status) {
-    if (NT_SUCCESS(Status))
+static NTSTATUS check_failing_device(device_extension* Vcb, fcb* fcb, NTSTATUS Status) {
+    bool flushing = fcb->flushing_thread == KeGetCurrentThread();
+
+    if (NT_SUCCESS(Status)) {
         InterlockedExchange(&Vcb->failed_writes, 0);
-    else if (Status == STATUS_CRC_ERROR || Status == STATUS_DEVICE_DATA_ERROR) {
+
+        if (flushing)
+            fcb->failed_flushes = 0;
+    } else if (Status == STATUS_CRC_ERROR || Status == STATUS_DEVICE_DATA_ERROR) {
+        if (flushing)
+            fcb->failed_flushes++;
+
         if (InterlockedIncrement(&Vcb->failed_writes) > MAX_FAILED_WRITES)
             return STATUS_IO_DEVICE_ERROR;
     }
@@ -7507,6 +7530,11 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto end;
     }
 
+    if (Irp->Flags & IRP_PAGING_IO && has_flush_failed(fcb)) {
+        Status = STATUS_IO_DEVICE_ERROR;
+        goto end;
+    }
+
     try {
         if (IrpSp->MinorFunction & IRP_MN_COMPLETE) {
             CcMdlWriteComplete(IrpSp->FileObject, &IrpSp->Parameters.Write.ByteOffset, Irp->MdlAddress);
@@ -7537,7 +7565,7 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     }
 
     if (Irp->Flags & IRP_PAGING_IO)
-        Status = check_failing_device(Vcb, Status);
+        Status = check_failing_device(Vcb, fcb, Status);
 
 end:
     Irp->IoStatus.Status = Status;

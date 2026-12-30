@@ -323,6 +323,8 @@ typedef struct _fcb {
     PKTHREAD lazy_writer_thread;
     space_list reserved; // ranges of cached data that have space reserved, see reserve_data_space
     uint64_t stale_from; // from here on the cache might have old data from before the file was truncated, or UINT64_MAX
+    PKTHREAD flushing_thread; // for flush_cached_data
+    ULONG failed_flushes; // paging writes in a row that failed in flushing_thread
     uint64_t grown_from; // where the file ended before SetEndOfFile extended it, or UINT64_MAX. See alloc_grown_part.
     struct {
         uint64_t length, start, end;
