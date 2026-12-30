@@ -17,7 +17,7 @@ A fork of [WinBtrfs](https://github.com/maharmstone/btrfs), Mark Harmstone's Btr
 The fork is only tested on Windows 11 (x64). The original also supports older versions of Windows, 32-bit
 x86 and ARM.
 
-Please do not report problems with this fork to Mark Harmstone, they may well be the fork's own!
+DO NOT report problems with this fork to Mark Harmstone, they may well be the fork's own!
 
 ## Credits
 
