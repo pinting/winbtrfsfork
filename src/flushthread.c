@@ -7601,6 +7601,22 @@ static NTSTATUS flush_disk_caches(device_extension* Vcb, bool log) {
     return Status;
 }
 
+// This commit isn't going to be on devices that are missing. Record that as a write error, so that when they're
+// back, files without checksums get read from the others. See choose_copy.
+static void note_missing_devices(device_extension* Vcb) {
+    LIST_ENTRY* le;
+
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices) {
+        device* dev = CONTAINING_RECORD(le, device, list_entry);
+
+        if (!dev->devobj && dev->stats[BTRFS_DEV_STAT_WRITE_ERRS] == 0)
+            log_device_error(Vcb, dev, BTRFS_DEV_STAT_WRITE_ERRS);
+
+        le = le->Flink;
+    }
+}
+
 static NTSTATUS flush_changed_dev_stats(device_extension* Vcb, device* dev, PIRP Irp) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -8484,6 +8500,8 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
         ERR("add_root_item_to_cache returned %08lx\n", Status);
         return Status;
     }
+
+    note_missing_devices(Vcb);
 
     if (Vcb->stats_changed) {
         le = Vcb->devices.Flink;

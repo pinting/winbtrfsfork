@@ -5657,6 +5657,40 @@ static void calculate_sector_shift(device_extension* Vcb) {
     }
 }
 
+// Devices that have missed commits can have old data. For data without checksums we only know this from the
+// error counters, see choose_copy. Our own commits record it, see note_missing_devices, but other drivers might
+// not. If a device is behind by only one commit, this could also be because of a power cut while the superblocks
+// were being written.
+static void note_outdated_devices(device_extension* Vcb) {
+    pdo_device_extension* pdode = Vcb->vde->pdode;
+    LIST_ENTRY* le;
+
+    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices) {
+        device* dev = CONTAINING_RECORD(le, device, list_entry);
+        LIST_ENTRY* le2 = pdode->children.Flink;
+
+        while (le2 != &pdode->children) {
+            volume_child* vc = CONTAINING_RECORD(le2, volume_child, list_entry);
+
+            // we've already increased the superblock's generation by one
+            if (vc->devobj == dev->devobj && !dev->readonly && vc->generation + 2 < Vcb->superblock.generation) {
+                WARN("device %I64x has missed commits (generation %I64x, volume has %I64x)\n", dev->devitem.devid, vc->generation,
+                     Vcb->superblock.generation - 1);
+                log_device_error(Vcb, dev, BTRFS_DEV_STAT_WRITE_ERRS);
+            }
+
+            le2 = le2->Flink;
+        }
+
+        le = le->Flink;
+    }
+
+    ExReleaseResourceLite(&pdode->child_lock);
+}
+
 static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     PIO_STACK_LOCATION IrpSp;
     PDEVICE_OBJECT NewDeviceObject = NULL;
@@ -6295,6 +6329,9 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
         le = le->Flink;
     }
+
+    if (vde && !Vcb->readonly)
+        note_outdated_devices(Vcb);
 
     IoAcquireVpbSpinLock(&irql);
 

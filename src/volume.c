@@ -1606,6 +1606,7 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
 
     if (mounted) {
         device_extension* Vcb = mounted;
+        uint64_t stats[5];
 
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
@@ -1626,7 +1627,15 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
                 dev->disk_num = disk_num;
                 dev->part_num = part_num;
                 change_device(Vcb, dev, DeviceObject, FileObject);
+
+                RtlCopyMemory(stats, dev->stats, sizeof(stats));
                 init_device(Vcb, dev, false);
+                RtlCopyMemory(dev->stats, stats, sizeof(stats));
+
+                // what it has can be old, see choose_copy
+                if (!dev->readonly && (Vcb->need_write || sb->generation + 1 != Vcb->superblock.generation))
+                    log_device_error(Vcb, dev, BTRFS_DEV_STAT_WRITE_ERRS);
+
                 break;
             }
 
