@@ -13,10 +13,9 @@
 >
 > **Under development!**
 
-A fork of [WinBtrfs](https://github.com/maharmstone/btrfs). Reads and writes Btrfs file systems.
-Subvolumes, snapshots, compression and RAID work as well. It is only tested on Windows 11 (x64). The
-original also supports older versions of Windows, 32-bit x86 and ARM. The fork has not been tried on
-them.
+A fork of [WinBtrfs](https://github.com/maharmstone/btrfs), Mark Harmstone's Btrfs driver for Windows.
+The fork is only tested on Windows 11 (x64). The original also supports older versions of Windows, 32-bit
+x86 and ARM.
 
 Please do not report problems with this fork to Mark Harmstone, they may well be the fork's own!
 
@@ -45,23 +44,19 @@ which holds the tests and the other drivers:
 
 * A full disk is reported when a program writes. Accepted data isn't lost later.
 * `FlushFileBuffers` and write-through handles put data and metadata on the disk before they return.
-* If a commit fails, the disk keeps its last good state and the volume stays readable.
-* Data that a program forces to the disk goes into a small log (Btrfs' log tree), not into a whole
-  commit. After a crash the next mount takes it in. Linux can take it in, too.
-* A volume with changes that only Linux can replay is mounted read-only to keep them.
-* Volumes are read-only while hibernation or Fast Startup is on. Windows no longer writes over what
-  Linux has changed in the meantime.
+* Data that a program forces to the disk goes into a small log (Btrfs' log tree) instead of a whole
+  commit. After a crash the next mount takes it in, on Linux too.
+* If a commit fails, the disk keeps its last good state. The volume stays readable and is read-only until
+  it is mounted again.
 * "Safely remove" works. A disk that was pulled out can be plugged in again.
 * On USB disks set for quick removal (Windows' default), everything written is on the disk within
-  about a second. This makes writing to them slower. Other disks aren't affected.
+  about a second. This makes writing to them slower.
 * RAID copes with failing disks. Unreadable sectors are repaired from the other copies or the parity.
-  A disk that was away and missed commits is no longer mixed with the others.
+  A disk that missed commits is no longer mixed with the others.
 * Scrub repairs unreadable sectors at all RAID levels. Files can be written while a balance runs.
 * Send and receive keep renamed and replaced files, hard links, clones, times and modes.
-* Access rights, renames, sharing, oplocks, file times and streams follow NTFS more closely. Some
-  details still differ.
+* Access rights, renames, sharing, oplocks, file times and streams follow NTFS more closely.
 * Running out of memory in the middle of an operation is handled.
-* A [`btrfs` command](#commands) is used like the one on Linux.
 
 ## Features
 
@@ -77,44 +72,33 @@ which holds the tests and the other drivers:
 * Free space cache, free space tree, block group tree, metadata UUID, mixed block groups, no-holes and
   skinny metadata
 * TRIM
-* The [`btrfs` command](#commands)
-* Formatting from the command line with `mkbtrfs` or Windows' own `format /fs:btrfs`. Explorer can't
-  format a volume as Btrfs.
+* A [`btrfs` command](#commands) like the one on Linux
+* [Formatting](#formatting) with `mkbtrfs`
 * Explorer menus for subvolumes, snapshots, send, receive and reflink copies as well as property pages
   for files and volumes
 
 ## Limitations
 
-* While hibernation is on (Windows' default on most machines), volumes are mounted read-only. Linux
-  can change a volume while Windows is off and Windows must not go on with what it remembered. Turn
-  off hibernation and Fast Startup with `powercfg /h off`, then restart or run
+* Volumes are read-only while hibernation or Fast Startup is on because Linux could change them while
+  Windows is off. After turning both off (see [Installing](#installing)), restart or run
   `fsutil volume dismount X:`.
-* If you turn hibernation on later, volumes are dismounted before Windows sleeps, hibernates or shuts
-  down. They come back read-only.
-* Volumes on USB and other removable disks aren't mounted unless you allow them with
-  `--allow-removable` when installing. If such a disk is pulled out, what isn't written yet is lost.
-* A log that Linux left after a crash is taken in if it has changes of files' data or plain new files.
-  With anything else in it, the volume is mounted read-only without the last changes that programs had
-  saved with `fsync`. Mount it in Linux once and it mounts read-write again.
-* If a commit fails because the disk refuses writes or Windows is out of memory, the volume is
-  read-only until it is mounted again.
-* Locking or dismounting a volume can fail while files are open, for example while an antivirus scans
-  them.
+* Volumes on USB and other removable disks are only mounted if you allow it when installing. Pulling
+  out a disk loses what isn't written yet.
+* If Linux crashed, its log is taken in if it only has changed data and plain new files. With anything
+  else in it, the volume is read-only and lacks the last changes that programs saved with `fsync`.
+  Mounting it in Linux once fixes this.
+* Windows uses the ACLs and doesn't enforce Linux' permissions.
 * Quotas aren't supported and their counts aren't updated.
 * Volumes with zones, simple quotas, the RAID stripe tree or the second version of the extent tree
-  aren't mounted. Volumes with an unknown read-only compatible feature are mounted read-only.
+  aren't mounted. Volumes with an unknown read-only compatible feature are read-only.
 * Files with fs-verity are read-only and aren't verified.
-* Defragmentation and Windows transactions (TxF) aren't supported. There are no object IDs, no short
-  names (8.3), no change journal and no EFS.
-* RAID on USB disks and other removable ones also needs partitions of a Linux type. With a Windows
-  type such as basic data the volume isn't mounted.
-* Volumes on LVM aren't found. Linux' software RAID (md) isn't supported. If its metadata is at the end
-  of the disk (versions 0.90 and 1.0), each half of a mirror looks like a volume of its own. Don't use
-  it in Windows because writing to one half makes the two differ.
-* Windows uses the ACLs and doesn't enforce Linux' permissions.
+* There is no defragmentation, no transactions (TxF), no object IDs, no short names (8.3), no change
+  journal and no EFS.
+* RAID on removable disks needs partitions of a Linux type.
+* Volumes on LVM aren't found.
+* Don't use Linux' software RAID (md). With its metadata at the end of the disk (versions 0.90 and 1.0)
+  each half of a mirror looks like a volume of its own and writing to one makes the two differ.
 * File names have to be UTF-8 (Linux' default).
-* Replacing or uninstalling `btrfs.sys` takes a restart because Windows doesn't unload file system
-  drivers.
 
 ## Building
 
@@ -127,23 +111,23 @@ git submodule update --init
 make
 ```
 
-`clang` targeting MinGW-w64 builds the driver (for SEH support in kernel mode) and GCC its tools. The
-test-signed files are written to `dist`.
+`clang` builds the driver (for SEH support in kernel mode) and GCC its tools. The test-signed files go to
+`dist`.
 
 ## Installing
 
 Copy the contents of `dist` into one folder on the Windows machine (for example `C:\winbtrfs`).
 
 1. Back up the disks you want to use. To try the driver without writing anything, set `Readonly` to 1
-   after installing (see [Configuration](#configuration)) and restart.
+   after installing (see [Configuration](#configuration)).
 2. If BitLocker protects the system drive, suspend it with `manage-bde -protectors -disable C:`.
-   Otherwise changing the boot configuration can trigger BitLocker recovery.
-3. Turn off Secure Boot in the firmware settings. Windows doesn't allow test signing while it is on.
+   Otherwise it can ask for the recovery key after the next restart.
+3. Turn off Secure Boot in the firmware settings. It doesn't allow test signing.
 4. Turn off hibernation and Fast Startup with `powercfg /h off`.
 5. If Microsoft Defender quarantines the driver, exclude it (PowerShell):
    `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\btrfs.sys`
 6. If Mark Harmstone's WinBtrfs is installed, uninstall it and restart.
-7. Run `install.bat`. It asks for administrator rights if it needs them.
+7. Run `install.bat`.
 
    ```
    install.bat [--uid N] [--file-mode MODE] [--dir-mode MODE] [--allow-removable | --no-removable]
@@ -159,17 +143,15 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
    | Permissions of new folders | `--dir-mode MODE` | 755 |
    | Mount USB and other removable disks | `--allow-removable`, `--no-removable` | no |
 
-   This installs the driver, the Explorer extension and `mkbtrfs` and maps your Windows account and
-   Administrators to the Linux user. The `btrfs` command and `uninstall-winbtrfs.bat` go to
-   `C:\opt\bin`, which is added to the system `PATH`. The installer lets only administrators change
-   that folder and stops if it finds a file there that an administrator didn't put there.
+   Your Windows account and Administrators are mapped to the Linux user. The `btrfs` command and
+   `uninstall-winbtrfs.bat` go to `C:\opt\bin`, which is added to the system `PATH`. Only
+   administrators can change this folder. The installer stops if it finds a file there that an
+   administrator didn't put there.
 
    The driver is signed with a certificate made on your machine. Its private key is deleted right away.
-8. Restart Windows. `sc query btrfs` then shows the driver as `RUNNING` and Btrfs partitions get drive
-   letters.
+8. Restart Windows. Btrfs partitions then get drive letters.
 
-For Btrfs inside a LUKS container, install [WinLUKS](https://github.com/pinting/winluks) as well and
-open the container with it. WinBtrfsFork then mounts the decrypted volume.
+For Btrfs inside a LUKS container, open it with [WinLUKS](https://github.com/pinting/winluks).
 
 To uninstall, run `C:\opt\bin\uninstall-winbtrfs.bat` and restart. Once no test-signed driver is
 installed, turn test signing off with `bcdedit /set testsigning off`.
@@ -177,7 +159,7 @@ installed, turn test signing off with `bcdedit /set testsigning off`.
 ## Configuration
 
 The settings are DWORDs in `HKLM\SYSTEM\CurrentControlSet\Services\btrfs`. Restart Windows after
-changing them. To change a setting for a single volume, use the subkey named after its UUID
+changing them. Settings for a single volume go into the subkey named after its UUID
 (`btrfs filesystem show` prints it). Those marked with * always apply to all volumes.
 
 | Value | Meaning | Default |
@@ -200,10 +182,10 @@ changing them. To change a setting for a single volume, use the subkey named aft
 | `NoRootDir` | 1: no hidden folder `$Root` if another subvolume is mounted as the root | 0 |
 | `SkipBalance` | 1: don't go on with an interrupted balance | 0 |
 
-Two subkeys map Windows accounts to Linux ones: `Mappings` holds user IDs and `GroupMappings` holds
-group IDs. Their values are DWORDs named after the account's SID (`whoami /user` and `whoami /groups`
-print them). `install.bat` fills in yours. Programs that run as administrator create files as
-Administrators (`S-1-5-32-544`).
+The subkeys `Mappings` and `GroupMappings` map Windows accounts to Linux user and group IDs. Their
+values are DWORDs named after the account's SID (`whoami /user` and `whoami /groups` print them).
+`install.bat` fills in yours. Programs that run as administrator create files as Administrators
+(`S-1-5-32-544`).
 
 To use Linux' permissions in WSL, put this in `/etc/wsl.conf` there and restart:
 
@@ -215,7 +197,7 @@ options = "metadata"
 
 ## Commands
 
-`btrfs` works as on Linux. Open a new prompt after installing. Most commands need an elevated one.
+Open a new prompt after installing. Most commands need an elevated one.
 
 ```
 btrfs subvolume create E:\work
@@ -249,7 +231,7 @@ btrfs filesystem usage E:\
 
 ## Formatting
 
-`mkbtrfs` creates an empty Btrfs volume. `install.bat` installs it. Run it from an elevated prompt:
+From an elevated prompt:
 
 ```
 mkbtrfs <device> [label] [options]
@@ -273,35 +255,29 @@ EVERYTHING ON IT WILL BE LOST. Type YES to go on: YES
 Completed successfully.
 ```
 
-* It shows what is on the device and only starts after `YES` in capital letters. With anything else
-  nothing is changed. Without a console to ask on, it refuses unless you add `/yes`.
-* It says so before asking if files on the volume are open. After `YES` it dismounts the volume anyway
-  and the programs lose them.
-* It refuses a mounted Btrfs volume that has several devices. If you give a partition or disk by its
-  number, it also refuses if a mounted Btrfs volume is on it. Use the drive letter in this case.
+* If files on the volume are open, it warns you first. After `YES` the programs lose them.
+* It refuses mounted Btrfs volumes with several devices. Give the others by their drive letter, not by
+  the number of the partition.
 * On an SSD the whole partition is TRIMmed first.
-* It creates volumes with one device. Add more with `btrfs device add` and convert them to RAID with
+* For RAID, add devices with `btrfs device add` and run
   `btrfs balance start -dconvert=raid1 -mconvert=raid1 E:\`.
-* To format the inside of a LUKS container, give the drive letter of the open container.
-  [WinLUKS](https://github.com/pinting/winluks#creating-containers) creates both in one go with
-  `winluks format --fs btrfs`.
-* Windows' own `format E: /fs:btrfs /q` works as well and asks first.
+* In an open LUKS container, give the container's drive letter. `winluks format --fs btrfs`
+  [creates both](https://github.com/pinting/winluks#creating-containers) in one go.
+* Windows' own `format E: /fs:btrfs /q` works as well. Explorer's Format menu doesn't offer Btrfs.
 
 `mkbtrfs` without arguments lists the options for turning single features on and off. Exit codes: 0
-success, 1 error or nothing was formatted.
-
-Explorer's Format menu doesn't offer Btrfs.
+success, 1 error or cancelled.
 
 ## Troubleshooting
 
-* To give a volume a drive letter or change it, open the Btrfs tab of its Properties in Explorer. Disk
-  Management doesn't show Btrfs volumes.
-* If nothing appears at all, other software for Linux file systems (Paragon's for example) may have
-  turned off automatic mounting. Uninstall it and run `automount enable` in `diskpart`.
-* To get a log from the driver, install a build made with `make BUILD_TYPE=Debug`. In the registry key
-  above, set `DebugLogLevel` to 1 (errors), 2 (warnings) or 3 (everything). Then set the string
-  `LogFile` to a file on another volume (`\??\C:\btrfs.log`) or `LogDevice` to a serial port
-  (`\Device\Serial0`).
+* Disk Management doesn't show Btrfs volumes. Change drive letters in the Btrfs tab of the volume's
+  Properties in Explorer.
+* If no volume appears, check with `sc query btrfs` that the driver is running. Other software for Linux
+  file systems (Paragon's for example) may have turned off automatic mounting. Uninstall it and run
+  `automount enable` in `diskpart`.
+* For a log, install a build made with `make BUILD_TYPE=Debug`. In the registry key above, set
+  `DebugLogLevel` to 1 (errors), 2 (warnings) or 3 (everything). Then set the string `LogFile` to a file
+  on another volume (`\??\C:\btrfs.log`) or `LogDevice` to a serial port (`\Device\Serial0`).
 
 ## Licence
 
