@@ -428,3 +428,4 @@ image after the test.
 | `40d68a92` | A balance could make a volume readonly if files were written at the same time, mostly with the old free space cache. | The trees kept in memory by a commit were not found by their new address, and pointed to blocks that had been moved. | B32 |
 | `1dc26285` | If a disk stopped accepting writes, all programs writing to the volume could hang for minutes. | Windows retries each failed write about 30 times, and we held the lock of the trees until it gave up. | F49 |
 | `fd4c6148` | The same with a big file: writing it to such a disk could still take half a minute until the program got the error. | Windows tries every page by itself after a failure. | F49 |
+| `80ea84f9` | `mkbtrfs \Device\HarddiskN\PartitionM` formatted a partition whose Btrfs volume was still mounted, and the driver kept writing to it. | Only volumes with several devices were checked. | B2 |
