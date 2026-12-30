@@ -25,10 +25,16 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stringapiset.h>
+#include <wincon.h>
 #include "resource.h"
 #include "../btrfs.h"
 
 #define UBTRFS_DLL L"ubtrfs.dll"
+
+#ifndef FSCTL_LOCK_VOLUME
+#define FSCTL_LOCK_VOLUME               CTL_CODE(FILE_DEVICE_FILE_SYSTEM,  6, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define FSCTL_UNLOCK_VOLUME             CTL_CODE(FILE_DEVICE_FILE_SYSTEM,  7, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
 
 // These are undocumented, and what comes from format.exe
 typedef struct {
@@ -62,8 +68,10 @@ typedef void (__stdcall* pSetCompatROFlags)(uint64_t compat_ro_flags);
 typedef void (__stdcall* pSetCsumType)(uint16_t csum_type);
 
 static void print_string(FILE* f, int resid, ...) {
-    WCHAR s[1024], t[1024];
+    WCHAR s[1024], t[1024 + 1];
     va_list ap;
+    HANDLE out = GetStdHandle(f == stderr ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+    DWORD mode;
 
     if (!LoadStringW(GetModuleHandle(NULL), resid, s, sizeof(s) / sizeof(WCHAR))) {
         fprintf(stderr, "LoadString failed (error %lu)\n", GetLastError());
@@ -71,11 +79,105 @@ static void print_string(FILE* f, int resid, ...) {
     }
 
     va_start(ap, resid);
-    vswprintf(t, sizeof(t) / sizeof(WCHAR), s, ap);
-
-    fwprintf(f, L"%s\n", t);
+    t[0] = 0;
+    vswprintf(t, (sizeof(t) / sizeof(WCHAR)) - 1, s, ap);
 
     va_end(ap);
+
+    if (resid != IDS_CONFIRM) // the answer is on the same line
+        wcscat(t, L"\n");
+
+    // fwprintf stops at characters that aren't in the code page, which labels can have
+    if (GetConsoleMode(out, &mode)) {
+        fflush(f);
+        WriteConsoleW(out, t, (DWORD)wcslen(t), &mode, NULL);
+    } else
+        fwprintf(f, L"%s", t);
+}
+
+// other programs often have something open for a moment, such as virus scanners
+static bool is_in_use(HANDLE h) {
+    DWORD ret;
+
+    for (unsigned int i = 0; i < 10; i++) {
+        if (DeviceIoControl(h, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL)) {
+            DeviceIoControl(h, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL);
+            return false;
+        }
+
+        Sleep(200);
+    }
+
+    return true;
+}
+
+// Shows what is on the device and asks whether to go on. nt_path is \??\X: or \Device\...
+static bool confirm_format(const WCHAR* nt_path) {
+    static const WCHAR dos_prefix[] = L"\\??\\";
+    const size_t dos_len = (sizeof(dos_prefix) / sizeof(WCHAR)) - 1;
+    bool dos = !wcsncmp(nt_path, dos_prefix, dos_len);
+    const WCHAR* name = dos ? nt_path + dos_len : nt_path;
+    WCHAR path[300], fs[MAX_PATH + 1], label[MAX_PATH + 1], answer[16];
+    HANDLE h, in = GetStdHandle(STD_INPUT_HANDLE);
+    GET_LENGTH_INFORMATION gli;
+    DWORD mode, ret;
+    double size;
+    const WCHAR* unit = L"MiB";
+    bool in_use;
+
+    if (!GetConsoleMode(in, &mode)) {
+        print_string(stderr, IDS_NOBODY_TO_ASK, name);
+        return false;
+    }
+
+    wcscpy(path, dos ? L"\\\\.\\" : L"\\\\?\\GLOBALROOT");
+    wcscat(path, name);
+
+    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+
+    if (h == INVALID_HANDLE_VALUE || !DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), &ret, NULL)) {
+        print_string(stderr, IDS_CANT_OPEN, name, GetLastError());
+
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+
+        return false;
+    }
+
+    size = (double)gli.Length.QuadPart / (1 << 20);
+
+    if (size >= 1024) {
+        size /= 1024;
+        unit = L"GiB";
+    }
+
+    in_use = is_in_use(h);
+    CloseHandle(h);
+
+    wcscat(path, L"\\");
+
+    if (!GetVolumeInformationW(path, label, sizeof(label) / sizeof(WCHAR), NULL, NULL, NULL, fs, sizeof(fs) / sizeof(WCHAR)))
+        print_string(stdout, IDS_HOLDS_NOTHING, name, size, unit);
+    else if (label[0] != 0)
+        print_string(stdout, IDS_HOLDS_LABEL, name, size, unit, fs, label);
+    else
+        print_string(stdout, IDS_HOLDS, name, size, unit, fs);
+
+    if (in_use)
+        print_string(stdout, IDS_IN_USE);
+
+    print_string(stdout, IDS_CONFIRM);
+    fflush(stdout);
+
+    if (!ReadConsoleW(in, answer, sizeof(answer) / sizeof(WCHAR), &ret, NULL))
+        ret = 0;
+
+    if (ret < 4 || wcsncmp(answer, L"YES", 3) || (answer[3] != '\r' && answer[3] != '\n')) {
+        print_string(stdout, IDS_NOT_CONFIRMED);
+        return false;
+    }
+
+    return true;
 }
 
 int main(int argc, char** argv) {
@@ -89,7 +191,7 @@ int main(int argc, char** argv) {
     DSTRING labelds, rootds;
     ULONG sector_size = 0, node_size = 0;
     int i;
-    bool invalid_args = false;
+    bool invalid_args = false, ask = true;
     uint64_t incompat_flags = BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF | BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA |
                               BTRFS_FEATURE_INCOMPAT_NO_HOLES;
     uint64_t compat_ro_flags = BTRFS_FEATURE_COMPAT_RO_FREE_SPACE_TREE;
@@ -110,7 +212,9 @@ int main(int argc, char** argv) {
                 } else
                     strcpy(cmd, argv[i] + 1);
 
-                if (!_stricmp(cmd, "sectorsize")) {
+                if (!_stricmp(cmd, "yes"))
+                    ask = false;
+                else if (!_stricmp(cmd, "sectorsize")) {
                     if (!colon || colon[1] == 0) {
                         print_string(stdout, IDS_NO_SECTOR_SIZE);
                         invalid_args = true;
@@ -364,10 +468,13 @@ int main(int argc, char** argv) {
 
     rootds.string = drive.Buffer;
 
+    if (ask && !confirm_format(drive.Buffer))
+        return 1;
+
     success = FormatEx(&rootds, NULL, &opts, 0);
 
     if (!success) {
-        print_string(stderr, IDS_FORMATEX_ERROR);
+        print_string(stderr, IDS_FORMATEX_ERROR, GetLastError());
         return 1;
     }
 

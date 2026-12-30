@@ -264,15 +264,21 @@ mkbtrfs <device> [label] [options]
 | `/nodesize:N` | Size of the metadata blocks in bytes (default: 16384) |
 | `/blockgrouptree` | Makes large volumes mount faster. Linux needs a kernel from 6.1 on |
 | `/mixed` | Keeps data and metadata together, for very small volumes |
+| `/yes` | Formats without asking first, for scripts |
 
 ```
 C:\> mkbtrfs E: Games
+E:, 931.5 GiB, holds the NTFS volume "Old".
+EVERYTHING ON IT WILL BE LOST. Type YES to go on: YES
 Completed successfully.
 ```
 
-* **It starts at once and doesn't ask.** Check the device first. If files on the volume are open, it
-  dismounts the volume anyway and the programs lose them.
-* It refuses a mounted Btrfs volume that has several devices.
+* It shows what is on the device and only starts after `YES` in capital letters. With anything else
+  nothing is changed. Without a console to ask on, it refuses unless you add `/yes`.
+* It says so before asking if files on the volume are open. After `YES` it dismounts the volume anyway
+  and the programs lose them.
+* It refuses a mounted Btrfs volume that has several devices. If you give a partition or disk by its
+  number, it also refuses if a mounted Btrfs volume is on it. Use the drive letter in this case.
 * On an SSD the whole partition is TRIMmed first.
 * It creates volumes with one device. Add more with `btrfs device add` and convert them to RAID with
   `btrfs balance start -dconvert=raid1 -mconvert=raid1 E:\`.

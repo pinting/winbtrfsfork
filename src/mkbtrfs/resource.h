@@ -18,6 +18,14 @@
 #define IDS_USAGE2                      114
 #define IDS_NO_CSUM                     115
 #define IDS_INVALID_CSUM_TYPE           116
+#define IDS_CANT_OPEN                   117
+#define IDS_NOBODY_TO_ASK               118
+#define IDS_HOLDS                       119
+#define IDS_HOLDS_LABEL                 120
+#define IDS_HOLDS_NOTHING               121
+#define IDS_IN_USE                      122
+#define IDS_CONFIRM                     123
+#define IDS_NOT_CONFIRMED               124
 
 // Next default values for new objects
 //
