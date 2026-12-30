@@ -6930,6 +6930,30 @@ exit:
     return Status;
 }
 
+// Programs can ask for write-through when they open a file, or with each write to an I/O ring.
+static bool is_write_through(PIRP Irp) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+
+    return IrpSp->FileObject->Flags & FO_WRITE_THROUGH || IrpSp->Flags & SL_WRITE_THROUGH;
+}
+
+// The data of a write-through write has to be on disk, and findable, when the call returns. The cache manager
+// only knows about it if it's for the whole handle, and otherwise hasn't written the data yet.
+static NTSTATUS finish_write_through(device_extension* Vcb, PIRP Irp) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    fcb* fcb = IrpSp->FileObject->FsContext;
+
+    if (!(Irp->Flags & IRP_NOCACHE) && !(IrpSp->FileObject->Flags & FO_WRITE_THROUGH)) {
+        LONGLONG start = IrpSp->Parameters.Write.ByteOffset.QuadPart;
+        NTSTATUS Status = flush_cached_data(fcb, start < 0 ? 0 : start, start < 0 ? 0 : IrpSp->Parameters.Write.Length);
+
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    return commit_for_flush(Vcb, fcb, Flush_File, Irp);
+}
+
 NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_write) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status = write_file_once(Vcb, Irp, wait, deferred_write);
@@ -6954,10 +6978,10 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
         } while (Status == STATUS_CANT_WAIT && tries < 50);
     }
 
-    // FILE_FLAG_WRITE_THROUGH: the data has to be on disk, and findable, when the call returns
-    if (NT_SUCCESS(Status) && Status != STATUS_PENDING && IrpSp->FileObject->Flags & FO_WRITE_THROUGH &&
+    // for an MDL write, the caller hasn't filled the pages yet
+    if (NT_SUCCESS(Status) && Status != STATUS_PENDING && is_write_through(Irp) && !(IrpSp->MinorFunction & IRP_MN_MDL) &&
         !(Irp->Flags & IRP_PAGING_IO) && IoGetTopLevelIrp() == Irp)
-        Status = commit_for_flush(Vcb, IrpSp->FileObject->FsContext, Flush_File, Irp);
+        Status = finish_write_through(Vcb, Irp);
 
     return Status;
 }
@@ -7145,7 +7169,7 @@ static bool start_side_write(device_extension* Vcb, PIRP Irp) {
     NTSTATUS Status;
     KIRQL irql;
 
-    if (!(Irp->Flags & IRP_NOCACHE) || Irp->Flags & IRP_PAGING_IO || FileObject->Flags & FO_WRITE_THROUGH || !Irp->MdlAddress ||
+    if (!(Irp->Flags & IRP_NOCACHE) || Irp->Flags & IRP_PAGING_IO || is_write_through(Irp) || !Irp->MdlAddress ||
         !(Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL)) || length == 0 ||
         length > MAX_SIDE_WRITE || IrpSp->Parameters.Write.ByteOffset.QuadPart < 0 || IoGetTopLevelIrp() != Irp ||
         !may_write_beside(Vcb, FileObject, start, length) || !FsRtlCheckLockForWriteAccess(&fcb->lock, Irp))
@@ -7366,8 +7390,8 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
             Irp->MdlAddress = NULL;
             Status = STATUS_SUCCESS;
 
-            if (FileObject->Flags & FO_WRITE_THROUGH && top_level)
-                Status = commit_for_flush(Vcb, fcb, Flush_File, Irp);
+            if (is_write_through(Irp) && top_level)
+                Status = finish_write_through(Vcb, Irp);
         } else {
             Status = Irp->Flags & IRP_PAGING_IO ? STATUS_SUCCESS : wait_for_oplock(fcb, Irp, false);
 
