@@ -81,7 +81,7 @@ static void get_uuid(uint8_t* uuid) {
     }
 }
 
-static NTSTATUS snapshot_tree_copy(device_extension* Vcb, uint64_t addr, root* subvol,
+static NTSTATUS snapshot_tree_copy(device_extension* Vcb, uint64_t addr, uint64_t generation, root* subvol,
                                    uint64_t* newaddr, PIRP Irp) {
     uint8_t* buf;
     NTSTATUS Status;
@@ -100,7 +100,7 @@ static NTSTATUS snapshot_tree_copy(device_extension* Vcb, uint64_t addr, root* s
     wtc.parity1 = wtc.parity2 = wtc.scratch = NULL;
     wtc.mdl = wtc.parity1_mdl = wtc.parity2_mdl = NULL;
 
-    Status = read_data(Vcb, addr, Vcb->superblock.nodesize, NULL, true, buf, NULL, NULL, Irp, 0, false, NormalPagePriority);
+    Status = read_data(Vcb, addr, Vcb->superblock.nodesize, NULL, true, buf, NULL, NULL, Irp, generation, false, NormalPagePriority);
     if (!NT_SUCCESS(Status)) {
         ERR("read_data returned %08lx\n", Status);
         goto end;
@@ -358,7 +358,7 @@ static NTSTATUS do_create_snapshot(device_extension* Vcb, PFILE_OBJECT parent, f
         return Status;
     }
 
-    Status = snapshot_tree_copy(Vcb, subvol->root_item.bytenr, r, &address, Irp);
+    Status = snapshot_tree_copy(Vcb, subvol->root_item.bytenr, subvol->root_item.generation, r, &address, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("snapshot_tree_copy returned %08lx\n", Status);
         return Status;

@@ -687,7 +687,7 @@ static NTSTATUS write_metadata_items(_Requires_exclusive_lock_held_(_Curr_->tree
         }
 
         Status = read_data(Vcb, mr->address, Vcb->superblock.nodesize, NULL, true, (uint8_t*)mr->data,
-                           c && mr->address >= c->offset && mr->address < c->offset + c->chunk_item->length ? c : NULL, &pc, NULL, 0, false, NormalPagePriority);
+                           c && mr->address >= c->offset && mr->address < c->offset + c->chunk_item->length ? c : NULL, &pc, NULL, mr->ei->generation, false, NormalPagePriority);
         if (!NT_SUCCESS(Status)) {
             ERR("read_data returned %08lx\n", Status);
             return Status;
