@@ -280,6 +280,15 @@ static void look_at_contents(HANDLE h, const WCHAR* nt_path, device_info* info) 
         swprintf(root, sizeof(root) / sizeof(WCHAR), L"\\\\?\\GLOBALROOT%ls\\", nt_path);
 
     if (GetVolumeInformationW(root, info->label, MAX_PATH + 1, NULL, NULL, NULL, info->fs, MAX_PATH + 1)) {
+        WCHAR* c = info->label;
+
+        while (*c) { // a carriage return could hide the start of the line
+            if (iswcntrl(*c))
+                *c = '?';
+
+            c++;
+        }
+
         info->contents = info->label[0] ? IDS_HOLDS_LABEL : IDS_HOLDS;
         return;
     }
@@ -302,37 +311,24 @@ static void look_at_contents(HANDLE h, const WCHAR* nt_path, device_info* info) 
     free(buf);
 }
 
-static int check_open_device(HANDLE h, const WCHAR* nt_path, device_info* info, DWORD* err) {
+static bool get_size(HANDLE h, uint64_t* size) {
     GET_LENGTH_INFORMATION gli;
+
+    if (!query(h, IOCTL_DISK_GET_LENGTH_INFO, &gli, sizeof(gli)))
+        return false;
+
+    *size = gli.Length.QuadPart;
+
+    return true;
+}
+
+static int check_use(HANDLE h, const WCHAR* name) {
     STORAGE_DEVICE_NUMBER sdn;
     VOLUME_DISK_EXTENTS vde;
-    WCHAR name[MAX_PATH];
-    HANDLE volume;
     bool ours;
-
-    if (!query(h, IOCTL_DISK_GET_LENGTH_INFO, &gli, sizeof(gli))) {
-        *err = GetLastError();
-        return IDS_CANT_OPEN;
-    }
-
-    info->size = gli.Length.QuadPart;
 
     if (!query(h, IOCTL_DISK_IS_WRITABLE, NULL, 0) && GetLastError() == ERROR_WRITE_PROTECT)
         return IDS_READ_ONLY;
-
-    // A mounted filesystem can answer with the name of the partition below. Without access rights this opens the
-    // volume itself.
-    name[0] = 0;
-    volume = open_device(nt_path, 0);
-
-    if (volume != INVALID_HANDLE_VALUE) {
-        if (!get_name(volume, name))
-            name[0] = 0;
-
-        CloseHandle(volume);
-    }
-
-    find_letter(name, info);
 
     ours = !_wcsnicmp(name, BTRFS_VOLUMES, (sizeof(BTRFS_VOLUMES) / sizeof(WCHAR)) - 1);
 
@@ -359,6 +355,7 @@ static int check_open_device(HANDLE h, const WCHAR* nt_path, device_info* info, 
 }
 
 int check_device(const WCHAR* nt_path, HANDLE* h, device_info* info, DWORD* err) {
+    HANDLE volume;
     int ret;
 
     memset(info, 0, sizeof(*info));
@@ -369,7 +366,24 @@ int check_device(const WCHAR* nt_path, HANDLE* h, device_info* info, DWORD* err)
         return *err == ERROR_SHARING_VIOLATION ? IDS_IN_USE : IDS_CANT_OPEN;
     }
 
-    ret = check_open_device(*h, nt_path, info, err);
+    // A mounted filesystem can answer with the name of the partition below. Without access rights this opens the
+    // volume itself.
+    volume = open_device(nt_path, 0);
+
+    if (volume != INVALID_HANDLE_VALUE) {
+        if (!get_name(volume, info->name))
+            info->name[0] = 0;
+
+        CloseHandle(volume);
+    }
+
+    find_letter(info->name, info);
+
+    if (!get_size(*h, &info->size)) {
+        *err = GetLastError();
+        ret = IDS_CANT_OPEN;
+    } else
+        ret = check_use(*h, info->name);
 
     if (ret == 0)
         look_at_contents(*h, nt_path, info);
@@ -377,4 +391,15 @@ int check_device(const WCHAR* nt_path, HANDLE* h, device_info* info, DWORD* err)
         CloseHandle(*h);
 
     return ret;
+}
+
+int check_device_again(HANDLE h, const device_info* info, DWORD* err) {
+    uint64_t size;
+
+    if (!get_size(h, &size)) {
+        *err = GetLastError();
+        return IDS_CANT_OPEN;
+    }
+
+    return size == info->size ? check_use(h, info->name) : IDS_IN_USE;
 }

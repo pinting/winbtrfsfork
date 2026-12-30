@@ -432,6 +432,13 @@ int main(void) {
     if (mo.ask && !confirm_format(mo.device, &info))
         return EXIT_UNCHANGED;
 
+    reason = check_device_again(h, &info, &err);
+
+    if (reason != 0) {
+        print_string(stderr, reason, mo.device, err);
+        return EXIT_UNCHANGED;
+    }
+
     memset(&opts, 0, sizeof(options));
 
     if (mo.label && mo.label[0] != 0) {
