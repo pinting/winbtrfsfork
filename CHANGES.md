@@ -429,3 +429,4 @@ image after the test.
 | `1dc26285` | If a disk stopped accepting writes, all programs writing to the volume could hang for minutes. | Windows retries each failed write about 30 times, and we held the lock of the trees until it gave up. | F49 |
 | `fd4c6148` | The same with a big file: writing it to such a disk could still take half a minute until the program got the error. | Windows tries every page by itself after a failure. | F49 |
 | `80ea84f9` | `mkbtrfs \Device\HarddiskN\PartitionM` formatted a partition whose Btrfs volume was still mounted, and the driver kept writing to it. | Only volumes with several devices were checked. | B2 |
+| `8a89f202` | `mkbtrfs` reported success if an argument was wrong, although it had not formatted anything. | It returned 0 after showing the usage. | B2 |
