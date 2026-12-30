@@ -5754,6 +5754,7 @@ NTSTATUS flush_cached_data(fcb* fcb, uint64_t start, uint64_t length) {
             LARGE_INTEGER offset = { .QuadPart = (LONGLONG)start };
 
             fcb->failed_flushes = 0;
+            fcb->failed_at = UINT64_MAX;
             fcb->flushing_thread = KeGetCurrentThread();
 
             CcFlushCache(&fcb->nonpaged->segment_object, &offset, (ULONG)piece, &iosb);
@@ -7405,13 +7406,16 @@ fail:
 }
 
 // Even without waiting, Windows still tries every single page, which takes 40 seconds for 16 MB. So
-// flush_cached_data gives up after as many failures of its own. Programs get the error either way, and have to
-// write the data again: after a failed flush Windows treats the pages as if they had been written.
+// flush_cached_data gives up once it couldn't write as many different places in a row. Attempts for the same
+// place only count once, or else a few bad sectors would keep the good ones after them from being written.
+//
+// Programs get the error either way, and have to write the data again: after a failed flush Windows treats the
+// pages as if they had been written.
 static bool has_flush_failed(fcb* fcb) {
     return fcb->flushing_thread == KeGetCurrentThread() && fcb->failed_flushes > MAX_FAILED_WRITES;
 }
 
-static NTSTATUS check_failing_device(device_extension* Vcb, fcb* fcb, NTSTATUS Status) {
+static NTSTATUS check_failing_device(device_extension* Vcb, fcb* fcb, uint64_t offset, NTSTATUS Status) {
     bool flushing = fcb->flushing_thread == KeGetCurrentThread();
 
     if (NT_SUCCESS(Status)) {
@@ -7420,8 +7424,10 @@ static NTSTATUS check_failing_device(device_extension* Vcb, fcb* fcb, NTSTATUS S
         if (flushing)
             fcb->failed_flushes = 0;
     } else if (Status == STATUS_CRC_ERROR || Status == STATUS_DEVICE_DATA_ERROR) {
-        if (flushing)
+        if (flushing && fcb->failed_at != offset) {
+            fcb->failed_at = offset;
             fcb->failed_flushes++;
+        }
 
         if (InterlockedIncrement(&Vcb->failed_writes) > MAX_FAILED_WRITES)
             return STATUS_IO_DEVICE_ERROR;
@@ -7565,7 +7571,7 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     }
 
     if (Irp->Flags & IRP_PAGING_IO)
-        Status = check_failing_device(Vcb, fcb, Status);
+        Status = check_failing_device(Vcb, fcb, IrpSp->Parameters.Write.ByteOffset.QuadPart, Status);
 
 end:
     Irp->IoStatus.Status = Status;
