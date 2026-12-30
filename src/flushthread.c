@@ -6382,9 +6382,6 @@ static NTSTATUS partial_stripe_read(device_extension* Vcb, chunk* c, partial_str
             if (!NT_SUCCESS(Status)) {
                 ERR("sync_read_phys returned %08lx\n", Status);
 
-                if (IoIsErrorUserInduced(Status))
-                    return Status;
-
                 log_device_error(Vcb, c->devices[stripe], BTRFS_DEV_STAT_READ_ERRS);
                 rebuild = true;
             }
@@ -6550,9 +6547,6 @@ static void check_kept_sectors(device_extension* Vcb, chunk* c, partial_stripe* 
 // Whether the other disks make up for one that we couldn't write to
 static bool partial_stripe_write_failed(device_extension* Vcb, device* dev, NTSTATUS Status, uint16_t* failed, uint16_t allowed) {
     ERR("write_data_phys returned %08lx\n", Status);
-
-    if (IoIsErrorUserInduced(Status))
-        return false;
 
     log_device_error(Vcb, dev, BTRFS_DEV_STAT_WRITE_ERRS);
     (*failed)++;

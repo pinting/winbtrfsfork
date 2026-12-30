@@ -2716,12 +2716,15 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
     if (diskacc)
         fFsRtlUpdateDiskCounters(total_reading, 0);
 
-    // check if any of the devices return a "user-induced" error
+    // If there's no other disk with this data, check if any of the devices returned a "user-induced" error, such
+    // as when there's no medium.
 
-    for (i = 0; i < ci->num_stripes; i++) {
-        if (context.stripes[i].status == ReadDataStatus_Error && IoIsErrorUserInduced(context.stripes[i].iosb.Status)) {
-            Status = context.stripes[i].iosb.Status;
-            goto exit;
+    if (allowed_missing == 0 || ci->type & BTRFS_BLOCK_GROUP_DUP) {
+        for (i = 0; i < ci->num_stripes; i++) {
+            if (context.stripes[i].status == ReadDataStatus_Error && IoIsErrorUserInduced(context.stripes[i].iosb.Status)) {
+                Status = context.stripes[i].iosb.Status;
+                goto exit;
+            }
         }
     }
 
