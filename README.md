@@ -77,8 +77,11 @@ which holds the tests and the other drivers:
 * Free space cache, free space tree, block group tree, metadata UUID, mixed block groups, no-holes and
   skinny metadata
 * TRIM
-* The [`btrfs` command](#commands), `mkbtrfs`, Windows' own `format /fs:btrfs` and Explorer menus and
-  property pages
+* The [`btrfs` command](#commands)
+* Formatting from the command line with `mkbtrfs` or Windows' own `format /fs:btrfs`. Explorer can't
+  format a volume as Btrfs.
+* Explorer menus for subvolumes, snapshots, send, receive and reflink copies as well as property pages
+  for files and volumes
 
 ## Limitations
 
