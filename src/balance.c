@@ -92,6 +92,10 @@ static NTSTATUS start_relocation(device_extension* Vcb, relocation_start* start)
         }
     }
 
+    // A commit keeps the trees it has written in memory. We have to load them again, as write_metadata_items
+    // wouldn't find these by their new address, and they would then still point to the old blocks.
+    free_trees(Vcb);
+
     start->root = Vcb->superblock.root;
     start->chunk_root = Vcb->superblock.chunk_root;
 
