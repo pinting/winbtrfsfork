@@ -752,7 +752,14 @@ static NTSTATUS write_repaired(device_extension* Vcb, chunk* c, ULONG i, scrub_c
     return Status;
 }
 
-static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offset, void* csum, scrub_context* context) {
+// A device that has missed writes can have an older block at the same address, whose checksum is right too. Only
+// the generation in the extent tree tells which one it should be.
+static bool is_right_node(device_extension* Vcb, struct btrfs_header* th, uint64_t address, uint64_t generation) {
+    return th->bytenr == address && th->generation == generation && check_tree_checksum(Vcb, th);
+}
+
+// In these functions csum is NULL for tree blocks, and generations has the generation of each of them.
+static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offset, void* csum, const uint64_t* generations, scrub_context* context) {
     NTSTATUS Status;
     bool csum_error = false;
     ULONG i;
@@ -820,7 +827,7 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
                     for (j = 0; j < context->stripes[i].length / Vcb->superblock.nodesize; j++) {
                         struct btrfs_header* th = (struct btrfs_header*)&context->stripes[i].buf[j * Vcb->superblock.nodesize];
 
-                        if (!check_tree_checksum(Vcb, th) || th->bytenr != offset + UInt32x32To64(j, Vcb->superblock.nodesize)) {
+                        if (!is_right_node(Vcb, th, offset + UInt32x32To64(j, Vcb->superblock.nodesize), generations[j])) {
                             context->stripes[i].csum_error = true;
                             csum_error = true;
                             log_device_error(Vcb, c->devices[i], BTRFS_DEV_STAT_CORRUPTION_ERRS);
@@ -898,7 +905,8 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
                             struct btrfs_header* th = (struct btrfs_header*)&context->stripes[i].buf[j * Vcb->superblock.nodesize];
                             uint64_t addr = offset + UInt32x32To64(j, Vcb->superblock.nodesize);
 
-                            if (RtlCompareMemory((uint8_t*)context->stripes[i].bad_csums + (j * Vcb->csum_size), th, Vcb->csum_size) != Vcb->csum_size || th->bytenr != addr) {
+                            if (RtlCompareMemory((uint8_t*)context->stripes[i].bad_csums + (j * Vcb->csum_size), th, Vcb->csum_size) != Vcb->csum_size || th->bytenr != addr ||
+                                th->generation != generations[j]) {
                                 log_error(Vcb, addr, c->devices[i]->devitem.devid, true, true, false);
                                 log_device_error(Vcb, c->devices[i], BTRFS_DEV_STAT_CORRUPTION_ERRS);
                             }
@@ -967,7 +975,8 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
                         struct btrfs_header* th = (struct btrfs_header*)&context->stripes[i].buf[j * Vcb->superblock.nodesize];
                         uint64_t addr = offset + UInt32x32To64(j, Vcb->superblock.nodesize);
 
-                        if (RtlCompareMemory((uint8_t*)context->stripes[i].bad_csums + (j * Vcb->csum_size), th, Vcb->csum_size) != Vcb->csum_size || th->bytenr != addr) {
+                        if (RtlCompareMemory((uint8_t*)context->stripes[i].bad_csums + (j * Vcb->csum_size), th, Vcb->csum_size) != Vcb->csum_size || th->bytenr != addr ||
+                            th->generation != generations[j]) {
                             ULONG k;
                             bool recovered = false;
 
@@ -975,7 +984,8 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
                                 if (i != k && c->devices[k]->devobj) {
                                     struct btrfs_header* th2 = (struct btrfs_header*)&context->stripes[k].buf[j * Vcb->superblock.nodesize];
 
-                                    if (RtlCompareMemory((uint8_t*)context->stripes[k].bad_csums + (j * Vcb->csum_size), th2, Vcb->csum_size) == Vcb->csum_size && th2->bytenr == addr) {
+                                    if (RtlCompareMemory((uint8_t*)context->stripes[k].bad_csums + (j * Vcb->csum_size), th2, Vcb->csum_size) == Vcb->csum_size && th2->bytenr == addr &&
+                                        th2->generation == generations[j]) {
                                         log_error(Vcb, addr, c->devices[i]->devitem.devid, true, true, false);
                                         log_device_error(Vcb, c->devices[i], BTRFS_DEV_STAT_CORRUPTION_ERRS);
 
@@ -1021,7 +1031,8 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
                     struct btrfs_header* th = (struct btrfs_header*)&context->stripes[i].buf[j * Vcb->superblock.nodesize];
                     uint64_t addr = offset + UInt32x32To64(j, Vcb->superblock.nodesize);
 
-                    if (RtlCompareMemory((uint8_t*)context->stripes[i].bad_csums + (j * Vcb->csum_size), th, Vcb->csum_size) != Vcb->csum_size || th->bytenr != addr)
+                    if (RtlCompareMemory((uint8_t*)context->stripes[i].bad_csums + (j * Vcb->csum_size), th, Vcb->csum_size) != Vcb->csum_size || th->bytenr != addr ||
+                        th->generation != generations[j])
                         log_error(Vcb, addr, c->devices[i]->devitem.devid, true, false, false);
                 }
             }
@@ -1031,7 +1042,8 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS scrub_extent_raid0(device_extension* Vcb, chunk* c, uint64_t offset, uint32_t length, uint16_t startoffstripe, void* csum, scrub_context* context) {
+static NTSTATUS scrub_extent_raid0(device_extension* Vcb, chunk* c, uint64_t offset, uint32_t length, uint16_t startoffstripe, void* csum,
+                                   const uint64_t* generations, scrub_context* context) {
     ULONG j;
     uint16_t stripe;
     uint32_t pos, *stripeoff;
@@ -1071,7 +1083,7 @@ static NTSTATUS scrub_extent_raid0(device_extension* Vcb, chunk* c, uint64_t off
                 struct btrfs_header* th = (struct btrfs_header*)(context->stripes[stripe].buf + stripeoff[stripe]);
                 uint64_t addr = offset + pos;
 
-                if (!check_tree_checksum(Vcb, th) || th->bytenr != addr) {
+                if (!is_right_node(Vcb, th, addr, generations[pos / Vcb->superblock.nodesize])) {
                     log_error(Vcb, addr, c->devices[stripe]->devitem.devid, true, false, false);
                     log_device_error(Vcb, c->devices[stripe], BTRFS_DEV_STAT_CORRUPTION_ERRS);
                 }
@@ -1089,7 +1101,8 @@ static NTSTATUS scrub_extent_raid0(device_extension* Vcb, chunk* c, uint64_t off
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t offset, uint32_t length, uint16_t startoffstripe, void* csum, scrub_context* context) {
+static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t offset, uint32_t length, uint16_t startoffstripe, void* csum,
+                                    const uint64_t* generations, scrub_context* context) {
     ULONG j;
     uint16_t stripe, sub_stripes = max(c->chunk_item->sub_stripes, 1);
     uint32_t pos, *stripeoff;
@@ -1181,7 +1194,7 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                             struct btrfs_header* th = (struct btrfs_header*)(context->stripes[(stripe * sub_stripes) + k].buf + stripeoff[stripe] + j);
                             uint64_t addr = offset + pos + j;
 
-                            if (!check_tree_checksum(Vcb, th) || th->bytenr != addr) {
+                            if (!is_right_node(Vcb, th, addr, generations[(pos + j) / Vcb->superblock.nodesize])) {
                                 csum_error = true;
                                 context->stripes[(stripe * sub_stripes) + k].csum_error = true;
                                 log_device_error(Vcb, c->devices[(stripe * sub_stripes) + k], BTRFS_DEV_STAT_CORRUPTION_ERRS);
@@ -1412,7 +1425,8 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                                         struct btrfs_header* th = (struct btrfs_header*)&context->stripes[j + k].buf[so];
                                         uint64_t addr = offset + pos;
 
-                                        if (RtlCompareMemory((uint8_t*)context->stripes[j + k].bad_csums + (so * Vcb->csum_size / Vcb->superblock.nodesize), th, Vcb->csum_size) != Vcb->csum_size || th->bytenr != addr) {
+                                        if (RtlCompareMemory((uint8_t*)context->stripes[j + k].bad_csums + (so * Vcb->csum_size / Vcb->superblock.nodesize), th, Vcb->csum_size) != Vcb->csum_size || th->bytenr != addr ||
+                                            th->generation != generations[pos / Vcb->superblock.nodesize]) {
                                             ULONG m;
                                             bool node_recovered = false;
 
@@ -1420,7 +1434,8 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                                                 if (m != k && c->devices[j + m]->devobj) {
                                                     struct btrfs_header* th2 = (struct btrfs_header*)&context->stripes[j + m].buf[so];
 
-                                                    if (RtlCompareMemory((uint8_t*)context->stripes[j + m].bad_csums + (so * Vcb->csum_size / Vcb->superblock.nodesize), th2, Vcb->csum_size) == Vcb->csum_size && th2->bytenr == addr) {
+                                                    if (RtlCompareMemory((uint8_t*)context->stripes[j + m].bad_csums + (so * Vcb->csum_size / Vcb->superblock.nodesize), th2, Vcb->csum_size) == Vcb->csum_size && th2->bytenr == addr &&
+                                                        th2->generation == generations[pos / Vcb->superblock.nodesize]) {
                                                         log_error(Vcb, addr, c->devices[j + k]->devitem.devid, true, true, false);
 
                                                         RtlCopyMemory(th, th2, Vcb->superblock.nodesize);
@@ -1465,7 +1480,8 @@ end:
 
 // If unread is given, this is data without checksums. We can then only tell that something is wrong if it
 // can't be read, in which case we add it to the list for repair_unread.
-static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64_t offset, uint32_t size, void* csum, LIST_ENTRY* unread) {
+static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64_t offset, uint32_t size, void* csum,
+                             const uint64_t* generations, LIST_ENTRY* unread) {
     ULONG i;
     scrub_context context;
     NTSTATUS Status;
@@ -1696,19 +1712,19 @@ static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64
     }
 
     if (type == BTRFS_BLOCK_GROUP_DUP) {
-        Status = scrub_extent_dup(Vcb, c, offset, csum, &context);
+        Status = scrub_extent_dup(Vcb, c, offset, csum, generations, &context);
         if (!NT_SUCCESS(Status)) {
             ERR("scrub_extent_dup returned %08lx\n", Status);
             goto end;
         }
     } else if (type == BTRFS_BLOCK_GROUP_RAID0) {
-        Status = scrub_extent_raid0(Vcb, c, offset, size, startoffstripe, csum, &context);
+        Status = scrub_extent_raid0(Vcb, c, offset, size, startoffstripe, csum, generations, &context);
         if (!NT_SUCCESS(Status)) {
             ERR("scrub_extent_raid0 returned %08lx\n", Status);
             goto end;
         }
     } else if (type == BTRFS_BLOCK_GROUP_RAID10) {
-        Status = scrub_extent_raid10(Vcb, c, offset, size, startoffstripe, csum, &context);
+        Status = scrub_extent_raid10(Vcb, c, offset, size, startoffstripe, csum, generations, &context);
         if (!NT_SUCCESS(Status)) {
             ERR("scrub_extent_raid10 returned %08lx\n", Status);
             goto end;
@@ -1753,7 +1769,7 @@ static NTSTATUS scrub_data_extent(device_extension* Vcb, chunk* c, uint64_t offs
         }
 
         Status = scrub_extent(Vcb, c, type, offset + ((uint64_t)index << Vcb->sector_shift), run << Vcb->sector_shift,
-                              no_csum ? NULL : (uint8_t*)csum + (index * Vcb->csum_size), no_csum ? unread : NULL);
+                              no_csum ? NULL : (uint8_t*)csum + (index * Vcb->csum_size), NULL, no_csum ? unread : NULL);
         if (!NT_SUCCESS(Status)) {
             ERR("scrub_extent returned %08lx\n", Status);
             return Status;
@@ -1931,6 +1947,7 @@ typedef struct {
     RTL_BITMAP alloc;
     RTL_BITMAP has_csum;
     RTL_BITMAP is_tree;
+    uint64_t* generations; // for each sector, if it belongs to a tree block
     RTL_BITMAP unknown; // data whose checksums couldn't be loaded
     void* csum;
     uint8_t* parity_scratch;
@@ -1974,7 +1991,8 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
                     struct btrfs_header* th = (struct btrfs_header*)&context->stripes[stripe].buf[stripeoff << Vcb->sector_shift];
                     uint64_t addr = c->offset + (stripe_start * (c->chunk_item->num_stripes - 1) * c->chunk_item->stripe_len) + (off << Vcb->sector_shift);
 
-                    if (!RtlAreBitsClear(&context->stripes[stripe].unread, stripeoff, node_sectors) || !check_tree_checksum(Vcb, th) || th->bytenr != addr) {
+                    if (!RtlAreBitsClear(&context->stripes[stripe].unread, stripeoff, node_sectors) ||
+                        !is_right_node(Vcb, th, addr, context->generations[off])) {
                         RtlSetBits(&context->stripes[stripe].error, i, Vcb->superblock.nodesize >> Vcb->sector_shift);
                         log_device_error(Vcb, c->devices[stripe], BTRFS_DEV_STAT_CORRUPTION_ERRS);
 
@@ -2113,7 +2131,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
 
                 th = (struct btrfs_header*)&context->parity_scratch[i << Vcb->sector_shift];
 
-                if (check_tree_checksum(Vcb, th) && th->bytenr == addr) {
+                if (is_right_node(Vcb, th, addr, context->generations[bad_off])) {
                     RtlCopyMemory(&context->stripes[bad_stripe].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                   &context->parity_scratch[i << Vcb->sector_shift], Vcb->superblock.nodesize);
 
@@ -2197,7 +2215,8 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                     struct btrfs_header* th = (struct btrfs_header*)&context->stripes[stripe].buf[stripeoff << Vcb->sector_shift];
                     uint64_t addr = c->offset + (stripe_start * (c->chunk_item->num_stripes - 2) * c->chunk_item->stripe_len) + (off << Vcb->sector_shift);
 
-                    if (!RtlAreBitsClear(&context->stripes[stripe].unread, stripeoff, node_sectors) || !check_tree_checksum(Vcb, th) || th->bytenr != addr) {
+                    if (!RtlAreBitsClear(&context->stripes[stripe].unread, stripeoff, node_sectors) ||
+                        !is_right_node(Vcb, th, addr, context->generations[off])) {
                         RtlSetBits(&context->stripes[stripe].error, i, Vcb->superblock.nodesize >> Vcb->sector_shift);
                         log_device_error(Vcb, c->devices[stripe], BTRFS_DEV_STAT_CORRUPTION_ERRS);
 
@@ -2428,23 +2447,15 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             }
 
             if (RtlCheckBit(&context->is_tree, bad_off1)) {
-                uint8_t hash1[MAX_HASH_SIZE];
-                uint8_t hash2[MAX_HASH_SIZE];
-                struct btrfs_header *th1 = NULL, *th2 = NULL;
+                bool right1, right2;
 
-                if (c->devices[parity1]->devobj) {
-                    th1 = (struct btrfs_header*)&context->parity_scratch[i << Vcb->sector_shift];
-                    get_tree_checksum(Vcb, th1, hash1);
-                }
+                // reconstructed using each of the parities
+                right1 = c->devices[parity1]->devobj &&
+                         is_right_node(Vcb, (struct btrfs_header*)&context->parity_scratch[i << Vcb->sector_shift], addr, context->generations[bad_off1]);
+                right2 = c->devices[parity2]->devobj && is_right_node(Vcb, (struct btrfs_header*)scratch, addr, context->generations[bad_off1]);
 
-                if (c->devices[parity2]->devobj) {
-                    th2 = (struct btrfs_header*)scratch;
-                    get_tree_checksum(Vcb, th2, hash2);
-                }
-
-                if ((c->devices[parity1]->devobj && RtlCompareMemory(hash1, th1, Vcb->csum_size) == Vcb->csum_size && th1->bytenr == addr) ||
-                    (c->devices[parity2]->devobj && RtlCompareMemory(hash2, th2, Vcb->csum_size) == Vcb->csum_size && th2->bytenr == addr)) {
-                    if (!c->devices[parity1]->devobj || RtlCompareMemory(hash1, th1, Vcb->csum_size) != Vcb->csum_size || th1->bytenr != addr) {
+                if (right1 || right2) {
+                    if (!right1) {
                         RtlCopyMemory(&context->stripes[bad_stripe1].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                       scratch, Vcb->superblock.nodesize);
 
@@ -2476,7 +2487,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                         RtlCopyMemory(&context->stripes[bad_stripe1].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                       &context->parity_scratch[i << Vcb->sector_shift], Vcb->superblock.nodesize);
 
-                        if (!c->devices[parity2]->devobj || RtlCompareMemory(hash2, th2, Vcb->csum_size) != Vcb->csum_size || th2->bytenr != addr) {
+                        if (!right2) {
                             // fix parity 2
                             stripe = parity1 == 0 ? (c->chunk_item->num_stripes - 1) : (parity1 - 1);
 
@@ -2690,7 +2701,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             if (RtlCheckBit(&context->is_tree, bad_off1)) {
                 struct btrfs_header* th = (struct btrfs_header*)&context->parity_scratch[i << Vcb->sector_shift];
 
-                if (check_tree_checksum(Vcb, th) && th->bytenr == addr) {
+                if (is_right_node(Vcb, th, addr, context->generations[bad_off1])) {
                     RtlCopyMemory(&context->stripes[bad_stripe1].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                   &context->parity_scratch[i << Vcb->sector_shift], Vcb->superblock.nodesize);
 
@@ -2728,7 +2739,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             if (RtlCheckBit(&context->is_tree, bad_off2)) {
                 struct btrfs_header* th = (struct btrfs_header*)&context->parity_scratch2[i << Vcb->sector_shift];
 
-                if (check_tree_checksum(Vcb, th) && th->bytenr == addr) {
+                if (is_right_node(Vcb, th, addr, context->generations[bad_off2])) {
                     RtlCopyMemory(&context->stripes[bad_stripe2].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                   &context->parity_scratch2[i << Vcb->sector_shift], Vcb->superblock.nodesize);
 
@@ -2900,6 +2911,13 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
         }
     }
 
+    context.generations = ExAllocatePoolWithTag(PagedPool, num_sectors * sizeof(uint64_t), ALLOC_TAG);
+    if (!context.generations) {
+        ERR("out of memory\n");
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto end;
+    }
+
     do {
         if (tp.item->key.objectid >= run_end)
             break;
@@ -2910,28 +2928,27 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             if (tp.item->key.objectid + size > run_start) {
                 uint64_t extent_start = max(run_start, tp.item->key.objectid);
                 uint64_t extent_end = min(tp.item->key.objectid + size, run_end);
+                struct btrfs_extent_item* ei = (struct btrfs_extent_item*)tp.item->data;
                 bool extent_is_tree = false;
+
+                if (tp.item->size < sizeof(struct btrfs_extent_item)) {
+                    ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
+                    Status = STATUS_INTERNAL_ERROR;
+                    goto end;
+                }
 
                 RtlSetBits(&context.alloc, (ULONG)((extent_start - run_start) >> Vcb->sector_shift), (ULONG)((extent_end - extent_start) >> Vcb->sector_shift));
 
-                if (tp.item->key.type == BTRFS_METADATA_ITEM_KEY)
+                if (tp.item->key.type == BTRFS_METADATA_ITEM_KEY || ei->flags & BTRFS_EXTENT_FLAG_TREE_BLOCK)
                     extent_is_tree = true;
-                else {
-                    struct btrfs_extent_item* ei = (struct btrfs_extent_item*)tp.item->data;
 
-                    if (tp.item->size < sizeof(struct btrfs_extent_item)) {
-                        ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
-                        Status = STATUS_INTERNAL_ERROR;
-                        goto end;
-                    }
-
-                    if (ei->flags & BTRFS_EXTENT_FLAG_TREE_BLOCK)
-                        extent_is_tree = true;
-                }
-
-                if (extent_is_tree)
+                if (extent_is_tree) {
                     RtlSetBits(&context.is_tree, (ULONG)((extent_start - run_start) >> Vcb->sector_shift), (ULONG)((extent_end - extent_start) >> Vcb->sector_shift));
-                else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA) {
+
+                    for (uint64_t j = (extent_start - run_start) >> Vcb->sector_shift; j < (extent_end - run_start) >> Vcb->sector_shift; j++) {
+                        context.generations[j] = ei->generation;
+                    }
+                } else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA) {
                     traverse_ptr tp2;
                     bool b2;
 
@@ -3241,6 +3258,9 @@ end2:
     ExFreePool(context.stripes);
 
 end:
+    if (context.generations)
+        ExFreePool(context.generations);
+
     ExFreePool(treearr);
     ExFreePool(unknownarr);
     ExFreePool(allocarr);
@@ -3340,6 +3360,8 @@ static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* of
     return STATUS_SUCCESS;
 }
 
+#define MAX_SCRUB_EXTENTS 64
+
 static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, bool* changed) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -3347,6 +3369,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
     bool end_of_tree, tree_run = false;
     ULONG type, num_extents = 0;
     uint64_t total_data = 0, tree_run_start = 0, tree_run_end = 0;
+    uint64_t generations[MAX_SCRUB_EXTENTS]; // of the blocks between tree_run_start and tree_run_end
     LIST_ENTRY unread;
 
     TRACE("chunk %I64x\n", c->offset);
@@ -3392,6 +3415,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
 
         if (tp.item->key.objectid >= *offset && (tp.item->key.type == BTRFS_EXTENT_ITEM_KEY || tp.item->key.type == BTRFS_METADATA_ITEM_KEY)) {
             uint64_t size = tp.item->key.type == BTRFS_METADATA_ITEM_KEY ? Vcb->superblock.nodesize : tp.item->key.offset;
+            struct btrfs_extent_item* ei = (struct btrfs_extent_item*)tp.item->data;
             bool is_tree;
             void* csum = NULL;
             RTL_BITMAP bmp;
@@ -3399,22 +3423,13 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
 
             TRACE("%I64x\n", tp.item->key.objectid);
 
-            is_tree = false;
-
-            if (tp.item->key.type == BTRFS_METADATA_ITEM_KEY)
-                is_tree = true;
-            else {
-                struct btrfs_extent_item* ei = (struct btrfs_extent_item*)tp.item->data;
-
-                if (tp.item->size < sizeof(struct btrfs_extent_item)) {
-                    ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
-                    Status = STATUS_INTERNAL_ERROR;
-                    goto end;
-                }
-
-                if (ei->flags & BTRFS_EXTENT_FLAG_TREE_BLOCK)
-                    is_tree = true;
+            if (tp.item->size < sizeof(struct btrfs_extent_item)) {
+                ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
+                Status = STATUS_INTERNAL_ERROR;
+                goto end;
             }
+
+            is_tree = tp.item->key.type == BTRFS_METADATA_ITEM_KEY || ei->flags & BTRFS_EXTENT_FLAG_TREE_BLOCK;
 
             if (size < Vcb->superblock.sectorsize) {
                 ERR("extent %I64x has size less than sector_size (%I64x < %x)\n", tp.item->key.objectid, size, Vcb->superblock.sectorsize);
@@ -3495,7 +3510,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
 
             if (tree_run) {
                 if (!is_tree || tp.item->key.objectid > tree_run_end) {
-                    Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL, NULL);
+                    Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL, generations, NULL);
                     if (!NT_SUCCESS(Status)) {
                         ERR("scrub_extent returned %08lx\n", Status);
 
@@ -3521,7 +3536,9 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
                 tree_run_end = tp.item->key.objectid + Vcb->superblock.nodesize;
             }
 
-            if (!is_tree) {
+            if (is_tree)
+                generations[(tree_run_end - tree_run_start) / Vcb->superblock.nodesize - 1] = ei->generation;
+            else {
                 Status = scrub_data_extent(Vcb, c, tp.item->key.objectid, type, csum, &bmp, bmplen, &unread);
                 if (!NT_SUCCESS(Status)) {
                     ERR("scrub_data_extent returned %08lx\n", Status);
@@ -3541,7 +3558,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
             num_extents++;
 
             // only do so much at a time
-            if (num_extents >= 64 || total_data >= 0x8000000) // 128 MB
+            if (num_extents >= MAX_SCRUB_EXTENTS || total_data >= 0x8000000) // 128 MB
                 break;
         }
 
@@ -3551,7 +3568,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
     } while (!end_of_tree);
 
     if (tree_run) {
-        Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL, NULL);
+        Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL, generations, NULL);
         if (!NT_SUCCESS(Status)) {
             ERR("scrub_extent returned %08lx\n", Status);
             goto end;
