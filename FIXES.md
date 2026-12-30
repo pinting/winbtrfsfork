@@ -371,3 +371,57 @@ image after the test.
 | `4e5bcae7` | A clone that failed leaked memory. | An error path. | Code review |
 | `11606681` | btrfs receive and other programs could create files whose names are too long for Linux, or with inode numbers that Btrfs reserves. | FSCTL_BTRFS_MKNOD had its own checks, which left these out. | Code review, B26 |
 | `a33eded9` | A disk that was added or grown could get a size in the filesystem that isn't a multiple of 4 KiB, which Linux never writes. If a disk had shrunk while it was mounted, growing the filesystem to its size would have added space that isn't there. | The disk's size was taken as it is. | Code review, B18 |
+| `9fe7435f` | After a power cut a volume could no longer be mounted, or data was missing that a program had already been told was safe. | The first superblock was written before its copies if the disk said that it writes 4 KiB at once. Many disks say so and only guarantee 512 bytes. A torn superblock then had no intact copy. | B38, B43 |
+| `87f09840` | On an encrypted volume with sectors of 4 KiB, a power cut could lose what had been flushed since the last commit. | The copy that replaces a torn superblock did not know of the log. | B44 |
+| `d316009d` | After a power cut, Linux could not mount a volume that Windows could, or found an old state of it. | A torn or old first superblock was only replaced by the next commit. | B40, B43 |
+| `d9af8920` | A scrub that found damage in a file with a very long path could write past the end of its buffer. A damaged directory could make it run forever. | The length of the path was not limited. | Code review |
+| `c2e83cb1` | A scrub did not name all of the files that a damaged extent belongs to. | The address of the sector was used in place of the one of the extent. | Code review |
+| `8a9f72cf` | A scrub of a RAID10 volume left a sector unreadable if it should have contained zeros. | The zeros put in place of what could not be read looked like the right data. | Code review |
+| `488aa368` | A scrub of a damaged volume could read outside of its buffers. | The number and the place of the items in a node were taken as they are. | Code review |
+| `906e2f58` | If a balance, or removing a disk, came to a sector that could not be read or ran out of space, the volume could be damaged by the next commit. | Only the free space was put back. The trees in memory and the counters were left half changed. | B45 |
+| `950373aa` | A balance that ran short of space could throw away changes that were not on the disk yet. | The trees in memory were freed even if the commit had not happened. | Code review |
+| `72b5e712` | A balance could use a chunk that had just been freed. | The mark that keeps a commit from freeing it was removed first. | Code review |
+| `8b5d2c4b` | Shrinking a filesystem reported success even if the last commit had failed. | The error was only logged. | Code review |
+| `c59610fb` | On a fragmented disk a volume could be full, although there was enough room for another chunk of metadata. | The search for the two largest holes kept the smallest ones. | Code review |
+| `84ac1b0f` | A program that closed a directory in one thread and asked for changes to it in another could hang for good. | The request was added after the others had been completed, and nothing would ever complete it. | Code review |
+| `49ca7ca0` | When memory ran short, files could be missing from a directory until the next restart, and a new one with the same name could be created. | A name that could not be converted for lack of memory was left out. | Code review |
+| `ce27c2e7` | Trying to create a stream without having the right to leaked memory. | An error path. | Code review |
+| `ae419717` | Opening a symlink with a target of more than 32 KiB, which only a damaged or specially made disk has, wrote past the end of a buffer. | The length overflowed. | Code review |
+| `11236ceb` | When memory ran short, a failed open could leave a new file or stream behind that was only half deleted. | The memory for the handle was allocated last, and undoing the rest was not complete. | Code review |
+| `aa065cec` | Opening a file by its ID crashed Windows if it was in many nested directories. Any user can create those. | The function called itself for each directory, which overflowed the stack. | F47 |
+| `594ad687` | Renaming a directory with many nested ones in it could crash Windows. | Another function that called itself for each directory. | F47 |
+| `ea40e942` | Sending a snapshot with many nested directories could crash Windows. | The same in btrfs send. | F47 |
+| `5cfb0ce8` | After a balance was stopped or had failed, empty chunks kept their space until the next mount. | Nothing looked at these chunks again. | B45 |
+| `40269d20` | Any user could crash Windows, or write to the kernel's memory, by changing a buffer while the driver was filling it. | FSCTL_BTRFS_GET_USAGE and FSCTL_BTRFS_QUERY_SCRUB read the lengths that they had written themselves. | F45 |
+| `8148186c` | Changing the permissions, attributes or EAs of a file during a commit could crash Windows, or the change was never written to the disk. | The commit could read what was being replaced. | Code review |
+| `e2c4077b` | A program that closed the source file while it was being cloned could crash Windows. | The last reference to the file was released with its lock still held. | Code review |
+| `2ce80d7e` | A balance of a nearly full volume failed, although each chunk that it moved left room for the next one. | The size was rounded down only after a hole had been chosen for the larger size. | B45 |
+| `45753324` | A balance could run out of space with enough of it left. | Only a chunk of the full size was accepted. | B45 |
+| `9516d895` | btrfs subvolume delete crashed if there were thousands of nested directories in it. | It called itself for each directory. | F47 |
+| `9db7c367` | Sending a snapshot could crash Windows, for instance if thousands of directories had been deleted since the parent snapshot. | Nothing checked whether the commands still fit into the buffer. | B46 |
+| `e12433c9` | A send failed, or read outside of its buffer, if a directory had two names with the same CRC-32C. | The length left was calculated from the next entry, not from the current one. | B46 |
+| `07950d7c` | A symlink whose target is compressed was sent with garbage as its target. | The compression was not looked at. Neither Linux nor this driver writes such symlinks. | Code review |
+| `b4fc6a8b` | A send that failed leaked memory. | Error paths. | Code review |
+| `3bcd1baf` | Renaming a snapshot just when sending it started could crash Windows. | The name was read without a lock. | Code review |
+| `766dd427` | Data that had been cloned within a subvolume was sent again in full, and looking for it took very long for large files. | Only extents were considered that the parent snapshot had a reference of its own to. | B46 |
+| `5198f45d` | Sending a snapshot of a damaged volume could crash Windows. | A missing node was used without a check. | Code review |
+| `bdcbc48a` | A scrub could report no errors although some data was lost. With a failing disk it could use up the memory. | Errors were left out if their file could not be found, and there was no limit to the others. | Code review |
+| `bd94285e` | A write to a RAID5 or RAID6 volume with a missing disk could succeed although another disk had failed to write it. | The failed disk was forgotten if the missing one came after it. | Code review |
+| `e48f6715` | With AllowDegraded, a volume without enough of its disks could be written to, and some of what was written was lost with an error. | The driver only noticed this when writing to the disk. | B20 |
+| `f868fbf5` | A failed mount could leak memory. | An error path. | Code review |
+| `ea218a3b` | Pulling out a disk while a program was reading from it could crash Windows. | Reads do not hold the lock that removing a device waits for. | B47 |
+| `49352e33` | A volume could not be mounted if a larger filesystem had been on the disk before, whose copy of the superblock was still there. | The UUIDs of the superblocks were not compared. | B40 |
+| `f119f570` | A volume that once had a page file could not be dismounted until the next restart. | Only the creation of page files was counted, and not their removal. | Code review |
+| `2ed83b1d` | A write to an I/O ring with write-through could be lost in a power cut after it had been reported as done. | Only the flag of the handle was checked, and not that of the request. | B36 |
+| `0cee4322` | Reading from a RAID volume failed if one disk was not ready or took too long, although the others had the data. RAID5 and RAID6 volumes became readonly. | These errors were taken as something that only the user can fix. | B48 |
+| `6795e0da` | Listing the devices of a volume could fail just after a disk had been pulled out. | The error from the missing disk was returned for all of them. | B47 |
+| `c7cef345` | Explorer could crash if receiving a subvolume with thousands of nested directories failed. | The function that deletes directories called itself for each level. | B17 |
+| `486a0251` | A RAID volume could be mounted in an old and partly overwritten state, if one of its disks had not been working for a while without being pulled out. | The superblock of the first disk was used even if another was newer. | B48 |
+| `677b104d` | A RAID volume became readonly if one of its disks stopped working without being pulled out. | A commit failed if any of the disks did not take the superblock or a flush. | B48 |
+| `e514f258` | Files without checksums could have old data after a disk of a RAID1 or RAID10 volume had missed writes. | The copies were read in turns, even from a disk with write errors. | B48 |
+| `9f1d7d58` | Scrubbing a RAID volume after one of its disks had missed writes could destroy the filesystem. | Old tree blocks on that disk were taken for good ones and written over the new ones on the other disk. | B48 |
+| `f95b0249` | A snapshot or a balance could use old tree blocks from a disk that had missed writes. | The generation of the blocks was not checked. | B48 |
+| `86f36831` | On RAID volumes whose disks have different sizes, data could get lost when the volume got full, and too much space was shown as free. | The space of all disks was added up, but each chunk needs space on several of them. | B49 |
+| `a2f01aa6` | A volume could become readonly if Windows was out of memory for a moment while the disks were flushed. | Creating the request for a flush was not tried again. | Code review |
+| `49e279f7` | Old data of files without checksums could be read from a RAID disk that had been missing for a while. | Nothing recorded that the disk had missed writes. | B50 |
+| `79851df7` | Writing to random places of a file could take up several times its size, until the disk was full. | Extents next to each other on disk were joined even if they belonged to different parts of the file, and the space of a joined extent is only freed as a whole. | F16 |
