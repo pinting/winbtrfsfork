@@ -1596,6 +1596,28 @@ static PMDL get_part_of_request(PIRP Irp, uint8_t* buf, uint32_t length) {
     return mdl;
 }
 
+// Returns which of count copies to read, starting with first, or count if all of their devices are missing.
+// Without a checksum we can't tell if a copy is out of date. In that case prefer devices that have never
+// missed a write.
+static uint16_t choose_copy(device* const* devices, uint16_t count, uint16_t first, bool checked) {
+    uint16_t n, found = count;
+
+    for (n = 0; n < count; n++) {
+        uint16_t i = (first + n) % count;
+
+        if (!devices[i] || !devices[i]->devobj)
+            continue;
+
+        if (checked || (devices[i]->stats[BTRFS_DEV_STAT_WRITE_ERRS] == 0 && devices[i]->stats[BTRFS_DEV_STAT_FLUSH_ERRS] == 0))
+            return i;
+
+        if (found == count)
+            found = i;
+    }
+
+    return found;
+}
+
 NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t length, _In_reads_bytes_opt_(length*sizeof(uint32_t)/Vcb->superblock.sectorsize) void* csum,
                    _In_ bool is_tree, _Out_writes_bytes_(length) uint8_t* buf, _In_opt_ chunk* c, _Out_opt_ chunk** pc, _In_opt_ PIRP Irp, _In_ uint64_t generation, _In_ bool file_read,
                    _In_ ULONG priority) {
@@ -1929,7 +1951,13 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
         for (i = 0; i < ci->num_stripes; i += ci->sub_stripes) {
             uint64_t sstart, send;
-            bool stripeset = false;
+            uint16_t copy = choose_copy(&devices[i], ci->sub_stripes, (uint16_t)orig_ls, csum || is_tree);
+
+            if (copy == ci->sub_stripes) {
+                ERR("could not find stripe to read\n");
+                Status = STATUS_DEVICE_NOT_READY;
+                goto exit;
+            }
 
             if (startoffstripe > i)
                 sstart = startoff - (startoff % ci->stripe_len) + ci->stripe_len;
@@ -1946,7 +1974,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
                 send = endoff - (endoff % ci->stripe_len);
 
             for (j = 0; j < ci->sub_stripes; j++) {
-                if (j == orig_ls && devices[i+j] && devices[i+j]->devobj) {
+                if (j == copy) {
                     context.stripes[i+j].stripestart = sstart;
                     context.stripes[i+j].stripeend = send;
                     stripes[i / ci->sub_stripes] = &context.stripes[i+j];
@@ -1960,40 +1988,8 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
                             goto exit;
                         }
                     }
-
-                    stripeset = true;
                 } else
                     context.stripes[i+j].status = ReadDataStatus_Skip;
-            }
-
-            if (!stripeset) {
-                for (j = 0; j < ci->sub_stripes; j++) {
-                    if (devices[i+j] && devices[i+j]->devobj) {
-                        context.stripes[i+j].stripestart = sstart;
-                        context.stripes[i+j].stripeend = send;
-                        context.stripes[i+j].status = ReadDataStatus_Pending;
-                        stripes[i / ci->sub_stripes] = &context.stripes[i+j];
-
-                        if (sstart != send) {
-                            context.stripes[i+j].mdl = alloc_mdl_patiently(context.va, (ULONG)(send - sstart));
-
-                            if (!context.stripes[i+j].mdl) {
-                                ERR("IoAllocateMdl failed\n");
-                                Status = STATUS_INSUFFICIENT_RESOURCES;
-                                goto exit;
-                            }
-                        }
-
-                        stripeset = true;
-                        break;
-                    }
-                }
-
-                if (!stripeset) {
-                    ERR("could not find stripe to read\n");
-                    Status = STATUS_DEVICE_NOT_READY;
-                    goto exit;
-                }
             }
         }
 
@@ -2035,22 +2031,14 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
         ExFreePool(stripeoff);
     } else if (type == BTRFS_BLOCK_GROUP_DUP) {
-        uint64_t orig_ls;
         bool take_turns = c && !(ci->type & BTRFS_BLOCK_GROUP_DUP); // these copies are on the same disk, which would have to seek
 
-        if (take_turns)
-            orig_ls = i = c->last_stripe;
-        else
-            orig_ls = i = 0;
+        i = choose_copy(devices, ci->num_stripes, take_turns ? c->last_stripe : 0, csum || is_tree);
 
-        while (!devices[i] || !devices[i]->devobj) {
-            i = (i + 1) % ci->num_stripes;
-
-            if (i == orig_ls) {
-                ERR("no devices available to service request\n");
-                Status = STATUS_DEVICE_NOT_READY;
-                goto exit;
-            }
+        if (i == ci->num_stripes) {
+            ERR("no devices available to service request\n");
+            Status = STATUS_DEVICE_NOT_READY;
+            goto exit;
         }
 
         if (take_turns)
@@ -2950,28 +2938,25 @@ static NTSTATUS __stdcall read_at_once_completion(PDEVICE_OBJECT DeviceObject, P
 
 // For a chunk with one or more complete copies, returns the stripe to read next, as in read_data. Otherwise
 // returns -1.
-static int choose_copy(chunk* c) {
+static int choose_stripe(chunk* c, bool checked) {
     const struct btrfs_chunk* ci = c->chunk_item;
-    uint16_t first = ci->type & BTRFS_BLOCK_GROUP_DUP ? 0 : c->last_stripe; // see read_data
-    uint16_t n;
+    uint16_t i;
 
     if (ci->type & (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6))
         return -1;
 
-    for (n = 0; n < ci->num_stripes; n++) {
-        uint16_t i = (first + n) % ci->num_stripes;
+    i = choose_copy(c->devices, ci->num_stripes, ci->type & BTRFS_BLOCK_GROUP_DUP ? 0 : c->last_stripe, checked); // see read_data
 
-        if (c->devices[i] && c->devices[i]->devobj) {
-            c->last_stripe = (i + 1) % ci->num_stripes;
-            return i;
-        }
-    }
+    if (i == ci->num_stripes)
+        return -1;
 
-    return -1;
+    c->last_stripe = (i + 1) % ci->num_stripes;
+
+    return i;
 }
 
 static bool prepare_read_at_once(read_at_once* rao, read_part* rp, uint8_t* buf, reads_at_once* all) {
-    int stripe = choose_copy(rp->c);
+    int stripe = choose_stripe(rp->c, rp->csum);
     PIO_STACK_LOCATION IrpSp;
 
     if (stripe < 0)
