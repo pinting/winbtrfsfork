@@ -425,3 +425,4 @@ image after the test.
 | `a2f01aa6` | A volume could become readonly if Windows was out of memory for a moment while the disks were flushed. | Creating the request for a flush was not tried again. | Code review |
 | `49e279f7` | Old data of files without checksums could be read from a RAID disk that had been missing for a while. | Nothing recorded that the disk had missed writes. | B50 |
 | `79851df7` | Writing to random places of a file could take up several times its size, until the disk was full. | Extents next to each other on disk were joined even if they belonged to different parts of the file, and the space of a joined extent is only freed as a whole. | F16 |
+| `40d68a92` | A balance could make a volume readonly if files were written at the same time, mostly with the old free space cache. | The trees kept in memory by a commit were not found by their new address, and pointed to blocks that had been moved. | B32 |
