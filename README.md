@@ -125,7 +125,7 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
 3. Turn off Secure Boot in the firmware settings. It doesn't allow test signing.
 4. Turn off hibernation and Fast Startup with `powercfg /h off`.
 5. If Microsoft Defender quarantines the driver, exclude it (PowerShell):
-   `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\btrfs.sys`
+   `Add-MpPreference -ExclusionPath C:\opt\volume-drivers,C:\Windows\System32\drivers\btrfs.sys`
 6. If Mark Harmstone's WinBtrfs is installed, uninstall it and restart.
 7. Run `install.bat`.
 
@@ -143,17 +143,17 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
    | Permissions of new folders | `--dir-mode MODE` | 755 |
    | Mount USB and other removable disks | `--allow-removable`, `--no-removable` | no |
 
-   Your Windows account and Administrators are mapped to the Linux user. The `btrfs` command and
-   `uninstall-winbtrfs.bat` go to `C:\opt\bin`, which is added to the system `PATH`. Only
-   administrators can change this folder. The installer stops if it finds a file there that an
-   administrator didn't put there.
+   Your Windows account and Administrators are mapped to the Linux user. The files go
+   to `C:\opt\volume-drivers\winbtrfs`. Its `bin` folder with `btrfs.exe` and `mkbtrfs.exe` is added to
+   the system `PATH`. Only administrators can change these folders. The installer stops if it finds a
+   file in `C:\opt\volume-drivers` that an administrator didn't put there.
 
    The driver is signed with a certificate made on your machine. Its private key is deleted right away.
 8. Restart Windows. Btrfs partitions then get drive letters.
 
 For Btrfs inside a LUKS container, open it with [WinLUKS](https://github.com/pinting/winluks).
 
-To uninstall, run `C:\opt\bin\uninstall-winbtrfs.bat` and restart. Once no test-signed driver is
+To uninstall, run `C:\opt\volume-drivers\winbtrfs\uninstall.bat` and restart. Once no test-signed driver is
 installed, turn test signing off with `bcdedit /set testsigning off`.
 
 ## Configuration

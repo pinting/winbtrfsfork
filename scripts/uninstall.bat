@@ -6,7 +6,6 @@ rem Removes what install.bat installed.
 setlocal EnableExtensions DisableDelayedExpansion
 
 set "SELF_BAT=%~f0"
-set "SELF_ARGS="
 set "ELEVATED="
 if /I "%~1"=="--elevated" set "ELEVATED=1"
 
@@ -17,23 +16,35 @@ if errorlevel 1 (
         exit /b 1
     )
     echo Requesting Administrator privileges...
-    powershell -NoProfile -Command "$q = [char]34; $p = Start-Process -FilePath $env:ComSpec -ArgumentList ('/c ' + $q + $q + $env:SELF_BAT + $q + ' --elevated' + $env:SELF_ARGS + $q) -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+    rem the folder can't be removed while this window is in it
+    cd /d "%SystemRoot%"
+    powershell -NoProfile -Command "$q = [char]34; $p = Start-Process -FilePath $env:ComSpec -ArgumentList ('/c ' + $q + $q + $env:SELF_BAT + $q + ' --elevated' + $q) -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
     exit /b
 )
 
-set "INSTALL_DIR=%SystemDrive%\opt\bin"
+set "ROOT_DIR=%SystemDrive%\opt\volume-drivers"
+set "INSTALL_DIR=%ROOT_DIR%\winbtrfs"
+set "BIN_DIR=%INSTALL_DIR%\bin"
+rem A prompt that is in the folder ends up in C:\opt, as the folder couldn't be removed otherwise.
+set "LEAVE=ver"
+call set "REST=%%CD:%INSTALL_DIR%=%%"
+if not "%REST%"=="%CD%" set "LEAVE=cd /d %SystemDrive%\opt"
+cd /d "%SystemRoot%"
+
 call :uninstall
-set "RESULT=%errorlevel%"
+set "RC=%errorlevel%"
 rem otherwise the window opened by UAC would close at the end
 if defined ELEVATED pause
-if not "%RESULT%"=="0" exit /b 1
-if /I not "%~f0"=="%INSTALL_DIR%\uninstall-winbtrfs.bat" (
-    if exist "%INSTALL_DIR%\uninstall-winbtrfs.bat" del /F /Q "%INSTALL_DIR%\uninstall-winbtrfs.bat" >nul 2>&1
+if not "%RC%"=="0" exit /b 1
+if /I not "%~f0"=="%INSTALL_DIR%\uninstall.bat" (
+    if exist "%INSTALL_DIR%\uninstall.bat" del /F /Q "%INSTALL_DIR%\uninstall.bat" >nul 2>&1
+    rmdir "%INSTALL_DIR%" >nul 2>&1
+    rmdir "%ROOT_DIR%" >nul 2>&1
     exit /b 0
 )
 rem The installed copy deletes itself. The goto ends the batch file, and the rest of the line has
 rem already been read.
-(goto) 2>nul & del /F /Q "%~f0" & ver >nul
+(goto) 2>nul & %LEAVE% >nul & del /F /Q "%~f0" & rmdir "%INSTALL_DIR%" >nul 2>&1 & rmdir "%ROOT_DIR%" >nul 2>&1 & ver >nul
 
 :uninstall
 echo Uninstalling WinBtrfs driver...
@@ -47,7 +58,7 @@ powershell -NoProfile -Command ^
     "foreach ($s in 'Root', 'TrustedPublisher') { Get-ChildItem ('Cert:\LocalMachine\' + $s) | Where-Object { $_.Subject -eq ('CN=WinBtrfs on ' + $env:COMPUTERNAME) } | Remove-Item };" ^
     "$m = Add-Type -PassThru -Namespace WinBtrfs -Name File -MemberDefinition '[DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode)] public static extern bool MoveFileEx(string from, IntPtr to, int flags);';" ^
     "$left = 0;" ^
-    "foreach ($f in 'drivers\btrfs.sys', 'shellbtrfs.dll', 'ubtrfs.dll', 'mkbtrfs.exe') { $p = Join-Path $env:SystemRoot ('System32\' + $f);" ^
+    "foreach ($f in 'drivers\btrfs.sys', 'shellbtrfs.dll', 'ubtrfs.dll') { $p = Join-Path $env:SystemRoot ('System32\' + $f);" ^
     "  if (Test-Path $p) { takeown /A /F $p | Out-Null; icacls $p /grant '*S-1-5-32-544:F' | Out-Null; Remove-Item -Force $p -ErrorAction SilentlyContinue;" ^
     "    if ((Test-Path $p) -and -not $m::MoveFileEx($p, [IntPtr]::Zero, 4)) { Write-Host ('Error: ' + $p + ' cannot be deleted.'); $left = 1 } } };" ^
     "exit $left"
@@ -58,18 +69,19 @@ rem mounted can hang Windows.
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v WinBtrfs /d "pnputil /remove-device ROOT\BTRFS\0000" /f >nul
 
 echo Removing installed WinBtrfs files from %INSTALL_DIR%...
-if exist "%INSTALL_DIR%\btrfs.exe" del /F /Q "%INSTALL_DIR%\btrfs.exe" >nul 2>&1
+del /F /Q "%BIN_DIR%\btrfs.exe" "%BIN_DIR%\mkbtrfs.exe" >nul 2>&1
+for %%F in (btrfs.inf btrfs-vol.inf btrfs.cat btrfs.sys shellbtrfs.dll ubtrfs.dll) do del /F /Q "%INSTALL_DIR%\%%F" >nul 2>&1
+rem this only removes it if it's empty
+rmdir "%BIN_DIR%" >nul 2>&1
 
-echo Checking system PATH cleanup...
+echo Checking system PATH...
 powershell -NoProfile -Command ^
-    "$dir = $env:INSTALL_DIR.TrimEnd('\');" ^
-    "$other = @(Get-ChildItem -Path $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'uninstall-winluks.bat', 'uninstall-winext4.bat', 'uninstall-winbtrfs.bat', 'uninstall-volume-drivers.bat' });" ^
-    "if ($other.Count -eq 0) {" ^
-    "  $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');" ^
-    "  if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -ne '' };" ^
-    "    $kept = @($parts | Where-Object { $_.TrimEnd('\') -ine $dir });" ^
-    "    if ($kept.Count -ne $parts.Count) { [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'Machine'); Write-Host ('Removed ' + $dir + ' from system PATH.') } }" ^
-    "} else { Write-Host ('Kept ' + $dir + ' in PATH (other tools still installed).') }"
+    "$ErrorActionPreference = 'Stop'; $dir = $env:BIN_DIR;" ^
+    "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true);" ^
+    "$cur = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); if (-not $cur) { throw 'the system PATH is empty' };" ^
+    "$parts = @($cur -split ';' | Where-Object { $_ -ne '' });" ^
+    "$new = @($parts | Where-Object { $_.TrimEnd('\') -ine $dir });" ^
+    "if (Compare-Object $parts $new) { $key.SetValue('Path', ($new -join ';'), 'ExpandString'); [Environment]::SetEnvironmentVariable('VolumeDriversPath', $null, 'Machine'); Write-Host 'Changed the system PATH.' }"
 
 if not "%FILES_LEFT%"=="0" exit /b 1
 echo WinBtrfs uninstallation complete. Restart Windows to unload btrfs.sys.
