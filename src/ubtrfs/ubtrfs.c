@@ -1177,7 +1177,9 @@ static bool check_superblock_checksum(struct btrfs_super_block* sb) {
     }
 }
 
-static bool is_mounted_multi_device(HANDLE h, uint32_t sector_size) {
+// Whether the device belongs to a mounted filesystem which wouldn't be dismounted by locking the volume. This is
+// the case if it has other devices, too, or if h isn't the filesystem's own volume but the partition below it.
+static bool is_mounted_elsewhere(HANDLE h, bool partition, uint32_t sector_size) {
     NTSTATUS Status;
     struct btrfs_super_block* sb;
     ULONG sblen;
@@ -1250,7 +1252,7 @@ static bool is_mounted_multi_device(HANDLE h, uint32_t sector_size) {
         bfs2 = bfs;
         while (true) {
             if (RtlCompareMemory(&bfs2->uuid, &fsuuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
-                if (bfs2->num_devices == 1)
+                if (bfs2->num_devices == 1 && !partition)
                     ret = false;
                 else
                     ret = look_for_device(bfs2, devuuid);
@@ -1407,8 +1409,10 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
     LUID luid;
     uint64_t incompat_flags, compat_ro_flags, size;
     UNICODE_STRING empty_label;
+    bool partition;
 
     static WCHAR btrfs[] = L"\\Btrfs";
+    static const WCHAR harddisk[] = L"\\Device\\Harddisk";
 
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
         return STATUS_PRIVILEGE_NOT_HELD;
@@ -1506,7 +1510,11 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
         Callback(PROGRESS, 0, (PVOID)&pc);
     }
 
-    if (is_mounted_multi_device(h, sector_size)) {
+    // DriveRoot is only a path like this if it was given to mkbtrfs
+    partition = DriveRoot->Length >= sizeof(harddisk) - sizeof(WCHAR) &&
+                !_wcsnicmp(DriveRoot->Buffer, harddisk, (sizeof(harddisk) / sizeof(WCHAR)) - 1);
+
+    if (is_mounted_elsewhere(h, partition, sector_size)) {
         Status = STATUS_ACCESS_DENIED;
         goto end;
     }
@@ -1592,6 +1600,9 @@ BOOL __stdcall FormatEx(DSTRING* root, STREAM_MESSAGE* message, options* opts, u
     }
 
     Status = FormatEx2(&DriveRoot, FMIFS_HARDDISK, &Label, opts && opts->flags & FORMAT_FLAG_QUICK_FORMAT, 0, NULL);
+
+    if (!NT_SUCCESS(Status))
+        SetLastError(RtlNtStatusToDosError(Status)); // for mkbtrfs
 
     return NT_SUCCESS(Status);
 }
