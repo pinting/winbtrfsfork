@@ -5079,7 +5079,11 @@ static NTSTATUS move_extent_ref(fcb* fcb, chunk* c, extent* ext, uint64_t new_ad
 }
 
 // Trims unused space from the beginning and end of the file's extents, and merges those which are contiguous
-// on disk. If we're out of memory, leave them as they are.
+// both on disk and in the file. If we're out of memory, leave them as they are.
+//
+// Don't merge extents from different parts of the file, even if they're next to each other on disk. Random
+// writes would then result in huge extents, whose space only gets freed once all of it has been overwritten.
+// HLK DiskIO got to a 256 MB file taking up 1.3 GB.
 static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
     extent** exts = NULL;
     extent_range* ranges = NULL;
@@ -5218,7 +5222,7 @@ static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
         extent_range* er2 = &ranges[i];
 
         if (er->chunk == er2->chunk && er2->address == er->address + er->length &&
-            er2->offset >= er->offset + er->length && er->length + er2->length <= MAX_EXTENT_SIZE) {
+            er2->offset == er->offset + er->length && er->length + er2->length <= MAX_EXTENT_SIZE) {
             er->length += er2->length;
             er->num += er2->num;
             er->changed = true;
