@@ -7558,9 +7558,7 @@ static NTSTATUS flush_disk_caches(device_extension* Vcb, bool log) {
             flush_context_stripe* stripe = &context.stripes[num];
 
             stripe->dev = dev;
-            stripe->Irp = IoBuildAsynchronousFsdRequest(IRP_MJ_FLUSH_BUFFERS,
-                                                        dev->devobj, NULL, 0,
-                                                        NULL, &stripe->iosb);
+            stripe->Irp = build_flush_irp_patiently(dev->devobj, &stripe->iosb);
             if (!stripe->Irp) {
                 for (unsigned int i = 0; i < num; i++) {
                     if (context.stripes[i].Irp)

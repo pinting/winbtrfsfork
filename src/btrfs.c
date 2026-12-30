@@ -3624,6 +3624,18 @@ void* alloc_item_patiently(_Inout_ PPAGED_LOOKASIDE_LIST list) {
     return p;
 }
 
+// A commit fails without this, and the volume becomes readonly.
+PIRP build_flush_irp_patiently(_In_ PDEVICE_OBJECT DeviceObject, _Out_ IO_STATUS_BLOCK* iosb) {
+    PIRP Irp;
+    unsigned int tries = 0;
+
+    do {
+        Irp = IoBuildAsynchronousFsdRequest(IRP_MJ_FLUSH_BUFFERS, DeviceObject, NULL, 0, NULL, iosb);
+    } while (!Irp && wait_for_memory(tries++));
+
+    return Irp;
+}
+
 PIRP alloc_irp_patiently(_In_ CCHAR stack_size) {
     PIRP Irp;
     unsigned int tries = 0;

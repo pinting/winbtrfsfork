@@ -1378,6 +1378,7 @@ void init_file_cache(_In_ PFILE_OBJECT FileObject, _In_ CC_FILE_SIZES* ccfs);
 void* alloc_patiently(_In_ POOL_TYPE type, _In_ SIZE_T size);
 void* alloc_item_patiently(_Inout_ PPAGED_LOOKASIDE_LIST list);
 PIRP alloc_irp_patiently(_In_ CCHAR stack_size);
+PIRP build_flush_irp_patiently(_In_ PDEVICE_OBJECT DeviceObject, _Out_ IO_STATUS_BLOCK* iosb);
 PMDL alloc_mdl_patiently(_In_opt_ void* va, _In_ ULONG length);
 NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT FileObject, _In_ uint64_t StartingOffset, _In_ ULONG Length,
                         _Out_writes_bytes_(Length) PUCHAR Buffer, _In_ bool override);
