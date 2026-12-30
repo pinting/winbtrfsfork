@@ -41,7 +41,7 @@ which holds the tests and the other drivers:
 
 ## What has changed
 
-[FIXES.md](FIXES.md) lists the bugs fixed with their causes and commits.
+[CHANGES.md](CHANGES.md) lists the bugs fixed with their causes and commits.
 
 * A full disk is reported when a program writes. Accepted data isn't lost later.
 * `FlushFileBuffers` and write-through handles put data and metadata on the disk before they return.
@@ -247,7 +247,44 @@ btrfs filesystem usage E:\
 * `btrfs send ... | btrfs receive ...` works in `cmd`. PowerShell before 7.4 damages what goes through
   a pipe. Use `-f` there.
 
-`mkbtrfs` creates file systems. Run it without parameters to list its options.
+## Formatting
+
+`mkbtrfs` creates an empty Btrfs volume. `install.bat` installs it. Run it from an elevated prompt:
+
+```
+mkbtrfs <device> [label] [options]
+```
+
+| Argument | Meaning |
+|---|---|
+| `<device>` | A drive (`E:`), partition M of disk N (`\Device\HarddiskN\PartitionM`) or a disk without partitions (`\Device\HarddiskN\Partition0`) |
+| `label` | Name of the volume, up to 255 bytes in UTF-8, without `/` and `\`. Put it in quotes if it has spaces |
+| `/csum:NAME` | Checksums: `crc32c` (default), `xxhash`, `sha256` or `blake2` |
+| `/sectorsize:N` | Sector size in bytes (default: 4096) |
+| `/nodesize:N` | Size of the metadata blocks in bytes (default: 16384) |
+| `/blockgrouptree` | Makes large volumes mount faster. Linux needs a kernel from 6.1 on |
+| `/mixed` | Keeps data and metadata together, for very small volumes |
+
+```
+C:\> mkbtrfs E: Games
+Completed successfully.
+```
+
+* **It starts at once and doesn't ask.** Check the device first. If files on the volume are open, it
+  dismounts the volume anyway and the programs lose them.
+* It refuses a mounted Btrfs volume that has several devices.
+* On an SSD the whole partition is TRIMmed first.
+* It creates volumes with one device. Add more with `btrfs device add` and convert them to RAID with
+  `btrfs balance start -dconvert=raid1 -mconvert=raid1 E:\`.
+* To format the inside of a LUKS container, give the drive letter of the open container.
+  [WinLUKS](https://github.com/pinting/winluks#creating-containers) creates both in one go with
+  `winluks format --fs btrfs`.
+* Windows' own `format E: /fs:btrfs /q` works as well and asks first.
+
+`mkbtrfs` without arguments lists the options for turning single features on and off. Exit codes: 0
+success, 1 error.
+
+Explorer's Format menu doesn't offer Btrfs.
 
 ## Troubleshooting
 
