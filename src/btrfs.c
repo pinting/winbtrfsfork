@@ -5579,7 +5579,7 @@ end:
     return Status;
 }
 
-static bool still_has_superblock(_In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT fileobj) {
+static bool still_has_superblock(_In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT fileobj, _Out_ uint64_t* generation) {
     NTSTATUS Status;
     ULONG to_read;
     struct btrfs_super_block* sb;
@@ -5624,6 +5624,8 @@ static bool still_has_superblock(_In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT f
 
         device = device2;
     }
+
+    *generation = sb->generation;
 
     ExFreePool(sb);
 
@@ -5743,6 +5745,8 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     }
 
     if (vde) {
+        volume_child* newest = NULL;
+
         pdode = vde->pdode;
 
         ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
@@ -5750,10 +5754,11 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         le = pdode->children.Flink;
         while (le != &pdode->children) {
             LIST_ENTRY* le2 = le->Flink;
+            uint64_t generation;
 
             vc = CONTAINING_RECORD(le, volume_child, list_entry);
 
-            if (!still_has_superblock(vc->devobj, vc->fileobj)) {
+            if (!still_has_superblock(vc->devobj, vc->fileobj, &generation)) {
                 remove_volume_child(vde, vc, false);
 
                 if (pdode->num_children == 0) {
@@ -5766,6 +5771,11 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
                 goto exit;
             }
 
+            vc->generation = generation;
+
+            if (!newest || generation > newest->generation)
+                newest = vc;
+
             le = le2;
         }
 
@@ -5774,6 +5784,13 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
             Status = STATUS_INTERNAL_ERROR;
             ExReleaseResourceLite(&pdode->child_lock);
             goto exit;
+        }
+
+        // We mount from the first device. If another has a newer superblock, the first one couldn't be written
+        // to for a while, and what its superblock refers to might have been overwritten on the others.
+        if (newest) {
+            RemoveEntryList(&newest->list_entry);
+            InsertHeadList(&pdode->children, &newest->list_entry);
         }
 
         ExConvertExclusiveToSharedLite(&pdode->child_lock);
