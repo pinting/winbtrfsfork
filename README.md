@@ -60,22 +60,22 @@ which holds the tests and the other drivers:
 
 ## Features
 
-* Drive letters for Btrfs partitions and for disks without partitions
-* RAID0, RAID1 (with two, three or four copies), RAID10, RAID5, RAID6 and DUP
-* Degraded mounts, adding, removing and resizing devices, balance and scrub
-* Subvolumes, snapshots, send and receive and reflink copies
-* ACLs (`security.NTACL`), alternate data streams (`user.*` attributes) and extended attributes
 * Hard links, symlinks and other reparse points, sparse files, preallocation, oplocks, case-sensitive
   folders and WSL's Linux metadata
-* zlib, LZO and Zstd compression for a volume or with the `btrfs.compression` property
-* CRC32C, xxHash, SHA-256 and BLAKE2 checksums
-* Free space cache, free space tree, block group tree, metadata UUID, mixed block groups, no-holes and
-  skinny metadata
-* TRIM
-* A [`btrfs` command](#commands) like the one on Linux
-* [Formatting](#formatting) with `mkbtrfs`
 * Explorer menus for subvolumes, snapshots, send, receive and reflink copies as well as property pages
   for files and volumes
+* Free space cache, free space tree, block group tree, metadata UUID, mixed block groups, no-holes and
+  skinny metadata
+* ACLs (`security.NTACL`), alternate data streams (`user.*` attributes) and extended attributes
+* zlib, LZO and Zstd compression for a volume or with the `btrfs.compression` property
+* RAID0, RAID1 (with two, three or four copies), RAID10, RAID5, RAID6 and DUP
+* Degraded mounts, adding, removing and resizing devices, balance and scrub
+* Drive letters for Btrfs partitions and for disks without partitions
+* Subvolumes, snapshots, send and receive and reflink copies
+* A [`btrfs` command](#commands) like the one on Linux
+* CRC32C, xxHash, SHA-256 and BLAKE2 checksums
+* [Formatting](#formatting) with `mkbtrfs`
+* TRIM
 
 ## Limitations
 
@@ -251,11 +251,11 @@ mkbtrfs <device> [label] [options]
 ```
 C:\> mkbtrfs E: Games
 E:, 931.5 GiB, holds the NTFS volume "Old".
-EVERYTHING ON IT WILL BE LOST. Type YES to go on: YES
+EVERYTHING ON IT WILL BE LOST. Type yes in uppercase to go on: YES
 Completed successfully.
 ```
 
-* If files on the volume are open, it warns you first. After `YES` the programs lose them.
+* If files on the volume are open, it warns you first. If you go on, the programs lose them.
 * It refuses mounted Btrfs volumes with several devices. Give the others by their drive letter, not by
   the number of the partition.
 * On an SSD the whole partition is TRIMmed first.
