@@ -157,7 +157,7 @@ typedef struct {
 
 HMODULE module;
 ULONG def_sector_size = 0, def_node_size = 0;
-static bool def_keep_open = false;
+static HANDLE def_device = NULL;
 uint64_t def_incompat_flags = BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF | BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA;
 uint64_t def_compat_ro_flags = 0;
 uint16_t def_csum_type = BTRFS_CSUM_TYPE_CRC32;
@@ -1325,18 +1325,18 @@ static NTSTATUS try_lock(HANDLE h, unsigned int tries, DWORD wait) {
 // The volume can only be written to while it's locked, and it can't be locked while programs have files open
 // on it. Many of these, such as virus scanners, will close them in a moment. For the rest we dismount the
 // volume, as its contents are going to be replaced anyway. It then gets mounted again, and we have to open it
-// again. If this fails, *h is either NULL or not locked. mkbtrfs doesn't want volumes in use to be formatted,
-// so for that we give up instead.
+// again. If this fails, *h is either NULL or not locked. With only_h we give up instead, as mkbtrfs has checked
+// this very handle, and the name could belong to something else by now.
 //
 // Many programs also look at volumes that have just been mounted. Give them time to do so, as dismounting it
 // again straight away would only bring them back.
-static NTSTATUS lock_volume(PUNICODE_STRING name, HANDLE* h) {
+static NTSTATUS lock_volume(PUNICODE_STRING name, HANDLE* h, bool only_h) {
     NTSTATUS Status;
     IO_STATUS_BLOCK iosb;
     unsigned int i;
 
-    Status = try_lock(*h, def_keep_open ? 50 : 20, 100);
-    if (NT_SUCCESS(Status) || def_keep_open)
+    Status = try_lock(*h, only_h ? 50 : 20, 100);
+    if (NT_SUCCESS(Status) || only_h)
         return Status;
 
     for (i = 0; i < 20; i++) {
@@ -1411,7 +1411,7 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
     LUID luid;
     uint64_t incompat_flags, compat_ro_flags, size;
     UNICODE_STRING empty_label;
-    bool partition;
+    bool partition, own_handle = def_device == NULL;
 
     static WCHAR btrfs[] = L"\\Btrfs";
     static const WCHAR harddisk[] = L"\\Device\\Harddisk";
@@ -1443,9 +1443,14 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
         def_csum_type != BTRFS_CSUM_TYPE_BLAKE2)
         return STATUS_INVALID_PARAMETER;
 
-    Status = open_volume(DriveRoot, &h);
-    if (!NT_SUCCESS(Status))
-        return Status;
+    if (own_handle) {
+        Status = open_volume(DriveRoot, &h);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    } else {
+        h = def_device;
+        def_device = NULL; // closed below
+    }
 
     Status = NtDeviceIoControlFile(h, NULL, NULL, NULL, &iosb, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli));
     if (!NT_SUCCESS(Status)) {
@@ -1521,7 +1526,7 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
         goto end;
     }
 
-    Status = lock_volume(DriveRoot, &h);
+    Status = lock_volume(DriveRoot, &h, !own_handle);
     if (!NT_SUCCESS(Status)) {
         if (h)
             NtClose(h);
@@ -1617,8 +1622,9 @@ void __stdcall SetSizes(ULONG sector, ULONG node) {
         def_node_size = node;
 }
 
-void __stdcall SetKeepOpen(BOOL keep_open) {
-    def_keep_open = keep_open;
+// The next FormatEx uses this handle instead of opening the device by its name, and closes it.
+void __stdcall SetDevice(HANDLE h) {
+    def_device = h;
 }
 
 void __stdcall SetIncompatFlags(uint64_t incompat_flags) {

@@ -27,8 +27,6 @@
 #include "resource.h"
 
 #define PROBE_SIZE      0x10000
-#define LOCK_TRIES      25
-#define LOCK_WAIT       200
 
 #define BTRFS_VOLUMES   L"\\Device\\Btrfs{"
 
@@ -258,23 +256,6 @@ static bool has_other_volume(const WCHAR* name, const STORAGE_DEVICE_NUMBER* sdn
     return ret;
 }
 
-// other programs often have something open for a moment, such as virus scanners
-static bool can_lock(HANDLE h) {
-    DWORD ret;
-
-    for (unsigned int i = 0; i < LOCK_TRIES; i++) {
-        if (i != 0)
-            Sleep(LOCK_WAIT);
-
-        if (DeviceIoControl(h, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL)) {
-            DeviceIoControl(h, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL);
-            return true;
-        }
-    }
-
-    return false;
-}
-
 static void find_letter(const WCHAR* name, device_info* info) {
     WCHAR target[MAX_PATH], drive[3] = L"A:";
 
@@ -372,27 +353,28 @@ static int check_open_device(HANDLE h, const WCHAR* nt_path, device_info* info, 
     else if (query(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &vde, sizeof(vde)) || GetLastError() == ERROR_MORE_DATA)
         return IDS_IN_USE; // A volume of another driver. Open LUKS containers don't say where they are.
 
-    return can_lock(h) ? 0 : IDS_IN_USE;
+    // FormatEx finds out if there are open files, by locking the volume. Trying this here would dismount NTFS, and
+    // then the handle couldn't be used any more.
+    return 0;
 }
 
-int check_device(const WCHAR* nt_path, device_info* info, DWORD* err) {
-    HANDLE h;
+int check_device(const WCHAR* nt_path, HANDLE* h, device_info* info, DWORD* err) {
     int ret;
 
     memset(info, 0, sizeof(*info));
 
-    h = open_device(nt_path, GENERIC_READ | GENERIC_WRITE);
-    if (h == INVALID_HANDLE_VALUE) {
+    *h = open_device(nt_path, GENERIC_READ | GENERIC_WRITE);
+    if (*h == INVALID_HANDLE_VALUE) {
         *err = GetLastError();
         return *err == ERROR_SHARING_VIOLATION ? IDS_IN_USE : IDS_CANT_OPEN;
     }
 
-    ret = check_open_device(h, nt_path, info, err);
+    ret = check_open_device(*h, nt_path, info, err);
 
     if (ret == 0)
-        look_at_contents(h, nt_path, info);
-
-    CloseHandle(h);
+        look_at_contents(*h, nt_path, info);
+    else
+        CloseHandle(*h);
 
     return ret;
 }

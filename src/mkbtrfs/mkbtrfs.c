@@ -68,7 +68,7 @@ typedef void (__stdcall* pSetSizes)(ULONG sector, ULONG node);
 typedef void (__stdcall* pSetIncompatFlags)(uint64_t incompat_flags);
 typedef void (__stdcall* pSetCompatROFlags)(uint64_t compat_ro_flags);
 typedef void (__stdcall* pSetCsumType)(uint16_t csum_type);
-typedef void (__stdcall* pSetKeepOpen)(BOOL keep_open);
+typedef void (__stdcall* pSetDevice)(HANDLE h);
 
 typedef struct {
     const WCHAR* device;
@@ -309,7 +309,8 @@ int main(void) {
     mkbtrfs_options mo;
     pSetIncompatFlags SetIncompatFlags;
     pSetCsumType SetCsumType;
-    pSetKeepOpen SetKeepOpen;
+    pSetDevice SetDevice;
+    HANDLE h;
 
     memset(&mo, 0, sizeof(mo));
     mo.incompat_flags = BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF | BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA |
@@ -407,15 +408,12 @@ int main(void) {
 
     SetCsumType(mo.csum_type);
 
-    // or else FormatEx would dismount a volume with open files
-    SetKeepOpen = (pSetKeepOpen)GetProcAddress(ubtrfs, "SetKeepOpen");
+    SetDevice = (pSetDevice)GetProcAddress(ubtrfs, "SetDevice");
 
-    if (!SetKeepOpen) {
-        print_string(stderr, IDS_CANT_FIND_FUNCTION, L"SetKeepOpen", UBTRFS_DLL);
+    if (!SetDevice) {
+        print_string(stderr, IDS_CANT_FIND_FUNCTION, L"SetDevice", UBTRFS_DLL);
         return EXIT_ERROR;
     }
-
-    SetKeepOpen(true);
 
     FormatEx = (pFormatEx)GetProcAddress(ubtrfs, "FormatEx");
 
@@ -424,7 +422,7 @@ int main(void) {
         return EXIT_ERROR;
     }
 
-    reason = check_device(nt_path, &info, &err);
+    reason = check_device(nt_path, &h, &info, &err);
 
     if (reason != 0) {
         print_string(stderr, reason, mo.device, err);
@@ -442,6 +440,10 @@ int main(void) {
     }
 
     rootds.string = nt_path;
+
+    // By now the name could belong to another disk. FormatEx also mustn't dismount a volume with open files, which
+    // it only does if it opens it itself.
+    SetDevice(h);
 
     if (!FormatEx(&rootds, NULL, &opts, 0)) {
         err = GetLastError();

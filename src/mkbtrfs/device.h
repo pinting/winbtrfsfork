@@ -33,5 +33,5 @@ typedef struct {
 bool find_device(const WCHAR* name, WCHAR* nt_path);
 
 // Returns 0 if the device can be formatted. Otherwise this is the string with the reason, and err the error
-// that goes with it.
-int check_device(const WCHAR* nt_path, device_info* info, DWORD* err);
+// that goes with it. The device stays open as h, which is the one to be formatted.
+int check_device(const WCHAR* nt_path, HANDLE* h, device_info* info, DWORD* err);
