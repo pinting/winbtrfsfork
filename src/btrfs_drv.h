@@ -603,6 +603,7 @@ typedef struct {
     uint64_t stats[5];
     bool stats_changed;
     bool missed_writes; // since the last commit, see can_do_without
+    uint64_t unallocated; // see data_space_available
     space_list space;
     LIST_ENTRY list_entry;
     ULONG num_trim_entries;

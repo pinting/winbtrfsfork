@@ -81,12 +81,113 @@ static void profile_factor(device_extension* Vcb, uint64_t flags, uint64_t* nfac
     }
 }
 
+static uint64_t unallocated_space(const device* dev, bool degraded) {
+    return dev->devobj || degraded ? dev->unallocated : 0;
+}
+
+// The copies of a chunk have to be on different devices. So with devices of different
+// sizes, part of the largest one can be left over.
+static uint64_t mirrored_space(device_extension* Vcb, uint16_t copies, bool degraded) {
+    uint64_t largest[3] = { 0, 0, 0 }, sum = 0, space;
+    LIST_ENTRY* le;
+
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices) {
+        uint64_t size = unallocated_space(CONTAINING_RECORD(le, device, list_entry), degraded);
+
+        sum += size;
+
+        for (unsigned int i = 0; i < 3; i++) {
+            if (size > largest[i]) {
+                uint64_t smaller = largest[i];
+
+                largest[i] = size;
+                size = smaller;
+            }
+        }
+
+        le = le->Flink;
+    }
+
+    space = sum / copies;
+
+    for (uint16_t i = 0; i < copies - 1; i++) { // if this many devices have a stripe of every chunk
+        sum -= largest[i];
+        space = min(space, sum / (copies - 1 - i));
+    }
+
+    return space;
+}
+
+// These chunks have a stripe on each device with enough space left, until there are too few of them.
+static uint64_t striped_space(device_extension* Vcb, uint64_t flags, bool degraded) {
+    uint64_t done = 0, space = 0;
+    uint64_t min_devices = flags & BTRFS_BLOCK_GROUP_RAID0 ? 2 : (flags & BTRFS_BLOCK_GROUP_RAID5 ? 3 : 4); // as in alloc_chunk2
+
+    while (true) {
+        uint64_t num = 0, smallest = UINT64_MAX;
+        LIST_ENTRY* le;
+
+        le = Vcb->devices.Flink;
+        while (le != &Vcb->devices) {
+            uint64_t size = unallocated_space(CONTAINING_RECORD(le, device, list_entry), degraded);
+
+            if (size > done) {
+                num++;
+                smallest = min(smallest, size);
+            }
+
+            le = le->Flink;
+        }
+
+        if (num < min_devices)
+            return space;
+
+        if (flags & BTRFS_BLOCK_GROUP_RAID0)
+            space += num * (smallest - done);
+        else if (flags & BTRFS_BLOCK_GROUP_RAID10)
+            space += num * (smallest - done) / 2;
+        else
+            space += (num - (flags & BTRFS_BLOCK_GROUP_RAID5 ? 1 : 2)) * (smallest - done);
+
+        done = smallest;
+    }
+}
+
+static uint64_t space_for_chunks2(device_extension* Vcb, uint64_t flags, bool degraded) {
+    if (flags & (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6))
+        return striped_space(Vcb, flags, degraded);
+    else if (flags & BTRFS_BLOCK_GROUP_RAID1)
+        return mirrored_space(Vcb, 2, degraded);
+    else if (flags & BTRFS_BLOCK_GROUP_RAID1C3)
+        return mirrored_space(Vcb, 3, degraded);
+    else if (flags & BTRFS_BLOCK_GROUP_RAID1C4)
+        return mirrored_space(Vcb, 4, degraded);
+    else if (flags & BTRFS_BLOCK_GROUP_DUP)
+        return mirrored_space(Vcb, 1, degraded) / 2;
+    else
+        return mirrored_space(Vcb, 1, degraded);
+}
+
+// Returns how much new chunks of this type could hold. If too few devices have space left, alloc_chunk2 can use
+// missing ones as well, as long as the chunk's data doesn't need them.
+static uint64_t space_for_chunks(device_extension* Vcb, uint64_t flags) {
+    const uint64_t redundant = BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4 |
+                               BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6;
+    uint64_t space = space_for_chunks2(Vcb, flags, false);
+
+    if (space == 0 && Vcb->options.allow_degraded && flags & redundant)
+        space = space_for_chunks2(Vcb, flags, true);
+
+    return space;
+}
+
 // Returns how much data could be written now: the free space in the data chunks plus the unallocated space,
 // minus what metadata needs. If metadata drops below the reserve calculated in test_not_full, the commit
 // fails and the volume goes readonly. So data has to leave that much, plus a margin for metadata written in
 // the meantime.
 static uint64_t data_space_available(device_extension* Vcb) {
-    uint64_t data_free = 0, meta_free = 0, unalloc = 0, meta_need, keep, nfactor, dfactor;
+    uint64_t data_free = 0, meta_free = 0, for_data, for_metadata, meta_need, keep, nfactor, dfactor;
     bool mixed = Vcb->data_flags & BTRFS_BLOCK_GROUP_METADATA;
     LIST_ENTRY* le;
 
@@ -109,21 +210,27 @@ static uint64_t data_space_available(device_extension* Vcb) {
     le = Vcb->devices.Flink;
     while (le != &Vcb->devices) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
+        uint64_t size = 0;
 
-        if (dev->devobj && !dev->readonly && !dev->reloc) {
+        if (!dev->readonly && !dev->reloc) {
             LIST_ENTRY* le2 = dev->space.list.Flink;
 
             while (le2 != &dev->space.list) {
                 space* s = CONTAINING_RECORD(le2, space, list_entry);
 
-                unalloc += s->size;
+                size += s->size;
 
                 le2 = le2->Flink;
             }
         }
 
+        dev->unallocated = size; // the same for everybody who holds chunk_lock
+
         le = le->Flink;
     }
+
+    for_data = space_for_chunks(Vcb, Vcb->data_flags);
+    for_metadata = space_for_chunks(Vcb, Vcb->metadata_flags);
 
     ExReleaseResourceLite(&Vcb->chunk_lock);
 
@@ -137,8 +244,7 @@ static uint64_t data_space_available(device_extension* Vcb) {
     meta_need += max(META_MARGIN, meta_need / 4);
 
     if (mixed) {
-        profile_factor(Vcb, Vcb->data_flags, &nfactor, &dfactor);
-        data_free += unalloc * nfactor / dfactor;
+        data_free += for_data;
 
         return data_free > meta_need ? data_free - meta_need : 0;
     }
@@ -146,18 +252,18 @@ static uint64_t data_space_available(device_extension* Vcb) {
     if (meta_free >= meta_need)
         keep = 0;
     else {
-        // unallocated space needed for metadata chunks
-        profile_factor(Vcb, Vcb->metadata_flags, &nfactor, &dfactor);
-
-        if (meta_free + (unalloc * nfactor / dfactor) < meta_need)
+        if (meta_free + for_metadata < meta_need)
             return 0;
 
+        // unallocated space needed for metadata chunks
+        profile_factor(Vcb, Vcb->metadata_flags, &nfactor, &dfactor);
         keep = (meta_need - meta_free) * dfactor / nfactor;
     }
 
     profile_factor(Vcb, Vcb->data_flags, &nfactor, &dfactor);
+    keep = keep * nfactor / dfactor;
 
-    return data_free + ((unalloc - keep) * nfactor / dfactor);
+    return data_free + (for_data > keep ? for_data - keep : 0);
 }
 
 static uint64_t reserved_overlap(fcb* fcb, uint64_t start, uint64_t end) {
