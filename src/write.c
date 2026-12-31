@@ -4243,7 +4243,7 @@ NTSTATUS alloc_grown_part(fcb* fcb, PIRP Irp) {
     end = sector_align(fcb->inode_item.size, sector);
 
     while (pos < end) {
-        LIST_ENTRY* le = fcb->extents.Flink;
+        LIST_ENTRY* le = first_extent_for(fcb, pos);
         uint64_t hole_end = end;
         bool written_hole = false;
 
@@ -4466,7 +4466,7 @@ static NTSTATUS zero_end_of_sector(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY*
     bool found = false;
     uint8_t* buf;
 
-    for (le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+    for (le = first_extent_for(fcb, start); le != &fcb->extents; le = le->Flink) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
         struct btrfs_file_extent_item* ed = &ext->extent_data;
 
