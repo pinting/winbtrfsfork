@@ -3176,13 +3176,16 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
     }
 
     // Many programs save a file by replacing the old version with a new one, and rely on one of the two being
-    // there after a crash. So unlike with normal writes, don't leave the new file's data in the cache.
+    // there after a crash. So unlike with normal writes, don't leave the new file's data in the cache. If it
+    // can't be written, the old version stays.
     if (flags & FILE_RENAME_REPLACE_IF_EXISTS && !fcb->ads && fcb->type == BTRFS_FT_REG_FILE && !IsListEmpty(&fcb->reserved.list) &&
         fcb->nonpaged->segment_object.DataSectionObject) {
         NTSTATUS Status2 = flush_cached_data(fcb, 0, 0);
 
-        if (!NT_SUCCESS(Status2))
-            WARN("flush_cached_data returned %08lx\n", Status2); // the data stays in the cache
+        if (!NT_SUCCESS(Status2)) {
+            ERR("flush_cached_data returned %08lx\n", Status2);
+            return Status2;
+        }
     }
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
