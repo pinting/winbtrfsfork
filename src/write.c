@@ -725,6 +725,11 @@ static uint64_t find_new_chunk_address(device_extension* Vcb, uint64_t size) {
     }
 }
 
+// Returns how full a device is, in 1/4096ths. A damaged device item can have a size of 0.
+static uint64_t device_usage(const device* dev) {
+    return dev->devitem.total_bytes ? dev->devitem.bytes_used * 4096 / dev->devitem.total_bytes : UINT64_MAX;
+}
+
 __attribute__((nonnull(1,2)))
 static bool find_new_dup_stripes(device_extension* Vcb, stripe* stripes, uint64_t max_stripe_size, bool full_size) {
     uint64_t devusage = 0xffffffffffffffff;
@@ -738,7 +743,7 @@ static bool find_new_dup_stripes(device_extension* Vcb, stripe* stripes, uint64_
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
         if (!dev->readonly && !dev->reloc && dev->devobj) {
-            uint64_t usage = (dev->devitem.bytes_used * 4096) / dev->devitem.total_bytes;
+            uint64_t usage = device_usage(dev);
 
             // favour devices which have been used the least
             if (usage < devusage) {
@@ -867,7 +872,7 @@ static bool find_new_stripe(device_extension* Vcb, stripe* stripes, uint16_t i, 
         }
 
         if (!skip) {
-            usage = (dev->devitem.bytes_used * 4096) / dev->devitem.total_bytes;
+            usage = device_usage(dev);
 
             // favour devices which have been used the least
             if (usage < devusage) {
@@ -3972,6 +3977,11 @@ static NTSTATUS try_extend_data(device_extension* Vcb, fcb* fcb, uint64_t start_
     }
 
     c = get_chunk_from_address(Vcb, ed->disk_bytenr);
+
+    if (!c) {
+        ERR("get_chunk_from_address(%I64x) failed\n", ed->disk_bytenr);
+        return STATUS_DISK_FULL;
+    }
 
     if (c->reloc || c->readonly || c->chunk_item->type != Vcb->data_flags)
         return STATUS_DISK_FULL;
