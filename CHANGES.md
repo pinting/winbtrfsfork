@@ -511,3 +511,5 @@ image after the test.
 | `0176f204` | The last part of a symlink's target made by Linux kept its slash if there was an emoji in it. | Such characters take twice the room in UTF-16, which was not counted. | B66 |
 | `204dc7a5` | Invalid values in the registry were used if they were set for all volumes rather than for one. | The checks were skipped if a volume had no options of its own. | Code review |
 | `dc42267b` | mkbtrfs accepted sector and node sizes that no driver can mount. | Only the ratio of the two was checked. | B2 |
+| `96e32e61` | Random writes became slow when much of the disk had been written since the last commit. | Each of the waiting writers did a commit of its own, although one frees the space for all. The index for finding a piece of the file was also rebuilt at the same size. | CrystalDiskMark, profile of the driver |
+| `bc0dee6a` | Not all processors helped with the checksums when many writes came at once. | The threads stopped after the last part of a job, although others could be waiting. | CrystalDiskMark, profile of the driver |
