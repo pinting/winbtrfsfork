@@ -6920,20 +6920,21 @@ end:
     return Status;
 }
 
-static bool device_still_valid(device* dev, uint64_t expected_generation) {
+static bool device_still_valid(device_extension* Vcb, device* dev, uint64_t expected_generation) {
     NTSTATUS Status;
     unsigned int to_read;
     struct btrfs_super_block* sb;
 
     to_read = (unsigned int)(dev->devobj->SectorSize == 0 ? sizeof(struct btrfs_super_block) : sector_align(sizeof(struct btrfs_super_block), dev->devobj->SectorSize));
 
-    sb = ExAllocatePoolWithTag(NonPagedPool, to_read, ALLOC_TAG);
+    sb = alloc_patiently(NonPagedPool, to_read); // if this fails the volume is lost
     if (!sb) {
         ERR("out of memory\n");
         return false;
     }
 
-    Status = sync_read_phys(dev->devobj, dev->fileobj, superblock_addrs[0], to_read, (PUCHAR)sb, false);
+    // Disks with removable media want to be verified after sleep, which is what we're doing here.
+    Status = sync_read_phys(dev->devobj, dev->fileobj, superblock_addrs[0], to_read, (PUCHAR)sb, true);
     if (!NT_SUCCESS(Status)) {
         ERR("sync_read_phys returned %08lx\n", Status);
         ExFreePool(sb);
@@ -6951,6 +6952,12 @@ static bool device_still_valid(device* dev, uint64_t expected_generation) {
         return false;
     }
 
+    if (RtlCompareMemory(&sb->fsid, &Vcb->superblock.fsid, BTRFS_UUID_SIZE) != BTRFS_UUID_SIZE) {
+        ERR("different UUIDs\n");
+        ExFreePool(sb);
+        return false;
+    }
+
     if (sb->generation > expected_generation) {
         ERR("generation was %I64x, expected %I64x\n", sb->generation, expected_generation);
         ExFreePool(sb);
@@ -6962,12 +6969,21 @@ static bool device_still_valid(device* dev, uint64_t expected_generation) {
     return true;
 }
 
+typedef struct {
+    device_extension* Vcb; // reference held by drv_power
+    PIO_WORKITEM work_item;
+} wakeup_check;
+
 _Function_class_(IO_WORKITEM_ROUTINE)
 static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con) {
-    device_extension* Vcb = (device_extension*)con; // reference held by drv_power
+    wakeup_check* wc = con;
+    device_extension* Vcb = wc->Vcb;
     LIST_ENTRY* le;
 
     UNUSED(DeviceObject);
+
+    IoFreeWorkItem(wc->work_item);
+    ExFreePool(wc);
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
@@ -6985,7 +7001,7 @@ static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con)
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
         if (dev->devobj) {
-            if (!device_still_valid(dev, Vcb->superblock.generation - 1)) {
+            if (!device_still_valid(Vcb, dev, Vcb->superblock.generation - 1)) {
                 PDEVICE_OBJECT voldev = Vcb->Vpb->RealDevice;
                 KIRQL irql;
                 PVPB newvpb;
@@ -7084,14 +7100,23 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
             /* If waking up, make sure that the FS hasn't been changed while we've been out (e.g., by dual-boot Linux) */
 
             if (Vcb2) {
-                PIO_WORKITEM work_item;
+                wakeup_check* wc = ExAllocatePoolWithTag(NonPagedPool, sizeof(wakeup_check), ALLOC_TAG);
 
-                work_item = IoAllocateWorkItem(DeviceObject);
-                if (!work_item) {
+                if (wc) {
+                    wc->Vcb = Vcb2;
+                    wc->work_item = IoAllocateWorkItem(DeviceObject);
+
+                    if (!wc->work_item) {
+                        ExFreePool(wc);
+                        wc = NULL;
+                    }
+                }
+
+                if (!wc) {
                     ERR("out of memory\n");
                     release_volume(Vcb2);
                 } else
-                    IoQueueWorkItem(work_item, check_after_wakeup, DelayedWorkQueue, Vcb2);
+                    IoQueueWorkItem(wc->work_item, check_after_wakeup, DelayedWorkQueue, wc);
             }
         }
 
