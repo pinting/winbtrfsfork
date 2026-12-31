@@ -162,6 +162,8 @@ image after the test.
 | `5e9c45aa` | If the free space stored on the disk was outdated or damaged, new files could overwrite others. | It was used as it was. Now it has to fit the space that is in use, otherwise it is worked out again. | B61 |
 | `79f786c5` | Changes made with a handle from before a volume was dismounted seemed to work but were lost. A flush after the disk had been pulled out reported success. | Only opening, reading and writing checked for it. | B27 |
 | `94621cd2` | A feature flag could get lost if two threads set different ones at the same moment. | The field was changed with a plain OR and no common lock. | Code review |
+| `61ca84f7` | Two programs could reserve the same subvolume for receiving. | The check and the change were two steps. | Code review |
+| `1a2db8b4` | Setting a reparse point or extended attributes through the xattr call could lose the old ones when memory was short. | They were freed before the memory for the new ones had been allocated. | Code review |
 
 ## Crashes and hangs
 
@@ -274,6 +276,7 @@ image after the test.
 | `6a83b65b` | A device with a size of 0 or an extent outside of all chunks crashed Windows. | Neither was checked. | Code review |
 | `4ddeb0a4` | A security descriptor without an owner on the disk or a program that took its buffer away could crash Windows. | Only the format was checked, and the program's buffer was written without protection. | Code review |
 | `5685fc9c` | The list of filesystems could show a device as missing that was there. Asking for a file's size could crash Windows in a rare case. | A field was not set, a pointer was not checked. | Code review |
+| `fac175b3` | A balance leaked a little memory if it failed while changing the address of a tree. | Two error paths did not free the new item. | Code review |
 
 ## Wrong results
 
