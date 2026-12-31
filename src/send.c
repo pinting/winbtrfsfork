@@ -4170,7 +4170,7 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
                 goto end;
             }
 
-            parfcb = parobj->DeviceObject == FileObject->DeviceObject ? parobj->FsContext : NULL;
+            parfcb = same_mount(parobj, FileObject) ? parobj->FsContext : NULL;
 
             if (!parfcb || parfcb == Vcb->root_fileref->fcb || parfcb == Vcb->volume_fcb || parfcb->inode != BTRFS_FIRST_FREE_OBJECTID ||
                 parfcb->subvol == fcb->subvol) {
@@ -4216,7 +4216,7 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
 
                 num_cloneobjs++;
 
-                clonefcb = cloneobjs[i]->DeviceObject == FileObject->DeviceObject ? cloneobjs[i]->FsContext : NULL;
+                clonefcb = same_mount(cloneobjs[i], FileObject) ? cloneobjs[i]->FsContext : NULL;
 
                 if (!clonefcb || clonefcb == Vcb->root_fileref->fcb || clonefcb == Vcb->volume_fcb || clonefcb->inode != BTRFS_FIRST_FREE_OBJECTID) {
                     Status = STATUS_INVALID_PARAMETER;

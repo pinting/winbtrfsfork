@@ -43,6 +43,12 @@ extern tFsRtlAreThereCurrentOrInProgressFileLocks fFsRtlAreThereCurrentOrInProgr
 
 static void mark_subvol_dirty(device_extension* Vcb, root* r);
 
+// Whether a handle passed to us belongs to the same volume as another. The device alone isn't enough, as there
+// can still be open handles from before the volume was dismounted, even ones of another filesystem.
+bool same_mount(PFILE_OBJECT fo1, PFILE_OBJECT fo2) {
+    return fo1->DeviceObject == fo2->DeviceObject && fo1->Vpb == fo2->Vpb;
+}
+
 static NTSTATUS get_file_ids(PFILE_OBJECT FileObject, void* data, ULONG length) {
     btrfs_get_file_ids* bgfi;
     fcb* fcb;
@@ -649,7 +655,7 @@ static NTSTATUS create_snapshot(device_extension* Vcb, PFILE_OBJECT FileObject, 
         goto end3;
     }
 
-    if (subvol_obj->DeviceObject != FileObject->DeviceObject) {
+    if (!same_mount(subvol_obj, FileObject)) {
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }
@@ -3807,7 +3813,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         return Status;
     }
 
-    if (sourcefo->DeviceObject != FileObject->DeviceObject) {
+    if (!same_mount(sourcefo, FileObject)) {
         WARN("source and destination are on different volumes\n");
         ObDereferenceObject(sourcefo);
         return STATUS_INVALID_PARAMETER;
