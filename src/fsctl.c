@@ -5442,6 +5442,12 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
         goto end;
     }
 
+    if (br->size > 0 && br->size < 0x100000) { // same limit as in add_device
+        ERR("%I64x bytes would be too small\n", br->size);
+        Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
+
     if (br->size > 0 && dev->devitem.total_bytes == br->size) {
         TRACE("size unchanged, returning STATUS_SUCCESS\n");
         Status = STATUS_SUCCESS;
@@ -5558,18 +5564,19 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
         delta = br->size - dev->devitem.total_bytes;
 
         old_size = dev->devitem.total_bytes;
+
+        // first, as this needs memory, and there's no way to undo update_dev_item if that fails
+        Status = space_list_add2(&dev->space, old_size, delta, NULL, NULL);
+        if (!NT_SUCCESS(Status))
+            goto end;
+
         dev->devitem.total_bytes = br->size;
 
         Status = update_dev_item(Vcb, dev, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("update_dev_item returned %08lx\n", Status);
             dev->devitem.total_bytes = old_size;
-            goto end;
-        }
-
-        Status = space_list_add2(&dev->space, old_size, delta, NULL, NULL);
-        if (!NT_SUCCESS(Status)) {
-            dev->devitem.total_bytes = old_size;
+            space_list_subtract2(&dev->space, old_size, delta, NULL, NULL);
             goto end;
         }
 
