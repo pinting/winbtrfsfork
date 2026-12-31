@@ -5662,6 +5662,7 @@ NTSTATUS compress_inline(fcb* fcb, uint8_t* buf, unsigned int length,
                 *inline_len = length - space_left;
                 RtlCopyMemory(buf, scratch, *inline_len);
                 *compress_type = BTRFS_COMPRESS_LZO;
+                set_incompat_flag(fcb->Vcb, BTRFS_FEATURE_INCOMPAT_COMPRESS_LZO);
             }
 
             break;
@@ -5682,6 +5683,7 @@ NTSTATUS compress_inline(fcb* fcb, uint8_t* buf, unsigned int length,
                 *inline_len = length - space_left;
                 RtlCopyMemory(buf, scratch, *inline_len);
                 *compress_type = BTRFS_COMPRESS_ZSTD;
+                set_incompat_flag(fcb->Vcb, BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD);
             }
 
             break;
