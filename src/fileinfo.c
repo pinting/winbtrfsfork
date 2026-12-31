@@ -979,16 +979,22 @@ static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb
 
     SeCaptureSubjectContext(&subjcont);
 
+    ExAcquireResourceSharedLite(parfcb->Header.Resource, true); // for SD
+
     Status = SeAssignSecurityEx(parfcb->sd, NULL, (void**)&fcb->sd, NULL, true, SEF_DACL_AUTO_INHERIT, &subjcont,
                                 IoGetFileObjectGenericMapping(), PagedPool);
 
+    ExReleaseResourceLite(parfcb->Header.Resource);
+
     if (!NT_SUCCESS(Status)) {
+        SeReleaseSubjectContext(&subjcont);
         reap_fcb(fcb);
         ERR("SeAssignSecurity returned %08lx\n", Status);
         return Status;
     }
 
     if (!fcb->sd) {
+        SeReleaseSubjectContext(&subjcont);
         reap_fcb(fcb);
         ERR("SeAssignSecurity returned NULL security descriptor\n");
         return STATUS_INTERNAL_ERROR;
@@ -1005,6 +1011,7 @@ static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb
     }
 
     find_gid(fcb, parfcb, &subjcont);
+    SeReleaseSubjectContext(&subjcont);
 
     fcb->inode_item_changed = true;
 
