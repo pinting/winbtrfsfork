@@ -1060,6 +1060,11 @@ NTSTATUS utf8_to_utf16(WCHAR* dest, ULONG dest_max, ULONG* dest_len, char* src, 
             Status = STATUS_SOME_NOT_MAPPED;
         }
 
+        if (cp <= 0xffff)
+            needed += sizeof(uint16_t);
+        else
+            needed += 2 * sizeof(uint16_t);
+
         if (dest) {
             if (cp <= 0xffff) {
                 if (left < 1)
@@ -1084,11 +1089,6 @@ NTSTATUS utf8_to_utf16(WCHAR* dest, ULONG dest_max, ULONG* dest_len, char* src, 
                 left -= 2;
             }
         }
-
-        if (cp <= 0xffff)
-            needed += sizeof(uint16_t);
-        else
-            needed += 2 * sizeof(uint16_t);
     }
 
     if (dest_len)
