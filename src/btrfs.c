@@ -4898,7 +4898,7 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
                 c->size = tp.item->size;
                 c->offset = tp.item->key.offset;
                 c->used = c->oldused = 0;
-                c->cache = c->old_cache = NULL;
+                c->cache = NULL;
                 c->created = false;
                 c->readonly = false;
                 c->reloc = false;

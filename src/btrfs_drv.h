@@ -641,7 +641,6 @@ typedef struct _chunk {
     uint64_t oldused;
     device** devices;
     fcb* cache;
-    fcb* old_cache;
     space_list space;
     space_list deleting;
     space_list untrimmed; // space freed by commits since the last trim_freed_space, some of which might be in use again

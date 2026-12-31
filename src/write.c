@@ -1214,7 +1214,7 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
     c->size = cisize;
     c->offset = logaddr;
     c->used = c->oldused = 0;
-    c->cache = c->old_cache = NULL;
+    c->cache = NULL;
     c->readonly = false;
     c->reloc = false;
     c->last_alloc_set = false;

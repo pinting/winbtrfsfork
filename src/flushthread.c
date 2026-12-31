@@ -3175,36 +3175,6 @@ static NTSTATUS update_chunk_usage(device_extension* Vcb, PIRP Irp) {
             }
         }
 
-        if (c->old_cache) {
-            if (c->old_cache->dirty) {
-                LIST_ENTRY batchlist;
-
-                InitializeListHead(&batchlist);
-
-                Status = flush_fcb(c->old_cache, false, &batchlist, Irp);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("flush_fcb returned %08lx\n", Status);
-                    release_chunk_lock(c, Vcb);
-                    clear_batch_list(Vcb, &batchlist);
-                    goto end;
-                }
-
-                Status = commit_batch_list(Vcb, &batchlist, Irp);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("commit_batch_list returned %08lx\n", Status);
-                    release_chunk_lock(c, Vcb);
-                    goto end;
-                }
-            }
-
-            free_fcb(c->old_cache);
-
-            if (c->old_cache->refcount == 0)
-                reap_fcb(c->old_cache);
-
-            c->old_cache = NULL;
-        }
-
         if (c->used != c->oldused) {
             root* r = Vcb->block_group_root ? Vcb->block_group_root : Vcb->extent_root;
 

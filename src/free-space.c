@@ -22,6 +22,8 @@
 // this be a constant number of sectors, a constant 256 KB, or what?
 #define CACHE_INCREMENTS    64
 
+#define MAX_CACHE_SIZE 0x10000000 // 256 MB, much more than any chunk needs
+
 static NTSTATUS remove_free_space_inode(device_extension* Vcb, uint64_t inode,
                                         LIST_ENTRY* batchlist, PIRP Irp) {
     NTSTATUS Status;
@@ -157,22 +159,21 @@ NTSTATUS clear_free_space_cache(device_extension* Vcb, LIST_ENTRY* batchlist, PI
         while (le != &Vcb->chunks) {
             chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
 
-            if (!c->cache_loaded) {
-                acquire_chunk_lock(c, Vcb);
+            acquire_chunk_lock(c, Vcb);
 
-                Status = load_cache_chunk(Vcb, c, NULL);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("load_cache_chunk(%I64x) returned %08lx\n", c->offset, Status);
-                    release_chunk_lock(c, Vcb);
-                    ExReleaseResourceLite(&Vcb->chunk_lock);
-                    return Status;
-                }
-
-                c->changed = true;
-                c->space_changed = true;
-
+            Status = load_cache_chunk(Vcb, c, NULL);
+            if (!NT_SUCCESS(Status)) {
+                ERR("load_cache_chunk(%I64x) returned %08lx\n", c->offset, Status);
                 release_chunk_lock(c, Vcb);
+                ExReleaseResourceLite(&Vcb->chunk_lock);
+                return Status;
             }
+
+            // this includes chunks loaded before, as nothing is left of them in the tree
+            c->changed = true;
+            c->space_changed = true;
+
+            release_chunk_lock(c, Vcb);
 
             le = le->Flink;
         }
@@ -183,10 +184,25 @@ NTSTATUS clear_free_space_cache(device_extension* Vcb, LIST_ENTRY* batchlist, PI
     return Status;
 }
 
-static void load_free_space_bitmap(device_extension* Vcb, chunk* c, uint64_t offset, void* data, uint64_t* total_space) {
+// Adds free space that has been read from the disk. Returns STATUS_NOT_FOUND if it can't be right.
+static NTSTATUS add_stored_space(device_extension* Vcb, chunk* c, uint64_t address, uint64_t length, uint64_t* total_space) {
+    uint64_t end = c->offset + c->chunk_item->length;
+
+    if (length == 0 || address < c->offset || address >= end || length > end - address || (address | length) & (Vcb->superblock.sectorsize - 1)) {
+        WARN("free space at %I64x (length %I64x) isn't in chunk %I64x\n", address, length, c->offset);
+        return STATUS_NOT_FOUND;
+    }
+
+    *total_space += length;
+
+    return space_list_add2(&c->space, address, length, NULL, NULL);
+}
+
+static NTSTATUS load_free_space_bitmap(device_extension* Vcb, chunk* c, uint64_t offset, void* data, uint64_t* total_space) {
     RTL_BITMAP bmph;
     uint32_t i, len, *dwords = data;
     ULONG runlength, index;
+    NTSTATUS Status;
 
     // flip bits
     for (i = 0; i < Vcb->superblock.sectorsize / sizeof(uint32_t); i++) {
@@ -213,15 +229,19 @@ static void load_free_space_bitmap(device_extension* Vcb, chunk* c, uint64_t off
                 break;
         }
 
-        addr = offset + (index << Vcb->sector_shift);
-        length = runlength << Vcb->sector_shift;
+        addr = offset + ((uint64_t)index << Vcb->sector_shift);
+        length = (uint64_t)runlength << Vcb->sector_shift;
 
-        space_list_add2(&c->space, addr, length, NULL, NULL);
+        Status = add_stored_space(Vcb, c, addr, length, total_space);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
         index += runlength;
-        *total_space += length;
 
         runlength = RtlFindNextForwardRunClear(&bmph, index, &index);
     }
+
+    return STATUS_SUCCESS;
 }
 
 typedef struct {
@@ -366,6 +386,35 @@ end:
     return Status;
 }
 
+// Whether this could be all of the chunk's free space as of the last commit. If a program or driver has changed the
+// extents without updating the free space, using it would overwrite data. The space of the superblocks might be missing.
+static NTSTATUS check_stored_space(chunk* c, uint64_t total_space) {
+    uint64_t expected = c->chunk_item->length - c->oldused, superblock_size;
+    NTSTATUS Status;
+
+    Status = get_superblock_size(c, &superblock_size);
+    if (!NT_SUCCESS(Status)) {
+        ERR("get_superblock_size returned %08lx\n", Status);
+        return Status;
+    }
+
+    if (c->offset < superblock_addrs[0]) // see protect_superblocks
+        superblock_size += superblock_addrs[0] - c->offset;
+
+    if (total_space > expected || expected - total_space > superblock_size) {
+        WARN("chunk %I64x has %I64x bytes of free space stored, expected %I64x\n", c->offset, total_space, expected);
+        return STATUS_NOT_FOUND;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static bool is_valid_cache_size(device_extension* Vcb, uint64_t size) {
+    return size > 0 && size <= MAX_CACHE_SIZE && !(size & (Vcb->superblock.sectorsize - 1));
+}
+
+// Returns STATUS_NOT_FOUND if there's no cache, or if it's not usable. We don't change any trees for this, as tree_lock
+// might only be held shared. The next commit writes it again.
 NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load_only, PIRP Irp) {
     struct btrfs_key searchkey;
     traverse_ptr tp;
@@ -375,8 +424,7 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
     NTSTATUS Status;
     uint32_t *checksums, crc32, num_sectors, num_valid_sectors, size;
     struct btrfs_free_space_entry* fse;
-    uint64_t num_entries, num_bitmaps, extent_length, bmpnum, off, total_space = 0, superblock_size;
-    LIST_ENTRY rollback;
+    uint64_t num_entries, num_bitmaps, extent_length, bmpnum, off, total_space = 0;
 
     // FIXME - does this break if Vcb->superblock.sectorsize is not 4096?
 
@@ -422,49 +470,37 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
     if (load_only)
         return STATUS_SUCCESS;
 
-    if (c->cache->inode_item.size == 0) {
-        WARN("cache had zero length\n");
-        free_fcb(c->cache);
-        c->cache = NULL;
+    c->cache->inode_item.flags |= BTRFS_INODE_NODATACOW;
+
+    if (!is_valid_cache_size(Vcb, c->cache->inode_item.size)) {
+        WARN("cache of chunk %I64x had a size of %I64x\n", c->offset, c->cache->inode_item.size);
+        c->cache_outdated = true;
         return STATUS_NOT_FOUND;
     }
 
-    c->cache->inode_item.flags |= BTRFS_INODE_NODATACOW;
+    if (num_entries == 0 && num_bitmaps == 0) {
+        Status = check_stored_space(c, 0);
 
-    if (num_entries == 0 && num_bitmaps == 0)
-        return STATUS_SUCCESS;
+        if (Status == STATUS_NOT_FOUND)
+            c->cache_outdated = true;
 
-    size = (uint32_t)sector_align(c->cache->inode_item.size, Vcb->superblock.sectorsize);
+        return Status;
+    }
+
+    size = (uint32_t)c->cache->inode_item.size;
 
     data = alloc_patiently(PagedPool, size);
 
     if (!data) {
         ERR("out of memory\n");
-        free_fcb(c->cache);
-        c->cache = NULL;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    if (c->chunk_item->length < 0x6400000) { // 100 MB
-        WARN("deleting free space cache for chunk smaller than 100MB\n");
-        goto clearcache;
-    }
-
-    Status = read_file(c->cache, data, 0, c->cache->inode_item.size, NULL, NULL);
+    Status = read_file(c->cache, data, 0, size, NULL, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("read_file returned %08lx\n", Status);
-        ExFreePool(data);
-
-        c->cache->deleted = true;
-        mark_fcb_dirty(c->cache);
-
-        free_fcb(c->cache);
-        c->cache = NULL;
-        return STATUS_NOT_FOUND;
+        goto outdated;
     }
-
-    if (size > c->cache->inode_item.size)
-        RtlZeroMemory(&data[c->cache->inode_item.size], (ULONG)(size - c->cache->inode_item.size));
 
     num_sectors = size >> Vcb->sector_shift;
 
@@ -472,7 +508,7 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
 
     if (*generation != fsi->generation) {
         WARN("free space cache generation for %I64x was %I64x, expected %I64x\n", c->offset, *generation, fsi->generation);
-        goto clearcache;
+        goto outdated;
     }
 
     extent_length = (num_sectors * sizeof(uint32_t)) + sizeof(uint64_t) + (num_entries * sizeof(struct btrfs_free_space_entry));
@@ -481,7 +517,7 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
 
     if (num_valid_sectors > num_sectors) {
         ERR("free space cache for %I64x was %u sectors, expected at least %u\n", c->offset, num_sectors, num_valid_sectors);
-        goto clearcache;
+        goto outdated;
     }
 
     checksums = (uint32_t*)data;
@@ -496,7 +532,7 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
 
         if (crc32 != checksums[i]) {
             WARN("checksum %u was %08x, expected %08x\n", i, crc32, checksums[i]);
-            goto clearcache;
+            goto outdated;
         }
     }
 
@@ -509,20 +545,20 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
 
         if (off + sizeof(struct btrfs_free_space_entry) > size) {
             WARN("free space cache for %I64x has more entries than it has room for\n", c->offset);
-            goto clearcache;
+            goto outdated;
         }
 
         fse = (struct btrfs_free_space_entry*)&data[off];
 
         if (fse->type == BTRFS_FREE_SPACE_EXTENT) {
-            Status = space_list_add2(&c->space, fse->offset, fse->bytes, NULL, NULL);
-            if (!NT_SUCCESS(Status)) {
-                ERR("space_list_add2 returned %08lx\n", Status);
+            Status = add_stored_space(Vcb, c, fse->offset, fse->bytes, &total_space);
+            if (Status == STATUS_NOT_FOUND)
+                goto outdated;
+            else if (!NT_SUCCESS(Status)) {
+                ERR("add_stored_space returned %08lx\n", Status);
                 ExFreePool(data);
                 return Status;
             }
-
-            total_space += fse->bytes;
         } else if (fse->type != BTRFS_FREE_SPACE_BITMAP) {
             ERR("unknown free-space type %x\n", fse->type);
         }
@@ -543,10 +579,18 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
             if (fse->type == BTRFS_FREE_SPACE_BITMAP) {
                 if (bmpnum >= num_sectors) {
                     WARN("free space cache for %I64x has more bitmaps than it has room for\n", c->offset);
-                    goto clearcache;
+                    goto outdated;
                 }
 
-                load_free_space_bitmap(Vcb, c, fse->offset, &data[bmpnum << Vcb->sector_shift], &total_space);
+                Status = load_free_space_bitmap(Vcb, c, fse->offset, &data[bmpnum << Vcb->sector_shift], &total_space);
+                if (Status == STATUS_NOT_FOUND)
+                    goto outdated;
+                else if (!NT_SUCCESS(Status)) {
+                    ERR("load_free_space_bitmap returned %08lx\n", Status);
+                    ExFreePool(data);
+                    return Status;
+                }
+
                 bmpnum++;
             }
 
@@ -556,49 +600,18 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
 
     // do sanity check
 
-    Status = get_superblock_size(c, &superblock_size);
-    if (!NT_SUCCESS(Status)) {
-        ERR("get_superblock_size returned %08lx\n", Status);
-        ExFreePool(data);
-        return Status;
-    }
-
-    if (c->chunk_item->length - c->used != total_space + superblock_size) {
-        WARN("invalidating cache for chunk %I64x: space was %I64x, expected %I64x\n", c->offset, total_space + superblock_size, c->chunk_item->length - c->used);
-        goto clearcache;
-    }
+    Status = check_stored_space(c, total_space);
+    if (Status == STATUS_NOT_FOUND)
+        goto outdated;
 
     ExFreePool(data);
 
-    return STATUS_SUCCESS;
+    return Status;
 
-clearcache:
+outdated:
     ExFreePool(data);
 
-    InitializeListHead(&rollback);
-
-    Status = delete_tree_item(Vcb, &tp);
-    if (!NT_SUCCESS(Status)) {
-        ERR("delete_tree_item returned %08lx\n", Status);
-        return Status;
-    }
-
-    Status = excise_extents(Vcb, c->cache, 0, c->cache->inode_item.size, Irp, &rollback);
-    if (!NT_SUCCESS(Status)) {
-        ERR("excise_extents returned %08lx\n", Status);
-        do_rollback(Vcb, &rollback);
-        return Status;
-    }
-
-    clear_rollback(&rollback);
-
-    c->cache->deleted = true;
-    mark_fcb_dirty(c->cache);
-
-    c->old_cache = c->cache;
-    c->cache = NULL;
-
-    clear_space_list(&c->space);
+    c->cache_outdated = true;
 
     return STATUS_NOT_FOUND;
 }
@@ -610,6 +623,7 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
     NTSTATUS Status;
     ULONG* bmparr = NULL;
     ULONG bmplen = 0;
+    uint64_t total_space = 0;
 
     TRACE("(%p, %I64x)\n", Vcb, c->offset);
 
@@ -657,9 +671,9 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
             break;
 
         if (tp.item->key.type == BTRFS_FREE_SPACE_EXTENT_KEY) {
-            Status = space_list_add2(&c->space, tp.item->key.objectid, tp.item->key.offset, NULL, NULL);
+            Status = add_stored_space(Vcb, c, tp.item->key.objectid, tp.item->key.offset, &total_space);
             if (!NT_SUCCESS(Status)) {
-                ERR("space_list_add2 returned %08lx\n", Status);
+                ERR("add_stored_space returned %08lx\n", Status);
                 if (bmparr) ExFreePool(bmparr);
                 return Status;
             }
@@ -669,7 +683,13 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
             uint64_t lastoff;
             ULONG bmpl;
 
-            explen = (ULONG)(tp.item->key.offset >> Vcb->sector_shift) / 8;
+            if (tp.item->key.offset > c->chunk_item->length || tp.item->key.offset >> Vcb->sector_shift > BTRFS_FREE_SPACE_BITMAP_SIZE * 8) {
+                WARN("(%I64x,%x,%I64x) is too long\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset);
+                if (bmparr) ExFreePool(bmparr);
+                return STATUS_NOT_FOUND;
+            }
+
+            explen = (ULONG)sector_align(tp.item->key.offset >> Vcb->sector_shift, 8) / 8;
 
             if (tp.item->size < explen) {
                 WARN("(%I64x,%x,%I64x) was %u bytes, expected %lu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, explen);
@@ -721,9 +741,9 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
                 runend = runstart + (runlength << Vcb->sector_shift);
 
                 if (runstart > lastoff) {
-                    Status = space_list_add2(&c->space, lastoff, runstart - lastoff, NULL, NULL);
+                    Status = add_stored_space(Vcb, c, lastoff, runstart - lastoff, &total_space);
                     if (!NT_SUCCESS(Status)) {
-                        ERR("space_list_add2 returned %08lx\n", Status);
+                        ERR("add_stored_space returned %08lx\n", Status);
                         if (bmparr) ExFreePool(bmparr);
                         return Status;
                     }
@@ -735,9 +755,9 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
             }
 
             if (lastoff < tp.item->key.objectid + tp.item->key.offset) {
-                Status = space_list_add2(&c->space, lastoff, tp.item->key.objectid + tp.item->key.offset - lastoff, NULL, NULL);
+                Status = add_stored_space(Vcb, c, lastoff, tp.item->key.objectid + tp.item->key.offset - lastoff, &total_space);
                 if (!NT_SUCCESS(Status)) {
-                    ERR("space_list_add2 returned %08lx\n", Status);
+                    ERR("add_stored_space returned %08lx\n", Status);
                     if (bmparr) ExFreePool(bmparr);
                     return Status;
                 }
@@ -748,7 +768,7 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
     if (bmparr)
         ExFreePool(bmparr);
 
-    return STATUS_SUCCESS;
+    return check_stored_space(c, total_space);
 }
 
 static void forget_space(chunk* c) {
@@ -783,6 +803,7 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
         TRACE("generating free space cache for chunk %I64x\n", c->offset);
 
         forget_space(c); // discard what had been loaded before we found the problem
+        c->using_fst_bitmaps = false;
 
         searchkey.objectid = c->offset;
         searchkey.type = BTRFS_EXTENT_ITEM_KEY;
@@ -951,7 +972,7 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
     TRACE("chunk %I64x: cache_size = %I64x, new_cache_size = %I64x\n", c->offset, c->cache ? c->cache->inode_item.size : 0, new_cache_size);
 
     if (c->cache) {
-        if (new_cache_size > c->cache->inode_item.size)
+        if (new_cache_size > c->cache->inode_item.size || !is_valid_cache_size(Vcb, c->cache->inode_item.size))
             realloc_extents = true;
         else {
             le = c->cache->extents.Flink;
@@ -1132,7 +1153,7 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
                 le = le->Flink;
             }
 
-            Status = excise_extents(Vcb, c->cache, 0, c->cache->inode_item.size,
+            Status = excise_extents(Vcb, c->cache, 0, sector_align(c->cache->inode_item.size, Vcb->superblock.sectorsize),
                                     Irp, NULL);
             if (!NT_SUCCESS(Status)) {
                 ERR("excise_extents returned %08lx\n", Status);
@@ -1232,6 +1253,11 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
     return STATUS_SUCCESS;
 }
 
+// Small chunks don't get a cache, but if another driver has made one it has to stay correct.
+static bool needs_cache(chunk* c) {
+    return (c->space_changed || c->cache_outdated) && (c->cache || c->chunk_item->length >= 0x6400000); // 100MB
+}
+
 NTSTATUS allocate_cache(device_extension* Vcb, bool* changed, PIRP Irp) {
     LIST_ENTRY *le, batchlist;
     NTSTATUS Status;
@@ -1246,7 +1272,7 @@ NTSTATUS allocate_cache(device_extension* Vcb, bool* changed, PIRP Irp) {
     while (le != &Vcb->chunks) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
 
-        if ((c->space_changed || c->cache_outdated) && c->chunk_item->length >= 0x6400000) { // 100MB
+        if (needs_cache(c)) {
             bool b;
 
             acquire_chunk_lock(c, Vcb);
@@ -1990,7 +2016,7 @@ NTSTATUS update_chunk_caches(device_extension* Vcb, PIRP Irp) {
     while (le != &Vcb->chunks) {
         c = CONTAINING_RECORD(le, chunk, list_entry);
 
-        if ((c->space_changed || c->cache_outdated) && c->chunk_item->length >= 0x6400000) { // 100MB
+        if (needs_cache(c)) {
             acquire_chunk_lock(c, Vcb);
             Status = update_chunk_cache(Vcb, c, &now, &batchlist, Irp);
             release_chunk_lock(c, Vcb);
