@@ -333,6 +333,10 @@ typedef struct _fcb {
     } unwritten; // cached data on a disk with the quick removal policy, see write_promptly. Protected by Header.FastMutex.
     bool written_unlocked; // somebody has been given cache pages to write to later on, as file servers do
     bool mapped_for_writing; // has been mapped by a program at some point, not counting the cache manager's own mapping
+    bool purge_failed; // somebody has the file mapped, so cached pages can't be discarded
+    LONG cache_writes; // goes up before each change to the cached data, see cache_may_be_dirty
+    LONG clean_at; // value of cache_writes when everything was last written out
+    LONG direct_writes_seen, direct_requests; // see flush_for_direct_io
     ULONG atts;
     SHARE_ACCESS share_access;
     bool csum_loaded;
@@ -1688,6 +1692,7 @@ NTSTATUS insert_extent_chunk(_In_ device_extension* Vcb, _In_ fcb* fcb, _In_ chu
 
 void free_copy_buffers(device_extension* Vcb);
 NTSTATUS flush_cached_data(fcb* fcb, uint64_t start, uint64_t length) __attribute__((nonnull(1)));
+NTSTATUS flush_for_direct_io(fcb* fcb, uint64_t start, uint64_t length) __attribute__((nonnull(1)));
 void drop_stale_pages(fcb* fcb, uint64_t new_size) __attribute__((nonnull(1)));
 NTSTATUS do_write_file(fcb* fcb, uint64_t start_data, uint64_t end_data, void* data, PIRP Irp, bool file_write, uint32_t irp_offset, LIST_ENTRY* rollback) __attribute__((nonnull(1, 4)));
 bool find_data_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t length, uint64_t* address) __attribute__((nonnull(1, 2, 4)));

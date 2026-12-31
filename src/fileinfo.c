@@ -3732,6 +3732,8 @@ end:
     // Do this with the file still locked, or anything written past the new end in between would be lost from
     // the cache.
     if (set_size) {
+        InterlockedIncrement(&fcb->cache_writes); // might zero the rest of the last page
+
         try {
             CcSetFileSizes(FileObject, &ccfs);
         } except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3896,6 +3898,8 @@ end:
     // Do this with the file still locked, or anything written past the new end in between would be lost from
     // the cache.
     if (set_size) {
+        InterlockedIncrement(&fcb->cache_writes); // might zero the rest of the last page
+
         try {
             CcSetFileSizes(FileObject, &ccfs);
         } except (EXCEPTION_EXECUTE_HANDLER) {
@@ -4441,6 +4445,8 @@ end:
         do_rollback(Vcb, &rollback);
 
     if (set_size) {
+        InterlockedIncrement(&fcb->cache_writes); // might zero the rest of the last page
+
         try {
             CcSetFileSizes(FileObject, &ccfs);
         } except (EXCEPTION_EXECUTE_HANDLER) {

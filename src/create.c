@@ -3608,6 +3608,7 @@ static NTSTATUS empty_file(device_extension* Vcb, PIRP Irp, file_ref* fileref, L
         ccfs.ValidDataLength = fcb->Header.ValidDataLength;
 
         FileObject->SectionObjectPointer = &fcb->nonpaged->segment_object;
+        InterlockedIncrement(&fcb->cache_writes); // might zero the rest of the last page
 
         try {
             CcSetFileSizes(FileObject, &ccfs);

@@ -470,6 +470,8 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
     // CcCanIWrite before taking any locks.
     start = FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1 ? fcb->Header.FileSize.QuadPart : FileOffset->QuadPart;
 
+    InterlockedIncrement(&fcb->cache_writes);
+
     ret = FsRtlCopyWrite(FileObject, FileOffset, Length, false, LockKey, Buffer, IoStatus, DeviceObject);
 
     if (ret) {

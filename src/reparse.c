@@ -350,6 +350,8 @@ static NTSTATUS replace_data(fcb* fcb, PIRP Irp, const void* buf, ULONG length, 
         ccfs.FileSize = fcb->Header.FileSize;
         ccfs.ValidDataLength = fcb->Header.ValidDataLength;
 
+        InterlockedIncrement(&fcb->cache_writes); // might zero the rest of the last page
+
         try {
             CcSetFileSizes(cached, &ccfs);
         } except (EXCEPTION_EXECUTE_HANDLER) {

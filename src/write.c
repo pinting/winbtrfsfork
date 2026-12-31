@@ -5733,7 +5733,8 @@ void note_write_time(fcb* fcb, ccb* ccb) {
 NTSTATUS flush_cached_data(fcb* fcb, uint64_t start, uint64_t length) {
     NTSTATUS Status = STATUS_SUCCESS;
     uint64_t end = length == 0 || start + length < start ? UINT64_MAX : start + length;
-    bool more = true;
+    bool more = true, all = start == 0 && end == UINT64_MAX;
+    LONG writes = fcb->cache_writes;
 
     while (more && start < end && fcb->nonpaged->segment_object.DataSectionObject) {
         bool lock_tree = !ExIsResourceAcquiredSharedLite(&fcb->Vcb->tree_lock);
@@ -5766,16 +5767,75 @@ NTSTATUS flush_cached_data(fcb* fcb, uint64_t start, uint64_t length) {
                 more = false;
         }
 
+        if (!NT_SUCCESS(iosb.Status) && NT_SUCCESS(Status))
+            Status = iosb.Status;
+
+        // that was the last piece, and nobody has written to the cache since the first
+        if (all && start >= size && NT_SUCCESS(Status) && fcb->cache_writes == writes)
+            fcb->clean_at = writes;
+
         ExReleaseResourceLite(fcb->Header.Resource);
 
         if (lock_tree)
             ExReleaseResourceLite(&fcb->Vcb->tree_lock);
-
-        if (!NT_SUCCESS(iosb.Status) && NT_SUCCESS(Status))
-            Status = iosb.Status;
     }
 
     return Status;
+}
+
+// Whether the cache might have data that isn't on the disk yet. Most files read or written without the cache do have
+// some cached pages, as virus scanners and Explorer read them through the cache. If we flushed the file for each
+// request, which needs its lock exclusively, parallel requests would be done one after the other.
+//
+// We can't see changes made through a mapped view, or by a file server to pages it has been given.
+static bool cache_may_be_dirty(fcb* fcb) {
+    return fcb->nonpaged->segment_object.DataSectionObject &&
+           (fcb->mapped_for_writing || fcb->written_unlocked || fcb->cache_writes != fcb->clean_at);
+}
+
+// Makes sure that the disk has the cached data of this range, before a request that goes past the cache. Called
+// without holding any locks. If there have been a few requests since the last cached write, there will probably be
+// more, so we write out the whole file. After that they don't need to flush any more.
+#define FLUSH_ALL_AFTER 16
+
+NTSTATUS flush_for_direct_io(fcb* fcb, uint64_t start, uint64_t length) {
+    LONG writes = fcb->cache_writes;
+
+    if (length == 0 || !cache_may_be_dirty(fcb))
+        return STATUS_SUCCESS;
+
+    if (fcb->direct_writes_seen != writes) {
+        fcb->direct_writes_seen = writes;
+        InterlockedExchange(&fcb->direct_requests, 0);
+    }
+
+    if (!fcb->mapped_for_writing && !fcb->written_unlocked && InterlockedIncrement(&fcb->direct_requests) >= FLUSH_ALL_AFTER) {
+        InterlockedExchange(&fcb->direct_requests, 0);
+        start = length = 0;
+    }
+
+    return flush_cached_data(fcb, start, length);
+}
+
+// Discards the cached pages of a range that's about to change on the disk, as they'd still have the old data. Called
+// with the file's lock held exclusively, so none can be read in until it's released. The pages mustn't be dirty.
+static bool discard_cached_pages(fcb* fcb, uint64_t start, ULONG length, bool wait) {
+    LARGE_INTEGER offset = { .QuadPart = (LONGLONG)start };
+    bool ret;
+
+    if (!fcb->nonpaged->segment_object.DataSectionObject)
+        return true;
+
+    if (!ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, wait))
+        return false;
+
+    ret = CcPurgeCacheSection(&fcb->nonpaged->segment_object, &offset, length, false);
+    ExReleaseResourceLite(fcb->Header.PagingIoResource);
+
+    if (!ret)
+        fcb->purge_failed = true;
+
+    return ret;
 }
 
 // Something else, such as a filter driver, might flush the cache without holding the lock. If write_file2 is
@@ -5937,6 +5997,7 @@ static void undo_growth(PFILE_OBJECT FileObject, const old_sizes* old) {
     fcb->Header.ValidDataLength = old->valid_data_length;
 
     mark_fcb_dirty(fcb);
+    InterlockedIncrement(&fcb->cache_writes); // zeroes the rest of the last page
 
     ccfs.AllocationSize = fcb->Header.AllocationSize;
     ccfs.FileSize = fcb->Header.FileSize;
@@ -5951,15 +6012,16 @@ static void undo_growth(PFILE_OBJECT FileObject, const old_sizes* old) {
 
 // Whether we can write the data before locking the file (see write_beside). It has to be whole sectors within
 // the file which get allocated new space. The caller holds the file's lock.
-static bool goes_elsewhere(PFILE_OBJECT FileObject, fcb* fcb, uint64_t start, uint64_t end) {
+static bool goes_elsewhere(fcb* fcb, uint64_t start, uint64_t end) {
     LIST_ENTRY* le;
 
     if (fcb->deleted || fcb->subvol->dropped || end > fcb->inode_item.size || fcb->inode_item.flags & BTRFS_INODE_NODATACOW ||
         may_be_inline(fcb, fcb->inode_item.size) || fcb_is_inline(fcb) || write_fcb_compressed(fcb))
         return false;
 
-    // we'd have to flush and purge the cache first, with the file locked
-    if (FileObject->SectionObjectPointer->DataSectionObject)
+    // We'd have to flush the cache first, with the file locked. Or somebody has the old data mapped, and it has to be
+    // changed there (see write_file2).
+    if (cache_may_be_dirty(fcb) || (fcb->purge_failed && fcb->nonpaged->segment_object.DataSectionObject))
         return false;
 
     le = first_extent_for(fcb, start);
@@ -6113,7 +6175,7 @@ static NTSTATUS refer_to_data(device_extension* Vcb, PFILE_OBJECT FileObject, PI
     struct btrfs_timespec now;
 
     // the file might have been truncated, deleted or cached in the meantime
-    if (!goes_elsewhere(FileObject, fcb, start, end) || !*csum != !!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM))
+    if (!goes_elsewhere(fcb, start, end) || !*csum != !!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM))
         return STATUS_NOT_SUPPORTED;
 
     outer_writer = fcb->plain_writer;
@@ -6198,10 +6260,16 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
         !(Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL)))
         return STATUS_NOT_SUPPORTED;
 
+    Status = flush_for_direct_io(fcb, start, length);
+    if (!NT_SUCCESS(Status)) {
+        ERR("flush_for_direct_io returned %08lx\n", Status);
+        return Status;
+    }
+
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
-    possible = !Vcb->readonly && !Vcb->removing && goes_elsewhere(FileObject, fcb, start, start + length);
+    possible = !Vcb->readonly && !Vcb->removing && goes_elsewhere(fcb, start, start + length);
     ExReleaseResourceLite(fcb->Header.Resource);
 
     c = possible ? take_data_space(Vcb, length, &address, rollback) : NULL;
@@ -6235,7 +6303,10 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
     }
 
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
-    Status = refer_to_data(Vcb, FileObject, Irp, start, length, c, address, &csum, rollback);
+    if (!cache_may_be_dirty(fcb) && discard_cached_pages(fcb, start, length, true))
+        Status = refer_to_data(Vcb, FileObject, Irp, start, length, c, address, &csum, rollback);
+    else
+        Status = STATUS_NOT_SUPPORTED;
     if (!NT_SUCCESS(Status))
         do_rollback(Vcb, rollback);
     ExReleaseResourceLite(fcb->Header.Resource);
@@ -6418,9 +6489,11 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             goto end;
         }
 
+        fcb->purge_failed = !CcPurgeCacheSection(FileObject->SectionObjectPointer, &offset, *length, false);
+
         // The purge failed because somebody has this part mapped. The pages stay in memory with the old data,
         // even for anybody mapping the file later. So write to the pages, and flush them to disk.
-        if (!CcPurgeCacheSection(FileObject->SectionObjectPointer, &offset, *length, false)) {
+        if (fcb->purge_failed) {
             // don't hold this while pages are read in, as another thread reading the same page would wait for
             // it, and we'd wait for that thread
             ExReleaseResourceLite(fcb->Header.PagingIoResource);
@@ -6532,6 +6605,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
 
     if (!no_cache) {
         Status = STATUS_SUCCESS;
+
+        InterlockedIncrement(&fcb->cache_writes);
 
         try {
             if (!FileObject->PrivateCacheMap || changed_length) {
@@ -7316,7 +7391,8 @@ static bool start_side_write(device_extension* Vcb, PIRP Irp) {
     if (!ExAcquireResourceExclusiveLite(fcb->Header.Resource, false))
         goto fail3;
 
-    if (Vcb->readonly || Vcb->removing || !goes_elsewhere(FileObject, fcb, start, start + length))
+    if (Vcb->readonly || Vcb->removing || !goes_elsewhere(fcb, start, start + length) ||
+        !discard_cached_pages(fcb, start, length, false))
         goto fail4;
 
     sw->c = take_data_space(Vcb, length, &sw->address, &rollback);

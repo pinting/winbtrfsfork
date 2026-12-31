@@ -3902,13 +3902,10 @@ NTSTATUS __stdcall drv_read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
     // a non-cached read needs the cached data to be on disk
     if (!(Irp->Flags & IRP_PAGING_IO) && Irp->Flags & IRP_NOCACHE && FileObject->SectionObjectPointer && FileObject->SectionObjectPointer->DataSectionObject) {
-        if (IrpSp->Parameters.Read.Length > 0)
-            Status = flush_cached_data(fcb, IrpSp->Parameters.Read.ByteOffset.QuadPart, IrpSp->Parameters.Read.Length);
-        else
-            Status = STATUS_SUCCESS;
+        Status = flush_for_direct_io(fcb, IrpSp->Parameters.Read.ByteOffset.QuadPart, IrpSp->Parameters.Read.Length);
 
         if (!NT_SUCCESS(Status)) {
-            ERR("flush_cached_data returned %08lx\n", Status);
+            ERR("flush_for_direct_io returned %08lx\n", Status);
             goto exit;
         }
     }
