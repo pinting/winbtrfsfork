@@ -3773,13 +3773,13 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                                         fileref->dc && fileref->dc->name.Length >= sizeof(WCHAR) && fileref->dc->name.Buffer[0] == '.', true, Irp);
 
             if (RequestedDisposition == FILE_SUPERSEDE)
-                fileref->fcb->atts = IrpSp->Parameters.Create.FileAttributes | FILE_ATTRIBUTE_ARCHIVE;
-            else
-                fileref->fcb->atts |= IrpSp->Parameters.Create.FileAttributes | FILE_ATTRIBUTE_ARCHIVE;
+                fileref->fcb->atts = 0;
+
+            fileref->fcb->atts |= (IrpSp->Parameters.Create.FileAttributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_ARCHIVE;
 
             if (fileref->fcb->atts != oldatts) {
                 fileref->fcb->atts_changed = true;
-                fileref->fcb->atts_deleted = IrpSp->Parameters.Create.FileAttributes == defda;
+                fileref->fcb->atts_deleted = fileref->fcb->atts == defda;
                 filter |= FILE_NOTIFY_CHANGE_ATTRIBUTES;
             }
 
