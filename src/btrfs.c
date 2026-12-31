@@ -2456,24 +2456,23 @@ static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp) {
         // FIXME - use refcounts for fileref
         fileref = ccb->fileref;
 
-        if (fcb->Vcb->running_sends > 0) {
-            bool send_cancelled = false;
-
-            ExAcquireResourceExclusiveLite(&fcb->Vcb->send_load_lock, true);
+        // Only take the lock if a send was started through this file. Windows can close a file while we're
+        // changing the size of another and hold tree_lock, but somebody waiting for the data of a send has
+        // this lock, and its thread needs tree_lock. Nobody can start one now, and once its thread has
+        // cleared this it doesn't use the ccb any more.
+        if (ccb->send) {
+            ExAcquireResourceExclusiveLite(&Vcb->send_load_lock, true);
 
             if (ccb->send) {
                 ccb->send->cancelling = true;
-                send_cancelled = true;
                 KeSetEvent(&ccb->send->cleared_event, 0, false);
             }
 
-            ExReleaseResourceLite(&fcb->Vcb->send_load_lock);
+            ExReleaseResourceLite(&Vcb->send_load_lock);
 
-            if (send_cancelled) {
-                while (ccb->send) {
-                    ExAcquireResourceExclusiveLite(&fcb->Vcb->send_load_lock, true);
-                    ExReleaseResourceLite(&fcb->Vcb->send_load_lock);
-                }
+            while (ccb->send) {
+                ExAcquireResourceExclusiveLite(&Vcb->send_load_lock, true);
+                ExReleaseResourceLite(&Vcb->send_load_lock);
             }
         }
 
