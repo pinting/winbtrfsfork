@@ -830,10 +830,11 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
                     }
                 }
 
+                // extents can only overlap if the tree is damaged, but what is in use mustn't be overwritten
                 if (tp.item->key.type == BTRFS_METADATA_ITEM_KEY)
-                    lastaddr = tp.item->key.objectid + Vcb->superblock.nodesize;
+                    lastaddr = max(lastaddr, tp.item->key.objectid + Vcb->superblock.nodesize);
                 else
-                    lastaddr = tp.item->key.objectid + tp.item->key.offset;
+                    lastaddr = max(lastaddr, tp.item->key.objectid + tp.item->key.offset);
             }
 
             Status = advance_item(Vcb, &tp, &end, Irp);
