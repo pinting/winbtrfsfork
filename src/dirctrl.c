@@ -177,9 +177,28 @@ static ULONG get_ea_len(device_extension* Vcb, root* subvol, uint64_t inode, PIR
         return 0;
 }
 
-static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Irp, dir_entry* de, root* r) {
+// Takes an entry off the space left in the buffer. If the first one has a name that is too long, the caller
+// gets as much of it as there's room for, as with NTFS. All others are left for the next call.
+static bool reserve_entry(LONG* len, ULONG name_offset, ULONG full_len, bool first, ULONG* name_len) {
+    *name_len = full_len;
+
+    if ((LONG)(name_offset + full_len) > *len) {
+        TRACE("buffer overflow - %lu > %li\n", name_offset + full_len, *len);
+
+        if (!first || (LONG)name_offset > *len)
+            return false;
+
+        *name_len = (*len - name_offset) & ~1u;
+    }
+
+    *len -= name_offset + *name_len;
+
+    return true;
+}
+
+static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Irp, dir_entry* de, root* r, bool first) {
     PIO_STACK_LOCATION IrpSp;
-    LONG needed;
+    ULONG name_len;
     uint64_t inode;
     struct btrfs_inode_item ii;
     NTSTATUS Status;
@@ -330,12 +349,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
             TRACE("FileBothDirectoryInformation\n");
 
-            needed = offsetof(FILE_BOTH_DIR_INFORMATION, FileName) + de->name.Length;
-
-            if (needed > *len) {
-                TRACE("buffer overflow - %li > %lu\n", needed, *len);
+            if (!reserve_entry(len, offsetof(FILE_BOTH_DIR_INFORMATION, FileName), de->name.Length, first, &name_len))
                 return STATUS_BUFFER_OVERFLOW;
-            }
 
             fbdi->NextEntryOffset = 0;
             fbdi->FileIndex = 0;
@@ -357,11 +372,9 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
             fbdi->EaSize = (r && atts & FILE_ATTRIBUTE_REPARSE_POINT) ? get_reparse_tag(fcb->Vcb, r, inode, de->type, atts, ccb->lxss, Irp) : ealen;
             fbdi->ShortNameLength = 0;
 
-            RtlCopyMemory(fbdi->FileName, de->name.Buffer, de->name.Length);
+            RtlCopyMemory(fbdi->FileName, de->name.Buffer, name_len);
 
-            *len -= needed;
-
-            return STATUS_SUCCESS;
+            return name_len < de->name.Length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
         }
 
         case FileDirectoryInformation:
@@ -370,12 +383,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
             TRACE("FileDirectoryInformation\n");
 
-            needed = offsetof(FILE_DIRECTORY_INFORMATION, FileName) + de->name.Length;
-
-            if (needed > *len) {
-                TRACE("buffer overflow - %li > %lu\n", needed, *len);
+            if (!reserve_entry(len, offsetof(FILE_DIRECTORY_INFORMATION, FileName), de->name.Length, first, &name_len))
                 return STATUS_BUFFER_OVERFLOW;
-            }
 
             fdi->NextEntryOffset = 0;
             fdi->FileIndex = 0;
@@ -395,11 +404,9 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
             fdi->FileAttributes = atts;
             fdi->FileNameLength = de->name.Length;
 
-            RtlCopyMemory(fdi->FileName, de->name.Buffer, de->name.Length);
+            RtlCopyMemory(fdi->FileName, de->name.Buffer, name_len);
 
-            *len -= needed;
-
-            return STATUS_SUCCESS;
+            return name_len < de->name.Length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
         }
 
         case FileFullDirectoryInformation:
@@ -408,12 +415,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
             TRACE("FileFullDirectoryInformation\n");
 
-            needed = offsetof(FILE_FULL_DIR_INFORMATION, FileName) + de->name.Length;
-
-            if (needed > *len) {
-                TRACE("buffer overflow - %li > %lu\n", needed, *len);
+            if (!reserve_entry(len, offsetof(FILE_FULL_DIR_INFORMATION, FileName), de->name.Length, first, &name_len))
                 return STATUS_BUFFER_OVERFLOW;
-            }
 
             ffdi->NextEntryOffset = 0;
             ffdi->FileIndex = 0;
@@ -434,11 +437,9 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
             ffdi->FileNameLength = de->name.Length;
             ffdi->EaSize = (r && atts & FILE_ATTRIBUTE_REPARSE_POINT) ? get_reparse_tag(fcb->Vcb, r, inode, de->type, atts, ccb->lxss, Irp) : ealen;
 
-            RtlCopyMemory(ffdi->FileName, de->name.Buffer, de->name.Length);
+            RtlCopyMemory(ffdi->FileName, de->name.Buffer, name_len);
 
-            *len -= needed;
-
-            return STATUS_SUCCESS;
+            return name_len < de->name.Length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
         }
 
         case FileIdBothDirectoryInformation:
@@ -447,12 +448,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
             TRACE("FileIdBothDirectoryInformation\n");
 
-            needed = offsetof(FILE_ID_BOTH_DIR_INFORMATION, FileName) + de->name.Length;
-
-            if (needed > *len) {
-                TRACE("buffer overflow - %li > %lu\n", needed, *len);
+            if (!reserve_entry(len, offsetof(FILE_ID_BOTH_DIR_INFORMATION, FileName), de->name.Length, first, &name_len))
                 return STATUS_BUFFER_OVERFLOW;
-            }
 
             fibdi->NextEntryOffset = 0;
             fibdi->FileIndex = 0;
@@ -475,11 +472,9 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
             fibdi->ShortNameLength = 0;
             fibdi->FileId.QuadPart = r ? make_file_id(r, inode) : make_file_id(fcb->Vcb->dummy_fcb->subvol, fcb->Vcb->dummy_fcb->inode);
 
-            RtlCopyMemory(fibdi->FileName, de->name.Buffer, de->name.Length);
+            RtlCopyMemory(fibdi->FileName, de->name.Buffer, name_len);
 
-            *len -= needed;
-
-            return STATUS_SUCCESS;
+            return name_len < de->name.Length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
         }
 
         case FileIdFullDirectoryInformation:
@@ -488,12 +483,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
             TRACE("FileIdFullDirectoryInformation\n");
 
-            needed = offsetof(FILE_ID_FULL_DIR_INFORMATION, FileName) + de->name.Length;
-
-            if (needed > *len) {
-                TRACE("buffer overflow - %li > %lu\n", needed, *len);
+            if (!reserve_entry(len, offsetof(FILE_ID_FULL_DIR_INFORMATION, FileName), de->name.Length, first, &name_len))
                 return STATUS_BUFFER_OVERFLOW;
-            }
 
             fifdi->NextEntryOffset = 0;
             fifdi->FileIndex = 0;
@@ -515,11 +506,9 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
             fifdi->EaSize = (r && atts & FILE_ATTRIBUTE_REPARSE_POINT) ? get_reparse_tag(fcb->Vcb, r, inode, de->type, atts, ccb->lxss, Irp) : ealen;
             fifdi->FileId.QuadPart = r ? make_file_id(r, inode) : make_file_id(fcb->Vcb->dummy_fcb->subvol, fcb->Vcb->dummy_fcb->inode);
 
-            RtlCopyMemory(fifdi->FileName, de->name.Buffer, de->name.Length);
+            RtlCopyMemory(fifdi->FileName, de->name.Buffer, name_len);
 
-            *len -= needed;
-
-            return STATUS_SUCCESS;
+            return name_len < de->name.Length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
         }
 
 #ifndef _MSC_VER
@@ -532,12 +521,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
             TRACE("FileIdExtdDirectoryInformation\n");
 
-            needed = offsetof(FILE_ID_EXTD_DIR_INFORMATION, FileName) + de->name.Length;
-
-            if (needed > *len) {
-                TRACE("buffer overflow - %li > %lu\n", needed, *len);
+            if (!reserve_entry(len, offsetof(FILE_ID_EXTD_DIR_INFORMATION, FileName), de->name.Length, first, &name_len))
                 return STATUS_BUFFER_OVERFLOW;
-            }
 
             fiedi->NextEntryOffset = 0;
             fiedi->FileIndex = 0;
@@ -562,11 +547,9 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
             RtlCopyMemory(&fiedi->FileId.Identifier[0], r ? &inode : &fcb->Vcb->dummy_fcb->inode, sizeof(uint64_t));
             RtlCopyMemory(&fiedi->FileId.Identifier[sizeof(uint64_t)], r ? &r->id : &fcb->Vcb->dummy_fcb->subvol->id, sizeof(uint64_t));
 
-            RtlCopyMemory(fiedi->FileName, de->name.Buffer, de->name.Length);
+            RtlCopyMemory(fiedi->FileName, de->name.Buffer, name_len);
 
-            *len -= needed;
-
-            return STATUS_SUCCESS;
+            return name_len < de->name.Length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
         }
 
         case FileIdExtdBothDirectoryInformation:
@@ -575,12 +558,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
             TRACE("FileIdExtdBothDirectoryInformation\n");
 
-            needed = offsetof(FILE_ID_EXTD_BOTH_DIR_INFORMATION, FileName) + de->name.Length;
-
-            if (needed > *len) {
-                TRACE("buffer overflow - %li > %lu\n", needed, *len);
+            if (!reserve_entry(len, offsetof(FILE_ID_EXTD_BOTH_DIR_INFORMATION, FileName), de->name.Length, first, &name_len))
                 return STATUS_BUFFER_OVERFLOW;
-            }
 
             fiebdi->NextEntryOffset = 0;
             fiebdi->FileIndex = 0;
@@ -607,11 +586,9 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
             fiebdi->ShortNameLength = 0;
 
-            RtlCopyMemory(fiebdi->FileName, de->name.Buffer, de->name.Length);
+            RtlCopyMemory(fiebdi->FileName, de->name.Buffer, name_len);
 
-            *len -= needed;
-
-            return STATUS_SUCCESS;
+            return name_len < de->name.Length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
         }
 
 #ifndef _MSC_VER
@@ -624,22 +601,16 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
             TRACE("FileNamesInformation\n");
 
-            needed = offsetof(FILE_NAMES_INFORMATION, FileName) + de->name.Length;
-
-            if (needed > *len) {
-                TRACE("buffer overflow - %li > %lu\n", needed, *len);
+            if (!reserve_entry(len, offsetof(FILE_NAMES_INFORMATION, FileName), de->name.Length, first, &name_len))
                 return STATUS_BUFFER_OVERFLOW;
-            }
 
             fni->NextEntryOffset = 0;
             fni->FileIndex = 0;
             fni->FileNameLength = de->name.Length;
 
-            RtlCopyMemory(fni->FileName, de->name.Buffer, de->name.Length);
+            RtlCopyMemory(fni->FileName, de->name.Buffer, name_len);
 
-            *len -= needed;
-
-            return STATUS_SUCCESS;
+            return name_len < de->name.Length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
         }
 
         default:
@@ -770,10 +741,11 @@ static NTSTATUS list_directory(PIRP Irp) {
     void* buf;
     uint8_t *curitem, *lastitem;
     LONG length;
-    ULONG count;
-    bool has_wildcard = false, specific_file = false, initial;
+    ULONG count, used;
+    bool has_wildcard = false, specific_file = false, initial, again;
     dir_entry de;
-    uint64_t newoffset;
+    uint64_t newoffset, oldoffset;
+    uint32_t oldhash;
     dir_child* dc = NULL;
 
     TRACE("query directory\n");
@@ -855,6 +827,8 @@ static NTSTATUS list_directory(PIRP Irp) {
     }
 
     initial = !ccb->query_string.Buffer;
+    again = ccb->name_cut && !(IrpSp->Flags & SL_RESTART_SCAN); // the name didn't fit the last time
+    ccb->name_cut = false;
 
     if (IrpSp->Parameters.QueryDirectory.FileName && IrpSp->Parameters.QueryDirectory.FileName->Length > 1) {
         TRACE("QD filename: %.*S\n", (int)(IrpSp->Parameters.QueryDirectory.FileName->Length / sizeof(WCHAR)), IrpSp->Parameters.QueryDirectory.FileName->Buffer);
@@ -865,7 +839,7 @@ static NTSTATUS list_directory(PIRP Irp) {
             if (FsRtlDoesNameContainWildCards(IrpSp->Parameters.QueryDirectory.FileName)) {
                 has_wildcard = true;
                 specific_file = false;
-            } else if (!initial)
+            } else if (!initial && !again)
                 return STATUS_NO_MORE_FILES;
         }
 
@@ -899,7 +873,7 @@ static NTSTATUS list_directory(PIRP Irp) {
         if (!(IrpSp->Flags & SL_RESTART_SCAN)) {
             initial = false;
 
-            if (specific_file)
+            if (specific_file && !again)
                 return STATUS_NO_MORE_FILES;
         }
     }
@@ -908,7 +882,8 @@ static NTSTATUS list_directory(PIRP Irp) {
         TRACE("query string = %.*S\n", (int)(ccb->query_string.Length / sizeof(WCHAR)), ccb->query_string.Buffer);
     }
 
-    newoffset = ccb->query_dir_offset;
+    newoffset = oldoffset = ccb->query_dir_offset;
+    oldhash = ccb->query_dir_hash;
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
@@ -974,7 +949,8 @@ static NTSTATUS list_directory(PIRP Irp) {
         }
     } else if (has_wildcard) {
         while (!FsRtlIsNameInExpression(&ccb->query_string, &de.name, !ccb->case_sensitive, NULL)) {
-            newoffset = ccb->query_dir_offset;
+            newoffset = oldoffset = ccb->query_dir_offset;
+            oldhash = ccb->query_dir_hash;
             Status = next_dir_entry(fileref, &newoffset, ccb->query_dir_hash, &de, &dc);
 
             if (NT_SUCCESS(Status))
@@ -991,13 +967,21 @@ static NTSTATUS list_directory(PIRP Irp) {
     TRACE("file(0) = %.*S\n", (int)(de.name.Length / sizeof(WCHAR)), de.name.Buffer);
     TRACE("offset = %I64u\n", ccb->query_dir_offset - 1);
 
-    Status = query_dir_item(fcb, ccb, buf, &length, Irp, &de, fcb->subvol);
+    Status = query_dir_item(fcb, ccb, buf, &length, Irp, &de, fcb->subvol, true);
 
+    if (Status == STATUS_BUFFER_OVERFLOW) { // return it again when the caller comes with a larger buffer
+        ccb->query_dir_offset = oldoffset;
+        ccb->query_dir_hash = oldhash;
+        ccb->name_cut = true;
+    }
+
+    used = IrpSp->Parameters.QueryDirectory.Length - length;
     count = 0;
     if (NT_SUCCESS(Status) && !(IrpSp->Flags & SL_RETURN_SINGLE_ENTRY) && !specific_file) {
         lastitem = (uint8_t*)buf;
 
         while (length > 0) {
+            // entries have to be aligned from the start of the buffer, no matter how long it is
             switch (IrpSp->Parameters.QueryDirectory.FileInformationClass) {
 #ifndef _MSC_VER
 #pragma GCC diagnostic push
@@ -1010,14 +994,14 @@ static NTSTATUS list_directory(PIRP Irp) {
                 case FileIdFullDirectoryInformation:
                 case FileIdExtdDirectoryInformation:
                 case FileIdExtdBothDirectoryInformation:
-                    length -= length % 8;
+                    length = IrpSp->Parameters.QueryDirectory.Length - (ULONG)sector_align(used, 8);
                     break;
 #ifndef _MSC_VER
 #pragma GCC diagnostic pop
 #endif
 
                 case FileNamesInformation:
-                    length -= length % 4;
+                    length = IrpSp->Parameters.QueryDirectory.Length - (ULONG)sector_align(used, 4);
                     break;
 
                 default:
@@ -1036,7 +1020,7 @@ static NTSTATUS list_directory(PIRP Irp) {
                         TRACE("file(%lu) %Iu = %.*S\n", count, curitem - (uint8_t*)buf, (int)(de.name.Length / sizeof(WCHAR)), de.name.Buffer);
                         TRACE("offset = %I64u\n", ccb->query_dir_offset - 1);
 
-                        status2 = query_dir_item(fcb, ccb, curitem, &length, Irp, &de, fcb->subvol);
+                        status2 = query_dir_item(fcb, ccb, curitem, &length, Irp, &de, fcb->subvol, false);
 
                         if (NT_SUCCESS(status2)) {
                             ULONG* lastoffset = (ULONG*)lastitem;
@@ -1045,6 +1029,7 @@ static NTSTATUS list_directory(PIRP Irp) {
                             set_dir_position(ccb, newoffset, dc);
 
                             lastitem = curitem;
+                            used = IrpSp->Parameters.QueryDirectory.Length - length;
                         } else
                             break;
                     } else
@@ -1060,7 +1045,7 @@ static NTSTATUS list_directory(PIRP Irp) {
         }
     }
 
-    Irp->IoStatus.Information = IrpSp->Parameters.QueryDirectory.Length - length;
+    Irp->IoStatus.Information = used;
 
 end:
     ExReleaseResourceLite(&fileref->fcb->nonpaged->dir_children_lock);

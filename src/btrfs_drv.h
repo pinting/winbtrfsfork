@@ -434,6 +434,7 @@ typedef struct _ccb {
     KMUTEX query_dir_mutex; // protects the next four, as several threads can list a directory through the same asynchronous handle
     uint64_t query_dir_offset;
     uint32_t query_dir_hash; // hash of the previous name
+    bool name_cut; // the last call's buffer was too small for even one name
     UNICODE_STRING query_string;
     bool has_wildcard;
     bool specific_file;
