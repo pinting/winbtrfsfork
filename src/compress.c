@@ -234,7 +234,7 @@ static NTSTATUS do_lzo_decompress(lzo_stream* stream) {
             back = (1 << 11) + (lzo_nextbyte(stream) << 2) + (byte >> 2) + 1;
             if (stream->error) return STATUS_INTERNAL_ERROR;
 
-            break;
+            backcopy = true;
         }
 
         lzo_copyback(stream, back, min(len + 2, stream->outlen - stream->outpos));
@@ -636,7 +636,7 @@ static NTSTATUS lzo1x_1_compress(lzo_stream* stream) {
         do {
             *op++ = stream->in[stream->inpos];
             stream->inpos++;
-        } while (stream->inlen < stream->inpos);
+        } while (stream->inpos < stream->inlen);
         stream->outlen = (uint32_t)(op - stream->out);
     } else
         Status = lzo_do_compress(stream->in, stream->inlen, stream->out, &stream->outlen, stream->wrkmem);
