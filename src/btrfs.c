@@ -6483,7 +6483,6 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
             if (Vcb->vde) {
                 pdo_device_extension* pdode = Vcb->vde->pdode;
                 LIST_ENTRY* le2;
-                bool changed = false;
 
                 // Somebody is already removing a device, and might be waiting for tree_lock, which we hold.
                 if (!ExAcquireResourceExclusiveLite(&pdode->child_lock, false))
@@ -6496,18 +6495,20 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
                     if (vc->devobj == dev->devobj) {
                         TRACE("removing device\n");
 
+                        // this drops our reference to the device, so nobody can use it any more
+                        change_device(Vcb, dev, NULL, NULL);
                         remove_volume_child(Vcb->vde, vc, true);
-                        changed = true;
 
-                        break;
+                        return STATUS_WRONG_VOLUME;
                     }
 
                     le2 = le2->Flink;
                 }
 
-                if (!changed)
-                    ExReleaseResourceLite(&pdode->child_lock);
+                ExReleaseResourceLite(&pdode->child_lock);
             }
+
+            cc = dev->change_count;
         } else if (!NT_SUCCESS(Status)) {
             ERR("IOCTL_STORAGE_CHECK_VERIFY returned %08lx\n", Status);
             return Status;
@@ -6521,7 +6522,7 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
 
     to_read = dev->devobj->SectorSize == 0 ? sizeof(struct btrfs_super_block) : (ULONG)sector_align(sizeof(struct btrfs_super_block), dev->devobj->SectorSize);
 
-    sb = ExAllocatePoolWithTag(NonPagedPool, to_read, ALLOC_TAG);
+    sb = alloc_patiently(NonPagedPool, to_read);
     if (!sb) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -6567,7 +6568,7 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
 
 static NTSTATUS verify_volume(_In_ PDEVICE_OBJECT devobj) {
     device_extension* Vcb = devobj->DeviceExtension;
-    NTSTATUS Status;
+    NTSTATUS Status = STATUS_SUCCESS;
     LIST_ENTRY* le;
     uint64_t failed_devices = 0;
     bool locked = false;
@@ -6586,14 +6587,13 @@ static NTSTATUS verify_volume(_In_ PDEVICE_OBJECT devobj) {
         return STATUS_WRONG_VOLUME;
     }
 
-    Status = STATUS_SUCCESS;
-
     le = Vcb->devices.Flink;
     while (le != &Vcb->devices) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
+        NTSTATUS Status2 = verify_device(Vcb, dev);
 
-        Status = verify_device(Vcb, dev);
-        if (!NT_SUCCESS(Status)) {
+        if (!NT_SUCCESS(Status2)) {
+            Status = Status2;
             failed_devices++;
 
             if (dev->devobj && Vcb->options.allow_degraded)
