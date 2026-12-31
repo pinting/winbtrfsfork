@@ -1259,6 +1259,14 @@ __inline static bool is_subvol_readonly(root* r, PIRP Irp) {
     return (!Irp || Irp->RequestorMode == UserMode) && PsGetCurrentProcess() != r->reserved ? true : false;
 }
 
+// A volume or subvolume can become readonly while there are handles with write access. Called with tree_lock held.
+__inline static NTSTATUS check_writable(fcb* fcb, PIRP Irp) {
+    if (fcb->Vcb->readonly)
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
+    return is_subvol_readonly(fcb->subvol, Irp) ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+}
+
 // A name belongs to the subvolume containing it, so the name of a subvolume's root isn't part of that
 // subvolume.
 __inline static bool is_name_readonly(file_ref* fileref, PIRP Irp) {

@@ -680,6 +680,10 @@ NTSTATUS set_reparse_point(PIRP Irp) {
     ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
+    Status = check_writable(fcb, Irp);
+    if (!NT_SUCCESS(Status))
+        goto end;
+
     Status = set_reparse_point2(fcb, rdb, buflen, ccb, fileref, Irp, &rollback);
     if (!NT_SUCCESS(Status)) {
         ERR("set_reparse_point2 returned %08lx\n", Status);
@@ -753,6 +757,10 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
 
     ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    Status = check_writable(fcb, Irp);
+    if (!NT_SUCCESS(Status))
+        goto end;
 
     if (buflen < offsetof(REPARSE_DATA_BUFFER, GenericReparseBuffer.DataBuffer)) {
         ERR("buffer was too short\n");

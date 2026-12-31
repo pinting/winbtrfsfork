@@ -1807,6 +1807,10 @@ static NTSTATUS set_sparse(device_extension* Vcb, PFILE_OBJECT FileObject, void*
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
+    Status = check_writable(fcb, Irp);
+    if (!NT_SUCCESS(Status))
+        goto end;
+
     if (fcb->type != BTRFS_FT_REG_FILE) {
         WARN("FileObject did not point to a file\n");
         Status = STATUS_INVALID_PARAMETER;
@@ -2079,6 +2083,10 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    Status = check_writable(fcb, Irp);
+    if (!NT_SUCCESS(Status))
+        goto end;
 
     if (!fcb->ads && fcb->type != BTRFS_FT_REG_FILE) {
         WARN("FileObject did not point to a file\n");
@@ -4733,6 +4741,11 @@ static NTSTATUS recvd_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, voi
         return STATUS_PRIVILEGE_NOT_HELD;
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+
+    if (Vcb->readonly) {
+        Status = STATUS_MEDIA_WRITE_PROTECTED;
+        goto end;
+    }
 
     if (fcb->subvol->dropped) {
         Status = STATUS_FILE_DELETED;
