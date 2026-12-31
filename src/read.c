@@ -3159,7 +3159,6 @@ NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULO
                         RtlCopyMemory(data + bytes_read, (uint8_t*)&ed->disk_bytenr + off, read);
                     } else if (ed->compression == BTRFS_COMPRESS_ZLIB || ed->compression == BTRFS_COMPRESS_LZO || ed->compression == BTRFS_COMPRESS_ZSTD) {
                         uint8_t* decomp;
-                        bool decomp_alloc;
                         uint16_t inlen = ext->datalen - (uint16_t)offsetof(struct btrfs_file_extent_item, disk_bytenr);
 
                         if (ed->ram_bytes == 0 || ed->ram_bytes > 0xffffffff) {
@@ -3170,32 +3169,26 @@ NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULO
 
                         read = (uint32_t)min(ed->ram_bytes - off, length);
 
-                        if (off > 0) {
-                            decomp = alloc_patiently(NonPagedPool, (uint32_t)ed->ram_bytes);
-                            if (!decomp) {
-                                ERR("out of memory\n");
-                                Status = STATUS_INSUFFICIENT_RESOURCES;
-                                goto exit;
-                            }
-
-                            decomp_alloc = true;
-                        } else {
-                            decomp = data + bytes_read;
-                            decomp_alloc = false;
+                        // not directly into data, see below
+                        decomp = alloc_patiently(pool_type, (uint32_t)(read + off));
+                        if (!decomp) {
+                            ERR("out of memory\n");
+                            Status = STATUS_INSUFFICIENT_RESOURCES;
+                            goto exit;
                         }
 
                         if (ed->compression == BTRFS_COMPRESS_ZLIB) {
                             Status = zlib_decompress((uint8_t*)&ed->disk_bytenr, inlen, decomp, (uint32_t)(read + off));
                             if (!NT_SUCCESS(Status)) {
                                 ERR("zlib_decompress returned %08lx\n", Status);
-                                if (decomp_alloc) ExFreePool(decomp);
+                                ExFreePool(decomp);
                                 goto exit;
                             }
                         } else if (ed->compression == BTRFS_COMPRESS_LZO) {
                             if (inlen < sizeof(uint32_t)) {
                                 ERR("extent data was truncated\n");
                                 Status = STATUS_INTERNAL_ERROR;
-                                if (decomp_alloc) ExFreePool(decomp);
+                                ExFreePool(decomp);
                                 goto exit;
                             } else
                                 inlen -= sizeof(uint32_t);
@@ -3203,22 +3196,20 @@ NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULO
                             Status = lzo_decompress((uint8_t*)&ed->disk_bytenr + sizeof(uint32_t), inlen, decomp, (uint32_t)(read + off), sizeof(uint32_t));
                             if (!NT_SUCCESS(Status)) {
                                 ERR("lzo_decompress returned %08lx\n", Status);
-                                if (decomp_alloc) ExFreePool(decomp);
+                                ExFreePool(decomp);
                                 goto exit;
                             }
                         } else if (ed->compression == BTRFS_COMPRESS_ZSTD) {
                             Status = zstd_decompress((uint8_t*)&ed->disk_bytenr, inlen, decomp, (uint32_t)(read + off));
                             if (!NT_SUCCESS(Status)) {
                                 ERR("zstd_decompress returned %08lx\n", Status);
-                                if (decomp_alloc) ExFreePool(decomp);
+                                ExFreePool(decomp);
                                 goto exit;
                             }
                         }
 
-                        if (decomp_alloc) {
-                            RtlCopyMemory(data + bytes_read, decomp + off, read);
-                            ExFreePool(decomp);
-                        }
+                        RtlCopyMemory(data + bytes_read, decomp + off, read);
+                        ExFreePool(decomp);
                     } else {
                         ERR("unhandled compression type %x\n", ed->compression);
                         Status = STATUS_NOT_IMPLEMENTED;
