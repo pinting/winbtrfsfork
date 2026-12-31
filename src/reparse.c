@@ -153,13 +153,14 @@ NTSTATUS get_reparse_point(PFILE_OBJECT FileObject, void* buffer, DWORD buflen, 
         Status = STATUS_SUCCESS;
     } else if (fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT) {
         if (reparse_point_is_data(fcb)) {
-            ULONG len;
+            ULONG len = 0;
 
             Status = read_file(fcb, buffer, 0, buflen, &len, NULL);
 
             if (!NT_SUCCESS(Status)) {
                 ERR("read_file returned %08lx\n", Status);
-            }
+            } else if (len < fcb->inode_item.size)
+                Status = STATUS_BUFFER_OVERFLOW;
 
             *retlen = len;
         } else if (fcb->type == BTRFS_FT_DIR || fcb->type == BTRFS_FT_REG_FILE) {
