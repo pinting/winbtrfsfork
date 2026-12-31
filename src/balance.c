@@ -3253,7 +3253,7 @@ end:
     dev->num_trim_entries = 0;
 }
 
-static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk** newchunk) {
+static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags) {
     NTSTATUS Status;
     bool changed;
     LIST_ENTRY* le;
@@ -3315,7 +3315,6 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
 
             if (Vcb->balance.stopping) {
                 stop_balancing_chunk(rc);
-                *newchunk = NULL;
                 return STATUS_SUCCESS;
             }
         } while (changed);
@@ -3344,15 +3343,14 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
 
     Status = alloc_chunk(Vcb, flags, &rc, false); // a smaller one is better than giving up
 
-    ExReleaseResourceLite(&Vcb->chunk_lock);
-
-    if (NT_SUCCESS(Status)) {
-        *newchunk = rc;
-        return Status;
-    } else {
+    if (NT_SUCCESS(Status))
+        rc->balance_num = Vcb->balance.balance_num;
+    else
         ERR("alloc_chunk returned %08lx\n", Status);
-        return Status;
-    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock); // after this a commit can free it, as it's empty
+
+    return Status;
 }
 
 // Allocates a chunk for a full balance to move things to. If there's no room for a whole one, we push the data
@@ -3381,18 +3379,13 @@ static NTSTATUS make_target_chunk(device_extension* Vcb, uint64_t flags, bool* c
         return Status;
     }
 
-    Status = try_consolidation(Vcb, flags, &c);
-    if (!NT_SUCCESS(Status)) {
-        ERR("try_consolidation returned %08lx\n", Status);
-        return Status;
-    }
-
-    if (c) // otherwise the balance was stopped
-        c->balance_num = Vcb->balance.balance_num;
-
     *consolidated = true;
 
-    return STATUS_SUCCESS;
+    Status = try_consolidation(Vcb, flags);
+    if (!NT_SUCCESS(Status))
+        ERR("try_consolidation returned %08lx\n", Status);
+
+    return Status;
 }
 
 NTSTATUS regenerate_space_list(device_extension* Vcb, device* dev) {
