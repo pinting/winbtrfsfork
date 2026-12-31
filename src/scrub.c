@@ -2790,6 +2790,45 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
     return STATUS_SUCCESS;
 }
 
+// Finds the extent that contains an address in the chunk, or else an item from which the next one can be found.
+// There can be other items between an extent and this address, such as the ones for its references.
+static NTSTATUS find_extent_at(device_extension* Vcb, chunk* c, uint64_t address, traverse_ptr* tp) {
+    NTSTATUS Status;
+    struct btrfs_key searchkey;
+    traverse_ptr tp2, prev_tp;
+
+    searchkey.objectid = address;
+    searchkey.type = BTRFS_METADATA_ITEM_KEY;
+    searchkey.offset = 0xffffffffffffffff;
+
+    Status = find_item(Vcb, Vcb->extent_root, tp, &searchkey, false, NULL);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_item returned %08lx\n", Status);
+        return Status;
+    }
+
+    tp2 = *tp;
+
+    while (tp2.item->key.objectid >= c->offset) {
+        if (tp2.item->key.objectid <= address && (tp2.item->key.type == BTRFS_EXTENT_ITEM_KEY || tp2.item->key.type == BTRFS_METADATA_ITEM_KEY)) {
+            *tp = tp2;
+            break;
+        }
+
+        Status = get_prev_item(Vcb, &tp2, &prev_tp, NULL);
+        if (Status == STATUS_NO_MORE_ENTRIES)
+            break;
+        else if (!NT_SUCCESS(Status)) {
+            ERR("get_prev_item returned %08lx\n", Status);
+            return Status;
+        }
+
+        tp2 = prev_tp;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, uint64_t stripe_start, uint64_t stripe_end) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -2808,15 +2847,9 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
     run_start = c->offset + (stripe_start * full_stripe_len);
     run_end = c->offset + ((stripe_end + 1) * full_stripe_len);
 
-    searchkey.objectid = run_start;
-    searchkey.type = BTRFS_METADATA_ITEM_KEY;
-    searchkey.offset = 0xffffffffffffffff;
-
-    Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, NULL);
-    if (!NT_SUCCESS(Status)) {
-        ERR("find_item returned %08lx\n", Status);
+    Status = find_extent_at(Vcb, c, run_start, &tp);
+    if (!NT_SUCCESS(Status))
         return Status;
-    }
 
     num_sectors = (uint32_t)(((stripe_end - stripe_start + 1) * full_stripe_len) >> Vcb->sector_shift);
     arrlen = (ULONG)sector_align((num_sectors / 8) + 1, sizeof(ULONG));
@@ -3271,7 +3304,6 @@ static bool is_valid_extent(device_extension* Vcb, chunk* c, uint64_t address, u
 
 static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* offset, bool* changed) {
     NTSTATUS Status;
-    struct btrfs_key searchkey;
     traverse_ptr tp;
     bool end_of_tree;
     uint64_t full_stripe_len, stripe, stripe_start = 0, stripe_end = 0, total_data = 0;
@@ -3282,15 +3314,10 @@ static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* of
 
     *offset = c->offset + (stripe * full_stripe_len);
 
-    searchkey.objectid = *offset;
-    searchkey.type = BTRFS_METADATA_ITEM_KEY;
-    searchkey.offset = 0xffffffffffffffff;
-
-    Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, NULL);
-    if (!NT_SUCCESS(Status)) {
-        ERR("find_item returned %08lx\n", Status);
+    // The last call might have stopped in the middle of an extent.
+    Status = find_extent_at(Vcb, c, *offset, &tp);
+    if (!NT_SUCCESS(Status))
         return Status;
-    }
 
     *changed = false;
 
@@ -3298,8 +3325,9 @@ static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* of
         if (tp.item->key.objectid >= c->offset + c->chunk_item->length)
             break;
 
-        if (tp.item->key.objectid >= *offset && (tp.item->key.type == BTRFS_EXTENT_ITEM_KEY || tp.item->key.type == BTRFS_METADATA_ITEM_KEY)) {
+        if (tp.item->key.objectid >= c->offset && (tp.item->key.type == BTRFS_EXTENT_ITEM_KEY || tp.item->key.type == BTRFS_METADATA_ITEM_KEY)) {
             uint64_t size = tp.item->key.type == BTRFS_METADATA_ITEM_KEY ? Vcb->superblock.nodesize : tp.item->key.offset;
+            uint64_t start = max(tp.item->key.objectid, *offset);
 
             TRACE("%I64x\n", tp.item->key.objectid);
 
@@ -3308,31 +3336,33 @@ static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* of
                 return STATUS_INTERNAL_ERROR;
             }
 
-            stripe = (tp.item->key.objectid - c->offset) / full_stripe_len;
+            if (tp.item->key.objectid + size > *offset) {
+                stripe = (start - c->offset) / full_stripe_len;
 
-            if (*changed) {
-                if (stripe > stripe_end + 1) {
-                    Status = scrub_chunk_raid56_stripe_run(Vcb, c, stripe_start, stripe_end);
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("scrub_chunk_raid56_stripe_run returned %08lx\n", Status);
-                        return Status;
+                if (*changed) {
+                    if (stripe > stripe_end + 1) {
+                        Status = scrub_chunk_raid56_stripe_run(Vcb, c, stripe_start, stripe_end);
+                        if (!NT_SUCCESS(Status)) {
+                            ERR("scrub_chunk_raid56_stripe_run returned %08lx\n", Status);
+                            return Status;
+                        }
+
+                        stripe_start = stripe;
                     }
-
+                } else
                     stripe_start = stripe;
-                }
-            } else
-                stripe_start = stripe;
 
-            stripe_end = (tp.item->key.objectid + size - 1 - c->offset) / full_stripe_len;
+                stripe_end = (tp.item->key.objectid + size - 1 - c->offset) / full_stripe_len;
 
-            *changed = true;
+                *changed = true;
 
-            total_data += size;
-            num_extents++;
+                total_data += tp.item->key.objectid + size - start;
+                num_extents++;
 
-            // only do so much at a time
-            if (num_extents >= 64 || total_data >= 0x8000000) // 128 MB
-                break;
+                // only do so much at a time
+                if (num_extents >= 64 || total_data >= 0x8000000) // 128 MB
+                    break;
+            }
         }
 
         Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
