@@ -3281,7 +3281,8 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         TRACE("destination file already exists\n");
 
         if (fileref != oldfileref && !oldfileref->deleted) {
-            if (!(flags & FILE_RENAME_REPLACE_IF_EXISTS)) {
+            // if it's another hard link of the same file, nothing gets lost, and NTFS allows it as well
+            if (!(flags & FILE_RENAME_REPLACE_IF_EXISTS) && (oldfileref->fcb != fcb || fcb == Vcb->dummy_fcb)) {
                 Status = STATUS_OBJECT_NAME_COLLISION;
                 goto end;
             } else if (fileref == oldfileref) {
