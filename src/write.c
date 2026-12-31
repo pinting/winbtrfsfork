@@ -957,6 +957,20 @@ static bool find_new_stripe(device_extension* Vcb, stripe* stripes, uint16_t i, 
     return true;
 }
 
+// How many of a chunk's stripes hold different data, i.e. its length divided by the size of a stripe.
+static uint16_t num_data_stripes(uint16_t type, uint16_t num_stripes) {
+    if (type == BTRFS_BLOCK_GROUP_RAID0)
+        return num_stripes;
+    else if (type == BTRFS_BLOCK_GROUP_RAID10)
+        return num_stripes / 2;
+    else if (type == BTRFS_BLOCK_GROUP_RAID5)
+        return num_stripes - 1;
+    else if (type == BTRFS_BLOCK_GROUP_RAID6)
+        return num_stripes - 2;
+    else
+        return 1; // SINGLE, DUPLICATE, RAID1, RAID1C3, RAID1C4
+}
+
 __attribute__((nonnull(1,3)))
 static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, bool full_size) {
     NTSTATUS Status;
@@ -1089,8 +1103,16 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
         } else
             num_stripes = max_stripes;
     } else {
+        uint64_t hole = max_stripe_size;
+        uint16_t most = (uint16_t)min(max_stripes, Vcb->superblock.num_devices);
+
+        // On several devices each of them only needs room for its part of the chunk. Asking for more would make a
+        // balance move data around for no reason.
+        if (full_size && most >= min_stripes)
+            hole = min(hole, (max_chunk_size / num_data_stripes(type, most)) & ~(uint64_t)0xffff);
+
         for (i = 0; i < max_stripes; i++) {
-            if (!find_new_stripe(Vcb, stripes, i, max_stripe_size, false, full_size))
+            if (!find_new_stripe(Vcb, stripes, i, hole, false, full_size))
                 break;
             else
                 num_stripes++;
@@ -1153,16 +1175,7 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
         }
     }
 
-    if (type == BTRFS_BLOCK_GROUP_RAID0)
-        factor = num_stripes;
-    else if (type == BTRFS_BLOCK_GROUP_RAID10)
-        factor = num_stripes / sub_stripes;
-    else if (type == BTRFS_BLOCK_GROUP_RAID5)
-        factor = num_stripes - 1;
-    else if (type == BTRFS_BLOCK_GROUP_RAID6)
-        factor = num_stripes - 2;
-    else
-        factor = 1; // SINGLE, DUPLICATE, RAID1, RAID1C3, RAID1C4
+    factor = num_data_stripes(type, num_stripes);
 
     if (stripe_size * factor > max_chunk_size)
         stripe_size = max_chunk_size / factor;

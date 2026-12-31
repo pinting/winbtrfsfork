@@ -3353,6 +3353,46 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
     }
 }
 
+// Allocates a chunk for a full balance to move things to. If there's no room for a whole one, we push the data
+// together to make some, but only once per balance. After that we take what there is, as many smaller chunks do
+// as well.
+static NTSTATUS make_target_chunk(device_extension* Vcb, uint64_t flags, bool* consolidated) {
+    NTSTATUS Status;
+    chunk* c;
+
+    ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
+
+    Status = alloc_chunk(Vcb, flags, &c, true);
+
+    if (Status == STATUS_DISK_FULL && *consolidated)
+        Status = alloc_chunk(Vcb, flags, &c, false);
+
+    if (NT_SUCCESS(Status))
+        c->balance_num = Vcb->balance.balance_num;
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+
+    if (Status != STATUS_DISK_FULL || *consolidated) {
+        if (!NT_SUCCESS(Status))
+            ERR("alloc_chunk returned %08lx\n", Status);
+
+        return Status;
+    }
+
+    Status = try_consolidation(Vcb, flags, &c);
+    if (!NT_SUCCESS(Status)) {
+        ERR("try_consolidation returned %08lx\n", Status);
+        return Status;
+    }
+
+    if (c) // otherwise the balance was stopped
+        c->balance_num = Vcb->balance.balance_num;
+
+    *consolidated = true;
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS regenerate_space_list(device_extension* Vcb, device* dev) {
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -3557,108 +3597,38 @@ void __stdcall balance_thread(void* context) {
     // If we're doing a full balance, try and allocate a new chunk now, before we mess things up
     if (okay_metadata_chunks == 0 || okay_data_chunks == 0 || okay_system_chunks == 0) {
         bool consolidated = false;
-        chunk* c;
 
         if (okay_metadata_chunks == 0 && !mixed) {
-            ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
-
-            Status = alloc_chunk(Vcb, Vcb->metadata_flags, &c, true);
-            if (NT_SUCCESS(Status))
-                c->balance_num = Vcb->balance.balance_num;
-            else if (Status != STATUS_DISK_FULL || consolidated) {
-                ERR("alloc_chunk returned %08lx\n", Status);
-                ExReleaseResourceLite(&Vcb->chunk_lock);
+            Status = make_target_chunk(Vcb, Vcb->metadata_flags, &consolidated);
+            if (!NT_SUCCESS(Status)) {
                 Vcb->balance.status = Status;
                 goto end;
             }
 
-            ExReleaseResourceLite(&Vcb->chunk_lock);
-
-            if (Status == STATUS_DISK_FULL) {
-                Status = try_consolidation(Vcb, Vcb->metadata_flags, &c);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("try_consolidation returned %08lx\n", Status);
-                    Vcb->balance.status = Status;
-                    goto end;
-                }
-
-                if (!c) // stopped
-                    goto end;
-
-                c->balance_num = Vcb->balance.balance_num;
-                consolidated = true;
-
-                if (Vcb->balance.stopping)
-                    goto end;
-            }
+            if (Vcb->balance.stopping)
+                goto end;
         }
 
         if (okay_data_chunks == 0) {
-            ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
-
-            Status = alloc_chunk(Vcb, Vcb->data_flags, &c, true);
-            if (NT_SUCCESS(Status))
-                c->balance_num = Vcb->balance.balance_num;
-            else if (Status != STATUS_DISK_FULL || consolidated) {
-                ERR("alloc_chunk returned %08lx\n", Status);
-                ExReleaseResourceLite(&Vcb->chunk_lock);
+            Status = make_target_chunk(Vcb, Vcb->data_flags, &consolidated);
+            if (!NT_SUCCESS(Status)) {
                 Vcb->balance.status = Status;
                 goto end;
             }
 
-            ExReleaseResourceLite(&Vcb->chunk_lock);
-
-            if (Status == STATUS_DISK_FULL) {
-                Status = try_consolidation(Vcb, Vcb->data_flags, &c);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("try_consolidation returned %08lx\n", Status);
-                    Vcb->balance.status = Status;
-                    goto end;
-                }
-
-                if (!c) // stopped
-                    goto end;
-
-                c->balance_num = Vcb->balance.balance_num;
-                consolidated = true;
-
-                if (Vcb->balance.stopping)
-                    goto end;
-            }
+            if (Vcb->balance.stopping)
+                goto end;
         }
 
         if (okay_system_chunks == 0) {
-            ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
-
-            Status = alloc_chunk(Vcb, Vcb->system_flags, &c, true);
-            if (NT_SUCCESS(Status))
-                c->balance_num = Vcb->balance.balance_num;
-            else if (Status != STATUS_DISK_FULL || consolidated) {
-                ERR("alloc_chunk returned %08lx\n", Status);
-                ExReleaseResourceLite(&Vcb->chunk_lock);
+            Status = make_target_chunk(Vcb, Vcb->system_flags, &consolidated);
+            if (!NT_SUCCESS(Status)) {
                 Vcb->balance.status = Status;
                 goto end;
             }
 
-            ExReleaseResourceLite(&Vcb->chunk_lock);
-
-            if (Status == STATUS_DISK_FULL) {
-                Status = try_consolidation(Vcb, Vcb->system_flags, &c);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("try_consolidation returned %08lx\n", Status);
-                    Vcb->balance.status = Status;
-                    goto end;
-                }
-
-                if (!c) // stopped
-                    goto end;
-
-                c->balance_num = Vcb->balance.balance_num;
-                consolidated = true;
-
-                if (Vcb->balance.stopping)
-                    goto end;
-            }
+            if (Vcb->balance.stopping)
+                goto end;
         }
     }
 
