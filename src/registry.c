@@ -232,6 +232,13 @@ NTSTATUS registry_load_volume_options(device_extension* Vcb) {
         }
     } while (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW); // if it doesn't fit it isn't one of ours
 
+    Status = STATUS_SUCCESS;
+
+end2:
+    ZwClose(h);
+
+end:
+    // the values for all volumes haven't been checked either
     if (!options->compress && options->compress_force)
         options->compress = true;
 
@@ -244,12 +251,6 @@ NTSTATUS registry_load_volume_options(device_extension* Vcb) {
     if (options->flush_interval == 0)
         options->flush_interval = mount_flush_interval;
 
-    Status = STATUS_SUCCESS;
-
-end2:
-    ZwClose(h);
-
-end:
     ExFreePool(path.Buffer);
 
     if (kvfi)
