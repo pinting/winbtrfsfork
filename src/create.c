@@ -3087,6 +3087,11 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
 
     while (i > 0 && fnus->Buffer[i-1] != '\\' && fnus->Buffer[i-1] != '/') { i--; }
 
+    if ((j - i + 2) * sizeof(WCHAR) > 0xffff) { // the longest a name can be, and there'd be no room for the null
+        Status = STATUS_OBJECT_NAME_INVALID;
+        goto end;
+    }
+
     fpus.MaximumLength = (USHORT)((j - i + 2) * sizeof(WCHAR));
     fpus.Buffer = ExAllocatePoolWithTag(pool_type, fpus.MaximumLength, ALLOC_TAG);
     if (!fpus.Buffer) {
