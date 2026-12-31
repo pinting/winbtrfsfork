@@ -1795,7 +1795,8 @@ NTSTATUS open_fileref_by_inode(_Requires_exclusive_lock_held_(_Curr_->fcb_lock) 
 NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type);
 void do_unlock_volume(device_extension* Vcb);
 void trim_whole_device(device* dev);
-void flush_subvol_fcbs(root* subvol);
+NTSTATUS flush_subvol_fcbs(root* subvol);
+bool same_mount(PFILE_OBJECT fo1, PFILE_OBJECT fo2);
 bool fcb_is_inline(fcb* fcb);
 void stop_balance_and_scrub(device_extension* Vcb);
 NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp);

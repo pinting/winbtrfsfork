@@ -225,20 +225,25 @@ end:
     return Status;
 }
 
-void flush_subvol_fcbs(root* subvol) {
+// Writes the cached data of all files in the subvolume. Returns the first error.
+NTSTATUS flush_subvol_fcbs(root* subvol) {
+    NTSTATUS Status = STATUS_SUCCESS;
     LIST_ENTRY* le = subvol->fcbs.Flink;
-
-    if (IsListEmpty(&subvol->fcbs))
-        return;
 
     while (le != &subvol->fcbs) {
         struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry);
 
-        if (fcb->type != BTRFS_FT_DIR && !fcb->deleted)
-            flush_cached_data(fcb, 0, 0);
+        if (fcb->type != BTRFS_FT_DIR && !fcb->deleted) {
+            NTSTATUS Status2 = flush_cached_data(fcb, 0, 0);
+
+            if (!NT_SUCCESS(Status2) && NT_SUCCESS(Status))
+                Status = Status2;
+        }
 
         le = le->Flink;
     }
+
+    return Status;
 }
 
 static NTSTATUS do_create_snapshot(device_extension* Vcb, PFILE_OBJECT parent, fcb* subvol_fcb, PANSI_STRING utf8, PUNICODE_STRING name, bool readonly, PIRP Irp) {
@@ -270,10 +275,6 @@ static NTSTATUS do_create_snapshot(device_extension* Vcb, PFILE_OBJECT parent, f
 
     if (fileref->fcb == Vcb->dummy_fcb)
         return STATUS_ACCESS_DENIED;
-
-    // flush open files on this subvol
-
-    flush_subvol_fcbs(subvol);
 
     // flush metadata
 
@@ -703,6 +704,15 @@ static NTSTATUS create_snapshot(device_extension* Vcb, PFILE_OBJECT FileObject, 
 
             le = le->Flink;
         }
+    }
+
+    // Flush open files on this subvol. If this fails the snapshot would have old data in these files, but
+    // nothing has been changed yet, so the volume can stay writable.
+
+    Status = flush_subvol_fcbs(subvol_fcb->subvol);
+    if (!NT_SUCCESS(Status)) {
+        ERR("flush_subvol_fcbs returned %08lx\n", Status);
+        goto end;
     }
 
     Status = do_create_snapshot(Vcb, FileObject, subvol_fcb, &utf8, &nameus, readonly, Irp);

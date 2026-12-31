@@ -3536,20 +3536,18 @@ static void __stdcall send_thread(void* ctx) {
         goto end;
     }
 
-    flush_subvol_fcbs(context->root);
+    Status = flush_subvol_fcbs(context->root);
 
-    if (context->parent)
-        flush_subvol_fcbs(context->parent);
+    if (NT_SUCCESS(Status) && context->parent)
+        Status = flush_subvol_fcbs(context->parent);
 
-    if (context->Vcb->need_write)
+    if (NT_SUCCESS(Status) && context->Vcb->need_write)
         Status = do_write(context->Vcb, NULL);
-    else
-        Status = STATUS_SUCCESS;
 
     free_trees(context->Vcb);
 
     if (!NT_SUCCESS(Status)) {
-        ERR("do_write returned %08lx\n", Status);
+        ERR("writing the subvolume returned %08lx\n", Status);
         ExReleaseResourceLite(&context->Vcb->tree_lock);
         goto end;
     }
