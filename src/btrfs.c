@@ -276,10 +276,10 @@ void _debug_message(_In_ const char* func, _In_ char* s, ...) {
     ExAcquireResourceSharedLite(&log_lock, true);
 
     if (!log_started || (log_device.Length == 0 && log_file.Length == 0)) {
-        DbgPrint(buf2);
+        DbgPrint("%s", buf2); // this can contain file names
     } else if (log_device.Length > 0) {
         if (!comdo) {
-            DbgPrint(buf2);
+            DbgPrint("%s", buf2); // this can contain file names
             goto exit2;
         }
 
