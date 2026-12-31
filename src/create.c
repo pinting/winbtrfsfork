@@ -4759,8 +4759,12 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
 
             if (inode == 0) { // we use 0 to mean the parent of a subvolume
                 fileref = related->parent;
-                increase_fileref_refcount(fileref);
-                Status = STATUS_SUCCESS;
+
+                if (fileref) {
+                    increase_fileref_refcount(fileref);
+                    Status = STATUS_SUCCESS;
+                } else
+                    Status = STATUS_OBJECT_NAME_NOT_FOUND;
             } else
                 Status = open_fileref_by_inode(Vcb, subvol, inode, &fileref, Irp);
 
