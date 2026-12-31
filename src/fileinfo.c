@@ -1270,6 +1270,7 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
 
                     me->fileref->fcb->sd_dirty = !!me->fileref->fcb->sd;
                     me->fileref->fcb->atts_changed = defda != me->fileref->fcb->atts;
+                    me->fileref->fcb->atts_deleted = false;
                     me->fileref->fcb->extents_changed = !IsListEmpty(&me->fileref->fcb->extents);
                     me->fileref->fcb->reparse_xattr_changed = !!me->fileref->fcb->reparse_xattr.Buffer;
                     me->fileref->fcb->ea_changed = !!me->fileref->fcb->ea_xattr.Buffer;
@@ -1277,7 +1278,6 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
                     me->fileref->fcb->prop_compression_changed = me->fileref->fcb->prop_compression != PropCompression_None;
                     me->fileref->fcb->case_sensitive_set = false; // the new inode doesn't have one yet
                     me->fileref->fcb->inode_item_changed = true;
-                    me->fileref->fcb->atts_deleted = false;
 
                     le2 = me->fileref->fcb->xattrs.Flink;
                     while (le2 != &me->fileref->fcb->xattrs) {
@@ -5049,7 +5049,7 @@ static NTSTATUS fill_in_file_name_information(FILE_NAME_INFORMATION* fni, file_r
 
     fn.Buffer = fni->FileName;
     fn.Length = 0;
-    fn.MaximumLength = (uint16_t)min(*length, 0xfffe);
+    fn.MaximumLength = (uint16_t)max(min(*length, 0xfffe), 0);
 
     // as on NTFS, a stream's name here doesn't include ":$DATA"
     Status = fileref_get_filename(fileref, &fn, NULL, &reqlen);
@@ -5140,6 +5140,8 @@ static NTSTATUS fill_in_file_stream_information(FILE_STREAM_INFORMATION* fsi, fi
         goto end;
     }
 
+    RtlZeroMemory(fsi, reqsize); // Windows returns the padding as well
+
     entry = fsi;
     lastentry = NULL;
 
@@ -5207,6 +5209,8 @@ end:
 
 static NTSTATUS fill_in_file_standard_link_information(FILE_STANDARD_LINK_INFORMATION* fsli, fcb* fcb, file_ref* fileref, LONG* length) {
     TRACE("FileStandardLinkInformation\n");
+
+    RtlZeroMemory(fsli, sizeof(FILE_STANDARD_LINK_INFORMATION));
 
     // FIXME - NumberOfAccessibleLinks should subtract open links which have been marked as delete_on_close
 
