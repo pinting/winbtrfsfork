@@ -1798,16 +1798,9 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             goto exit;
         }
 
-        Status = STATUS_SUCCESS;
-
-        try {
-            MmProbeAndLockPages(master_mdl, KernelMode, IoWriteAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(master_mdl, IoWriteAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             goto exit;
         }
 
@@ -1925,16 +1918,9 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             goto exit;
         }
 
-        Status = STATUS_SUCCESS;
-
-        try {
-            MmProbeAndLockPages(master_mdl, KernelMode, IoWriteAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(master_mdl, IoWriteAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             goto exit;
         }
 
@@ -2082,16 +2068,9 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
                 goto exit;
             }
 
-            Status = STATUS_SUCCESS;
-
-            try {
-                MmProbeAndLockPages(context.stripes[i].mdl, KernelMode, IoWriteAccess);
-            } except (EXCEPTION_EXECUTE_HANDLER) {
-                Status = GetExceptionCode();
-            }
-
+            Status = lock_pages_patiently(context.stripes[i].mdl, IoWriteAccess);
             if (!NT_SUCCESS(Status)) {
-                ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+                ERR("lock_pages_patiently returned %08lx\n", Status);
                 goto exit;
             }
         }
@@ -2123,16 +2102,9 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             goto exit;
         }
 
-        Status = STATUS_SUCCESS;
-
-        try {
-            MmProbeAndLockPages(master_mdl, KernelMode, IoWriteAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(master_mdl, IoWriteAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             goto exit;
         }
 
@@ -2368,16 +2340,9 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             goto exit;
         }
 
-        Status = STATUS_SUCCESS;
-
-        try {
-            MmProbeAndLockPages(master_mdl, KernelMode, IoWriteAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(master_mdl, IoWriteAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             goto exit;
         }
 

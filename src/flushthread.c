@@ -107,16 +107,9 @@ NTSTATUS write_data_phys(_In_ PDEVICE_OBJECT device, _In_ PFILE_OBJECT fileobj, 
             goto exit;
         }
 
-        Status = STATUS_SUCCESS;
-
-        try {
-            MmProbeAndLockPages(Irp->MdlAddress, KernelMode, IoReadAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(Irp->MdlAddress, IoReadAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             IoFreeMdl(Irp->MdlAddress);
             goto exit;
         }

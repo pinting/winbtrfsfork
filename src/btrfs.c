@@ -3674,6 +3674,25 @@ PMDL alloc_mdl_patiently(_In_opt_ void* va, _In_ ULONG length) {
     return mdl;
 }
 
+// Windows can be unable to lock any more pages for a moment. This is for our own buffers, not for those of
+// programs. A commit fails without this, and the volume becomes readonly.
+NTSTATUS lock_pages_patiently(_Inout_ PMDL mdl, _In_ LOCK_OPERATION op) {
+    NTSTATUS Status;
+    unsigned int tries = 0;
+
+    do {
+        Status = STATUS_SUCCESS;
+
+        try {
+            MmProbeAndLockPages(mdl, KernelMode, op);
+        } except (EXCEPTION_EXECUTE_HANDLER) {
+            Status = GetExceptionCode();
+        }
+    } while ((Status == STATUS_WORKING_SET_QUOTA || Status == STATUS_INSUFFICIENT_RESOURCES) && wait_for_memory(tries++));
+
+    return Status;
+}
+
 NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT FileObject, _In_ uint64_t StartingOffset, _In_ ULONG Length,
                         _Out_writes_bytes_(Length) PUCHAR Buffer, _In_ bool override) {
     IO_STATUS_BLOCK IoStatus;
@@ -3720,16 +3739,9 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
             goto exit;
         }
 
-        Status = STATUS_SUCCESS;
-
-        try {
-            MmProbeAndLockPages(Irp->MdlAddress, KernelMode, IoWriteAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(Irp->MdlAddress, IoWriteAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             IoFreeMdl(Irp->MdlAddress);
             goto exit;
         }

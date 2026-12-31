@@ -1399,6 +1399,7 @@ void* alloc_item_patiently(_Inout_ PPAGED_LOOKASIDE_LIST list);
 PIRP alloc_irp_patiently(_In_ CCHAR stack_size);
 PIRP build_flush_irp_patiently(_In_ PDEVICE_OBJECT DeviceObject, _Out_ IO_STATUS_BLOCK* iosb);
 PMDL alloc_mdl_patiently(_In_opt_ void* va, _In_ ULONG length);
+NTSTATUS lock_pages_patiently(_Inout_ PMDL mdl, _In_ LOCK_OPERATION op);
 NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT FileObject, _In_ uint64_t StartingOffset, _In_ ULONG Length,
                         _Out_writes_bytes_(Length) PUCHAR Buffer, _In_ bool override);
 NTSTATUS get_device_pnp_name(_In_ PDEVICE_OBJECT DeviceObject, _Out_ PUNICODE_STRING pnp_name, _Out_ const GUID** guid);

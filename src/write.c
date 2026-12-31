@@ -1410,7 +1410,7 @@ static NTSTATUS prepare_raid0_write(_Pre_satisfies_(_Curr_->chunk_item->num_stri
 
         pfns = (PFN_NUMBER*)(master_mdl + 1);
     } else {
-        NTSTATUS Status = STATUS_SUCCESS;
+        NTSTATUS Status;
 
         master_mdl = alloc_mdl_patiently(data, length);
         if (!master_mdl) {
@@ -1418,14 +1418,9 @@ static NTSTATUS prepare_raid0_write(_Pre_satisfies_(_Curr_->chunk_item->num_stri
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        try {
-            MmProbeAndLockPages(master_mdl, KernelMode, IoReadAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(master_mdl, IoReadAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             IoFreeMdl(master_mdl);
             return Status;
         }
@@ -1544,7 +1539,7 @@ static NTSTATUS prepare_raid10_write(_Pre_satisfies_(_Curr_->chunk_item->sub_str
 
         pfns = (PFN_NUMBER*)(master_mdl + 1);
     } else {
-        NTSTATUS Status = STATUS_SUCCESS;
+        NTSTATUS Status;
 
         master_mdl = alloc_mdl_patiently(data, length);
         if (!master_mdl) {
@@ -1552,14 +1547,9 @@ static NTSTATUS prepare_raid10_write(_Pre_satisfies_(_Curr_->chunk_item->sub_str
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        try {
-            MmProbeAndLockPages(master_mdl, KernelMode, IoReadAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(master_mdl, IoReadAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             IoFreeMdl(master_mdl);
             return Status;
         }
@@ -1945,16 +1935,9 @@ static NTSTATUS prepare_raid5_write(device_extension* Vcb, chunk* c, uint64_t ad
             goto exit;
         }
 
-        Status = STATUS_SUCCESS;
-
-        try {
-            MmProbeAndLockPages(master_mdl, KernelMode, IoReadAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(master_mdl, IoReadAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             IoFreeMdl(master_mdl);
             goto exit;
         }
@@ -2368,16 +2351,9 @@ static NTSTATUS prepare_raid6_write(device_extension* Vcb, chunk* c, uint64_t ad
             goto exit;
         }
 
-        Status = STATUS_SUCCESS;
-
-        try {
-            MmProbeAndLockPages(master_mdl, KernelMode, IoReadAccess);
-        } except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-
+        Status = lock_pages_patiently(master_mdl, IoReadAccess);
         if (!NT_SUCCESS(Status)) {
-            ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+            ERR("lock_pages_patiently returned %08lx\n", Status);
             IoFreeMdl(master_mdl);
             goto exit;
         }
@@ -2672,16 +2648,9 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
                         goto prepare_failed;
                     }
 
-                    Status = STATUS_SUCCESS;
-
-                    try {
-                        MmProbeAndLockPages(stripes[i].mdl, KernelMode, IoReadAccess);
-                    } except (EXCEPTION_EXECUTE_HANDLER) {
-                        Status = GetExceptionCode();
-                    }
-
+                    Status = lock_pages_patiently(stripes[i].mdl, IoReadAccess);
                     if (!NT_SUCCESS(Status)) {
-                        ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
+                        ERR("lock_pages_patiently returned %08lx\n", Status);
                         IoFreeMdl(stripes[i].mdl);
                         stripes[i].mdl = NULL;
                         goto prepare_failed;
