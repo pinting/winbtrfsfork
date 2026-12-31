@@ -2900,7 +2900,7 @@ static NTSTATUS start_write(device_extension* Vcb, uint64_t address, void* data,
                             chunk* c, bool file_write, uint64_t irp_offset, ULONG priority) {
     NTSTATUS Status;
     bool sent = false;
-                                LIST_ENTRY* le;
+    LIST_ENTRY* le;
 
     try {
         Status = write_data(Vcb, address, data, length, wtc, Irp, c, file_write, irp_offset, priority);

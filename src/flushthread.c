@@ -8911,7 +8911,6 @@ void finish_volume(device_extension* Vcb) {
     ExReleaseResourceLite(&Vcb->tree_lock);
 }
 
-_Function_class_(KSTART_ROUTINE)
 #define COMMIT_SOON_TIME -1000000 // 100 ms
 #define COMMIT_OPEN_TIME -10000000 // 1 second
 
@@ -8936,6 +8935,7 @@ void commit_soon(device_extension* Vcb, bool closed) {
     KeSetTimer(&Vcb->flush_thread_timer, time, NULL);
 }
 
+_Function_class_(KSTART_ROUTINE)
 void __stdcall flush_thread(void* context) {
     DEVICE_OBJECT* devobj = context;
     device_extension* Vcb = devobj->DeviceExtension;
