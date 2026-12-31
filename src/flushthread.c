@@ -7833,6 +7833,10 @@ NTSTATUS write_log_superblocks(device_extension* Vcb, uint64_t log_root, uint8_t
     Vcb->log.superblock.log_root = log_root;
     Vcb->log.superblock.log_root_level = level;
 
+    // the log might have the first compressed data of the volume
+    Vcb->log.superblock.incompat_flags |= Vcb->superblock.incompat_flags &
+                                          (BTRFS_FEATURE_INCOMPAT_COMPRESS_LZO | BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD);
+
     Status = send_superblocks(Vcb, &Vcb->log.superblock, true);
     if (!NT_SUCCESS(Status))
         return Status;

@@ -2076,8 +2076,6 @@ static NTSTATUS get_replay_csums(device_extension* Vcb, replay* rp, uint64_t add
             n = min(num - first, sectors - have);
             RtlCopyMemory(csum + (have * Vcb->csum_size), ri->data + (first * Vcb->csum_size), (SIZE_T)(n * Vcb->csum_size));
             break;
-
-            le = le->Flink;
         }
 
         if (n == 0) {
