@@ -887,6 +887,10 @@ static NTSTATUS list_directory(PIRP Irp) {
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
+    // We lock files that have a reparse point after dir_children_lock (see get_reparse_tag). Deleting, renaming
+    // or linking a file does it the other way round, with fileref_lock held exclusively.
+    ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
+
     ExAcquireResourceSharedLite(&fileref->fcb->nonpaged->dir_children_lock, true);
 
     Status = next_dir_entry(fileref, &newoffset, ccb->query_dir_hash, &de, &dc);
@@ -1049,6 +1053,7 @@ static NTSTATUS list_directory(PIRP Irp) {
 
 end:
     ExReleaseResourceLite(&fileref->fcb->nonpaged->dir_children_lock);
+    ExReleaseResourceLite(&Vcb->fileref_lock);
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
