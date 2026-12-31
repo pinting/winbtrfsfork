@@ -37,6 +37,8 @@ image after the test.
 | `3f257518` | A program could crash Windows with a damaged list of its own modules or by loading a module at the wrong moment. | The driver read the program's memory without checking the addresses. | Code review |
 | `7fc1d8f9` | A damaged label or a program that gave a wrong length for a new one made the driver read past the end of the buffer. | The lengths were not checked. | Code review |
 | `ae4900d8` | A program could crash Windows by using an old handle for a snapshot, a clone or a send. | Only the device was compared, not whether the handle belongs to the same mount. | Code review |
+| `624f5729` | Reading a damaged compressed file without the cache could give the program old kernel memory. | The buffer was copied to the program although nothing had been decompressed into it. | Code review |
+| `4dbb2978` | A file cloned from a part of a longer one showed data of that one after it was extended, instead of zeroes. | The last block was shared as a whole, also what is behind the end of the file. | Code review |
 
 ## Data loss and corruption
 
@@ -164,6 +166,7 @@ image after the test.
 | `94621cd2` | A feature flag could get lost if two threads set different ones at the same moment. | The field was changed with a plain OR and no common lock. | Code review |
 | `61ca84f7` | Two programs could reserve the same subvolume for receiving. | The check and the change were two steps. | Code review |
 | `1a2db8b4` | Setting a reparse point or extended attributes through the xattr call could lose the old ones when memory was short. | They were freed before the memory for the new ones had been allocated. | Code review |
+| `d507d31f` | Data that had been cut off could come back when a file was extended, if a program asked for its extents at the same time. | The cache was flushed without locking the file. | Code review |
 
 ## Crashes and hangs
 
@@ -489,3 +492,6 @@ image after the test.
 | `2db4a757` | A balance to another RAID profile could end with "disk full" on a volume that was mostly empty. | It wanted room for a whole stripe on every disk although it needed only a part of that, and it moved the data together only once. | B58 |
 | `b1630638` | Programs that send many unbuffered requests at once were up to four times slower as soon as anybody had read the file normally, for instance a virus scanner. | Each request locked the whole file to flush the cache, even if there was nothing to flush. | CrystalDiskMark on a real SSD |
 | `704d6130` | The more pieces random writes left a file in, the slower it became to write and read. | The index for finding a piece kept the size it had when the file had only a few. | CrystalDiskMark, profile of the driver |
+| `1cdc59c5` | Small compressed files could be read wrongly on volumes whose sectors are larger than 4 KiB. | They were decompressed directly into the memory of the caller, where a page can stand for several. | Code review |
+| `fae9eaec` | If only small files were compressed with LZO or Zstd, old versions of Linux could mount a volume that they can't read. | The feature flag was only set for larger files. | Code review |
+| `a8c8710c` | The same after a crash, if the first compressed file was only in the log. | The log's superblock had the flags of the last commit. | Code review |
