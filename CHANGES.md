@@ -279,6 +279,7 @@ image after the test.
 | `fac175b3` | A balance leaked a little memory if it failed while changing the address of a tree. | Two error paths did not free the new item. | Code review |
 | `6d116e48` | A balance could change a chunk that had just been freed. | After making room it marked the new, still empty chunk without a lock, and a commit removes empty chunks. | Code review |
 | `23f7f6f1` | A short lack of memory could make the volume readonly or fail a write. | Allocations for a commit were tried again, but locking the pages of a buffer was not. | F17 |
+| `d509938d` | A short lack of memory in LUKS or a disk driver could make the volume readonly or fail a read. | It was treated like an error of the disk. | F1 and F2 on a LUKS driver with failures built in |
 
 ## Wrong results
 
