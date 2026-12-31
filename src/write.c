@@ -2759,6 +2759,9 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
 
             total_writing += IrpSp->Parameters.Write.Length;
 
+            stripe->address = IrpSp->Parameters.Write.ByteOffset.QuadPart;
+            stripe->length = IrpSp->Parameters.Write.Length;
+
             stripe->Irp->UserIosb = &stripe->iosb;
             wtc->stripes_left++;
 

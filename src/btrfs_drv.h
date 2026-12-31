@@ -1103,6 +1103,8 @@ typedef struct {
     PMDL mdl;
     device* device;
     PIRP Irp;
+    uint64_t address;
+    uint32_t length;
     IO_STATUS_BLOCK iosb;
     enum write_data_status status;
     LIST_ENTRY list_entry;
@@ -1387,6 +1389,8 @@ NTSTATUS chunk_lock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64
                           _In_ uint64_t length);
 void chunk_unlock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64_t start, _In_ uint64_t length);
 void call_device(_In_ device* dev, _In_ PIRP Irp);
+NTSTATUS repeat_if_no_memory(_In_ device* dev, _In_ PIRP Irp, _In_ UCHAR major, _In_ UCHAR flags, _In_ uint64_t address,
+                             _In_ uint32_t length, _In_ NTSTATUS Status);
 void hold_devices(_In_ device_extension* Vcb);
 void release_devices(_In_ device_extension* Vcb);
 void change_device(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _Inout_ device* dev,

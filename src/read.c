@@ -2669,6 +2669,19 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
     if (diskacc)
         fFsRtlUpdateDiskCounters(total_reading, 0);
 
+    for (i = 0; i < ci->num_stripes; i++) {
+        read_data_stripe* stripe = &context.stripes[i];
+
+        if (stripe->status == ReadDataStatus_Error) {
+            stripe->iosb.Status = repeat_if_no_memory(devices[i], stripe->Irp, IRP_MJ_READ, 0,
+                                                      stripe->stripestart + ci->stripe[i].offset,
+                                                      (uint32_t)(stripe->stripeend - stripe->stripestart), stripe->iosb.Status);
+
+            if (NT_SUCCESS(stripe->iosb.Status))
+                stripe->status = ReadDataStatus_Success;
+        }
+    }
+
     // If there's no other disk with this data, check if any of the devices returned a "user-induced" error, such
     // as when there's no medium.
 

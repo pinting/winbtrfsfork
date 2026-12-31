@@ -4004,6 +4004,64 @@ void call_device(_In_ device* dev, _In_ PIRP Irp) {
     }
 }
 
+_Function_class_(IO_COMPLETION_ROUTINE)
+static NTSTATUS __stdcall repeat_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
+    UNUSED(DeviceObject);
+    UNUSED(Irp);
+
+    KeSetEvent((PKEVENT)conptr, 0, false);
+
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+// If a request failed because a driver below us was out of memory, there's nothing wrong with the disk, so
+// send it again. Irp is the one that failed, and still has its buffer. Returns the new status, or the old one
+// if there was another reason.
+NTSTATUS repeat_if_no_memory(_In_ device* dev, _In_ PIRP Irp, _In_ UCHAR major, _In_ UCHAR flags, _In_ uint64_t address,
+                             _In_ uint32_t length, _In_ NTSTATUS Status) {
+    unsigned int tries = 0;
+
+    while (out_of_resources(Status) && wait_for_memory(tries++)) {
+        PIRP Irp2;
+        PIO_STACK_LOCATION IrpSp;
+        KEVENT Event;
+
+        Irp2 = alloc_irp_patiently(dev->devobj->StackSize);
+        if (!Irp2)
+            break;
+
+        Irp2->Flags = Irp->Flags & (IRP_BUFFERED_IO | IRP_INPUT_OPERATION);
+        Irp2->MdlAddress = Irp->MdlAddress;
+        Irp2->AssociatedIrp.SystemBuffer = Irp->Flags & IRP_BUFFERED_IO ? Irp->AssociatedIrp.SystemBuffer : NULL;
+        Irp2->UserBuffer = Irp->UserBuffer;
+
+        IrpSp = IoGetNextIrpStackLocation(Irp2);
+        IrpSp->MajorFunction = major;
+        IrpSp->Flags = flags;
+        IrpSp->FileObject = dev->fileobj;
+
+        if (major == IRP_MJ_READ) {
+            IrpSp->Parameters.Read.Length = length;
+            IrpSp->Parameters.Read.ByteOffset.QuadPart = address;
+        } else if (major == IRP_MJ_WRITE) {
+            IrpSp->Parameters.Write.Length = length;
+            IrpSp->Parameters.Write.ByteOffset.QuadPart = address;
+        }
+
+        KeInitializeEvent(&Event, NotificationEvent, false);
+        IoSetCompletionRoutine(Irp2, repeat_completion, &Event, true, true, true);
+
+        call_device(dev, Irp2);
+        KeWaitForSingleObject(&Event, Executive, KernelMode, false, NULL);
+
+        Status = Irp2->IoStatus.Status;
+
+        IoFreeIrp(Irp2);
+    }
+
+    return Status;
+}
+
 bool check_superblock_checksum(struct btrfs_super_block* sb) {
     switch (sb->csum_type) {
         case BTRFS_CSUM_TYPE_CRC32: {

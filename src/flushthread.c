@@ -1782,6 +1782,11 @@ NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
             group_status = STATUS_SUCCESS;
         }
 
+        if (stripe->status == WriteDataStatus_Error) {
+            stripe->iosb.Status = repeat_if_no_memory(stripe->device, stripe->Irp, IRP_MJ_WRITE, 0, stripe->address,
+                                                      stripe->length, stripe->iosb.Status);
+        }
+
         if (stripe->status == WriteDataStatus_Ignore) {
             if (allowed > 0 && !c->devices[i]->devobj)
                 failed++;
@@ -2616,6 +2621,15 @@ static NTSTATUS send_superblocks2(device_extension* Vcb, const struct btrfs_supe
     le = context.stripes.Flink;
     while (le != &context.stripes) {
         write_superblocks_stripe* stripe = CONTAINING_RECORD(le, write_superblocks_stripe, list_entry);
+
+        if (!NT_SUCCESS(stripe->Status)) {
+            uint64_t bytenr = ((struct btrfs_super_block*)stripe->buf)->bytenr;
+
+            stripe->Status = repeat_if_no_memory(stripe->device, stripe->Irp, IRP_MJ_WRITE,
+                                                 bytenr == superblock_addrs[0] ? SL_WRITE_THROUGH : 0, bytenr,
+                                                 (uint32_t)sector_align(sizeof(struct btrfs_super_block), Vcb->superblock.sectorsize),
+                                                 stripe->Status);
+        }
 
         if (!NT_SUCCESS(stripe->Status)) {
             ERR("device %I64x returned %08lx\n", stripe->device->devitem.devid, stripe->Status);
@@ -7582,6 +7596,8 @@ static NTSTATUS flush_disk_caches(device_extension* Vcb, bool log) {
 
     for (unsigned int i = 0; i < num; i++) {
         NTSTATUS Status2 = context.stripes[i].Irp->IoStatus.Status;
+
+        Status2 = repeat_if_no_memory(context.stripes[i].dev, context.stripes[i].Irp, IRP_MJ_FLUSH_BUFFERS, 0, 0, 0, Status2);
 
         if (!NT_SUCCESS(Status2) && Status2 != STATUS_INVALID_DEVICE_REQUEST && Status2 != STATUS_NOT_SUPPORTED &&
             !can_do_without(Vcb, context.stripes[i].dev, BTRFS_DEV_STAT_FLUSH_ERRS, log))
