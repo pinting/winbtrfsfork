@@ -161,6 +161,7 @@ image after the test.
 | `12c94f64` | If memory ran out at the wrong moment, references to an extent could be lost or space given back that had not been taken. | The entry added before the error stayed in the list. | Code review |
 | `5e9c45aa` | If the free space stored on the disk was outdated or damaged, new files could overwrite others. | It was used as it was. Now it has to fit the space that is in use, otherwise it is worked out again. | B61 |
 | `79f786c5` | Changes made with a handle from before a volume was dismounted seemed to work but were lost. A flush after the disk had been pulled out reported success. | Only opening, reading and writing checked for it. | B27 |
+| `94621cd2` | A feature flag could get lost if two threads set different ones at the same moment. | The field was changed with a plain OR and no common lock. | Code review |
 
 ## Crashes and hangs
 
@@ -478,3 +479,4 @@ image after the test.
 | `aea7b9e6` | A volume became readonly at the first change if its free space tree was damaged in a certain way. | The search began at the last range of an address and missed the ones before it. | B61 |
 | `f7fccde2` | Files compressed with LZO by other programs could be read wrongly. Tiny pieces were compressed wrongly. | One kind of back reference ended the loop. A condition was the wrong way round. | Compared with liblzo2 |
 | `6c3f31e3` | Writing a compressed file failed if there was not enough memory to compress it. | The data can be stored as it is instead. | Code review |
+| `2db4a757` | A balance to another RAID profile could end with "disk full" on a volume that was mostly empty. | It wanted room for a whole stripe on every disk although it needed only a part of that, and it moved the data together only once. | B58 |
