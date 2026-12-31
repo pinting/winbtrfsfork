@@ -6047,8 +6047,7 @@ static NTSTATUS fsctl_get_retrieval_pointers(device_extension* Vcb, PFILE_OBJECT
     return Status;
 }
 
-// Whether the function for this control code needs the handle of a file, directory or stream.
-static bool is_for_files(uint32_t type) {
+static bool is_for_oplocks(uint32_t type) {
     switch (type) {
         case FSCTL_REQUEST_OPLOCK_LEVEL_1:
         case FSCTL_REQUEST_OPLOCK_LEVEL_2:
@@ -6059,6 +6058,16 @@ static bool is_for_files(uint32_t type) {
         case FSCTL_OPLOCK_BREAK_ACK_NO_2:
         case FSCTL_REQUEST_FILTER_OPLOCK:
         case FSCTL_REQUEST_OPLOCK:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+// Whether the function for this control code needs the handle of a file, directory or stream.
+static bool is_for_files(uint32_t type) {
+    switch (type) {
         case FSCTL_GET_RETRIEVAL_POINTERS:
         case FSCTL_GET_OBJECT_ID:
         case FSCTL_CREATE_OR_GET_OBJECT_ID:
@@ -6084,7 +6093,7 @@ static bool is_for_files(uint32_t type) {
             return true;
 
         default:
-            return false;
+            return is_for_oplocks(type);
     }
 }
 
@@ -6133,6 +6142,10 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
         WARN("fsctl %x isn't for the volume\n", type);
         return STATUS_INVALID_PARAMETER;
     }
+
+    // see drv_write
+    if (is_for_files(type) && !is_for_oplocks(type) && ((device_extension*)DeviceObject->DeviceExtension)->removing)
+        return STATUS_VOLUME_DISMOUNTED;
 
     switch (type) {
         case FSCTL_REQUEST_OPLOCK_LEVEL_1:

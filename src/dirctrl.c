@@ -1200,7 +1200,7 @@ NTSTATUS __stdcall drv_directory_control(IN PDEVICE_OBJECT DeviceObject, IN PIRP
             break;
 
         case IRP_MN_QUERY_DIRECTORY:
-            Status = query_directory(Irp);
+            Status = Vcb->removing ? STATUS_VOLUME_DISMOUNTED : query_directory(Irp);
             break;
 
         default:

@@ -652,8 +652,11 @@ end:
 static NTSTATUS commit_now(device_extension* Vcb, PIRP Irp) {
     NTSTATUS Status;
 
-    if (Vcb->removing || !Vcb->need_write)
+    if (!Vcb->need_write)
         return STATUS_SUCCESS;
+
+    if (Vcb->removing) // the disk was removed before the changes could be written
+        return STATUS_VOLUME_DISMOUNTED;
 
     if (Vcb->readonly) // a commit has failed, so its changes are lost
         return STATUS_MEDIA_WRITE_PROTECTED;

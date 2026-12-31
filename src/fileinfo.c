@@ -4560,6 +4560,12 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
         goto end;
     }
 
+    // The change would be lost. See drv_write.
+    if (Vcb->removing && IrpSp->Parameters.SetFile.FileInformationClass != FilePositionInformation) {
+        Status = STATUS_VOLUME_DISMOUNTED;
+        goto end;
+    }
+
     if (Vcb->readonly && IrpSp->Parameters.SetFile.FileInformationClass != FilePositionInformation) {
         Status = STATUS_MEDIA_WRITE_PROTECTED;
         goto end;
@@ -6433,6 +6439,11 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto end;
     } else if (!Vcb || Vcb->type != VCB_TYPE_FS) {
         Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
+
+    if (Vcb->removing) {
+        Status = STATUS_VOLUME_DISMOUNTED;
         goto end;
     }
 

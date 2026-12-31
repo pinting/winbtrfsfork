@@ -901,6 +901,11 @@ NTSTATUS __stdcall drv_set_security(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
         goto end;
     }
 
+    if (Vcb->removing) {
+        Status = STATUS_VOLUME_DISMOUNTED;
+        goto end;
+    }
+
     Status = STATUS_SUCCESS;
 
     Irp->IoStatus.Information = 0;
