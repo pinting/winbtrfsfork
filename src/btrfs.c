@@ -3509,14 +3509,18 @@ bool get_file_attributes_from_xattr(_In_reads_bytes_(len) char* val, _In_ uint16
         ULONG dosnum = 0;
 
         for (i = 2; i < len; i++) {
-            dosnum *= 0x10;
+            ULONG digit;
 
             if (val[i] >= '0' && val[i] <= '9')
-                dosnum |= val[i] - '0';
+                digit = val[i] - '0';
             else if (val[i] >= 'a' && val[i] <= 'f')
-                dosnum |= val[i] + 10 - 'a';
+                digit = val[i] + 10 - 'a';
             else if (val[i] >= 'A' && val[i] <= 'F')
-                dosnum |= val[i] + 10 - 'a';
+                digit = val[i] + 10 - 'A';
+            else // Samba stores more after the number
+                break;
+
+            dosnum = (dosnum * 0x10) | digit;
         }
 
         TRACE("DOSATTRIB: %08lx\n", dosnum);
