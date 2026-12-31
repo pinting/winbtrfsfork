@@ -991,7 +991,7 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
 
                         // We have to test against our copy rather than the source, as RtlValidRelativeSecurityDescriptor
                         // will fail if the ACLs aren't 32-bit aligned.
-                        if (!RtlValidRelativeSecurityDescriptor(fcb->sd, di->data_len, 0)) {
+                        if (!RtlValidRelativeSecurityDescriptor(fcb->sd, di->data_len, OWNER_SECURITY_INFORMATION)) {
                             ExFreePool(fcb->sd);
                             fcb->sd = NULL;
                             sd_set = false;

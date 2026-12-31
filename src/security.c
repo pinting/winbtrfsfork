@@ -95,7 +95,7 @@ void add_user_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t uid) {
     while (sidstringlength > 0) {
         val = 0;
         i = 0;
-        while (sidstring[i] != '-' && i < sidstringlength) {
+        while (i < sidstringlength && sidstring[i] != '-') {
             if (sidstring[i] >= '0' && sidstring[i] <= '9') {
                 val *= 10;
                 val += sidstring[i] - '0';
@@ -539,7 +539,7 @@ NTSTATUS fcb_get_sd(fcb* fcb, struct _fcb* parent, bool look_for_xattr, PIRP Irp
 
         if (get_xattr(fcb->Vcb, fcb->subvol, fcb->inode, EA_NTACL, EA_NTACL_HASH, &xattr_sd, &xattr_len, Irp) && xattr_sd) {
             // this was read from disk, so might be invalid
-            if (RtlValidRelativeSecurityDescriptor(xattr_sd, xattr_len, 0)) {
+            if (RtlValidRelativeSecurityDescriptor(xattr_sd, xattr_len, OWNER_SECURITY_INFORMATION)) {
                 fcb->sd = (SECURITY_DESCRIPTOR*)xattr_sd;
                 return STATUS_SUCCESS;
             }
@@ -678,8 +678,12 @@ static NTSTATUS get_file_security(PFILE_OBJECT FileObject, SECURITY_DESCRIPTOR* 
 
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
 
-    // Why (void**)? Is this a bug in mingw?
-    Status = SeQuerySecurityDescriptorInfo(&flags, relsd, buflen, (void**)&fcb->sd);
+    try { // relsd is the program's own buffer
+        // Why (void**)? Is this a bug in mingw?
+        Status = SeQuerySecurityDescriptorInfo(&flags, relsd, buflen, (void**)&fcb->sd);
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = GetExceptionCode();
+    }
 
     ExReleaseResourceLite(fcb->Header.Resource);
 
