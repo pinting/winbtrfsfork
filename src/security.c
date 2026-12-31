@@ -54,8 +54,7 @@ extern LIST_ENTRY uid_map_list, gid_map_list;
 extern ERESOURCE mapping_lock;
 
 void add_user_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t uid) {
-    unsigned int i, np;
-    uint8_t numdashes;
+    unsigned int i, np, numdashes;
     uint64_t val;
     ULONG sidsize;
     sid_header* sid;
@@ -81,6 +80,11 @@ void add_user_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t uid) {
         }
     }
 
+    if (numdashes == 0 || numdashes > SID_MAX_SUB_AUTHORITIES) {
+        ERR("invalid SID\n");
+        return;
+    }
+
     sidsize = 8 + (numdashes * 4);
     sid = ExAllocatePoolWithTag(PagedPool, sidsize, ALLOC_TAG);
     if (!sid) {
@@ -89,7 +93,7 @@ void add_user_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t uid) {
     }
 
     sid->revision = 0x01;
-    sid->elements = numdashes;
+    sid->elements = (UCHAR)numdashes;
 
     np = 0;
     while (sidstringlength > 0) {
@@ -115,9 +119,12 @@ void add_user_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t uid) {
             sid->auth[3] = (uint8_t)((val & 0xff0000) >> 16);
             sid->auth[4] = (uint8_t)((val & 0xff00) >> 8);
             sid->auth[5] = val & 0xff;
-        } else {
+        } else if (np > numdashes) { // something that isn't a digit splits a number in two
+            ERR("invalid SID\n");
+            ExFreePool(sid);
+            return;
+        } else
             sid->nums[np-1] = (uint32_t)val;
-        }
 
         np++;
 
@@ -143,8 +150,7 @@ void add_user_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t uid) {
 }
 
 void add_group_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t gid) {
-    unsigned int i, np;
-    uint8_t numdashes;
+    unsigned int i, np, numdashes;
     uint64_t val;
     ULONG sidsize;
     sid_header* sid;
@@ -166,6 +172,11 @@ void add_group_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t gid) {
         }
     }
 
+    if (numdashes == 0 || numdashes > SID_MAX_SUB_AUTHORITIES) {
+        ERR("invalid SID\n");
+        return;
+    }
+
     sidsize = 8 + (numdashes * 4);
     sid = ExAllocatePoolWithTag(PagedPool, sidsize, ALLOC_TAG);
     if (!sid) {
@@ -174,7 +185,7 @@ void add_group_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t gid) {
     }
 
     sid->revision = 0x01;
-    sid->elements = numdashes;
+    sid->elements = (UCHAR)numdashes;
 
     np = 0;
     while (sidstringlength > 0) {
@@ -200,6 +211,10 @@ void add_group_mapping(WCHAR* sidstring, ULONG sidstringlength, uint32_t gid) {
             sid->auth[3] = (uint8_t)((val & 0xff0000) >> 16);
             sid->auth[4] = (uint8_t)((val & 0xff00) >> 8);
             sid->auth[5] = val & 0xff;
+        } else if (np > numdashes) { // something that isn't a digit splits a number in two
+            ERR("invalid SID\n");
+            ExFreePool(sid);
+            return;
         } else
             sid->nums[np-1] = (uint32_t)val;
 
