@@ -1269,6 +1269,9 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
     if (flags & BTRFS_BLOCK_GROUP_RAID5 || flags & BTRFS_BLOCK_GROUP_RAID6)
         Vcb->superblock.incompat_flags |= BTRFS_FEATURE_INCOMPAT_RAID56;
 
+    if (flags & BTRFS_BLOCK_GROUP_RAID1C3 || flags & BTRFS_BLOCK_GROUP_RAID1C4)
+        Vcb->superblock.incompat_flags |= BTRFS_FEATURE_INCOMPAT_RAID1C34;
+
 end:
     if (!NT_SUCCESS(Status)) {
         // Undo everything for a chunk that couldn't be created: the devices' bytes_used, which a later commit
