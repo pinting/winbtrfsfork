@@ -167,6 +167,7 @@ image after the test.
 | `61ca84f7` | Two programs could reserve the same subvolume for receiving. | The check and the change were two steps. | Code review |
 | `1a2db8b4` | Setting a reparse point or extended attributes through the xattr call could lose the old ones when memory was short. | They were freed before the memory for the new ones had been allocated. | Code review |
 | `d507d31f` | Data that had been cut off could come back when a file was extended, if a program asked for its extents at the same time. | The cache was flushed without locking the file. | Code review |
+| `89fc4718` | If shrinking a device failed because of low memory, its new size could be saved anyway, although data might still get written beyond it. | The device's item was changed before the list of free space. | Code review |
 
 ## Crashes and hangs
 
