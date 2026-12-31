@@ -1026,12 +1026,14 @@ static NTSTATUS write_metadata_items(_Requires_exclusive_lock_held_(_Curr_->tree
                                 Status = delete_tree_item(Vcb, &tp);
                                 if (!NT_SUCCESS(Status)) {
                                     ERR("delete_tree_item returned %08lx\n", Status);
+                                    ExFreePool(ri);
                                     goto end;
                                 }
 
                                 Status = insert_tree_item(Vcb, Vcb->root_root, tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, ri, sizeof(struct btrfs_root_item), NULL, NULL);
                                 if (!NT_SUCCESS(Status)) {
                                     ERR("insert_tree_item returned %08lx\n", Status);
+                                    ExFreePool(ri);
                                     goto end;
                                 }
                             }
