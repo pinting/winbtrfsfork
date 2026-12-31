@@ -3264,6 +3264,11 @@ end:
     return Status;
 }
 
+// Whether an extent is made of whole sectors, and ends before the end of its chunk.
+static bool is_valid_extent(device_extension* Vcb, chunk* c, uint64_t address, uint64_t size) {
+    return size != 0 && ((address | size) & (Vcb->superblock.sectorsize - 1)) == 0 && size <= c->offset + c->chunk_item->length - address;
+}
+
 static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* offset, bool* changed) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -3298,8 +3303,8 @@ static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* of
 
             TRACE("%I64x\n", tp.item->key.objectid);
 
-            if (size < Vcb->superblock.sectorsize) {
-                ERR("extent %I64x has size less than sector_size (%I64x < %x)\n", tp.item->key.objectid, size, Vcb->superblock.sectorsize);
+            if (!is_valid_extent(Vcb, c, tp.item->key.objectid, size)) {
+                ERR("extent %I64x has invalid size %I64x\n", tp.item->key.objectid, size);
                 return STATUS_INTERNAL_ERROR;
             }
 
@@ -3419,8 +3424,8 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
 
             is_tree = tp.item->key.type == BTRFS_METADATA_ITEM_KEY || ei->flags & BTRFS_EXTENT_FLAG_TREE_BLOCK;
 
-            if (size < Vcb->superblock.sectorsize) {
-                ERR("extent %I64x has size less than sector_size (%I64x < %x)\n", tp.item->key.objectid, size, Vcb->superblock.sectorsize);
+            if (!is_valid_extent(Vcb, c, tp.item->key.objectid, size)) {
+                ERR("extent %I64x has invalid size %I64x\n", tp.item->key.objectid, size);
                 Status = STATUS_INTERNAL_ERROR;
                 goto end;
             }
