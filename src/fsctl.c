@@ -5553,6 +5553,12 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
             goto end;
         }
 
+        // first, as when extending below
+        Status = space_list_subtract2(&dev->space, br->size, delta,
+                                      NULL, NULL);
+        if (!NT_SUCCESS(Status))
+            goto end;
+
         old_size = dev->devitem.total_bytes;
         dev->devitem.total_bytes = br->size;
 
@@ -5560,13 +5566,7 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
         if (!NT_SUCCESS(Status)) {
             ERR("update_dev_item returned %08lx\n", Status);
             dev->devitem.total_bytes = old_size;
-            goto end;
-        }
-
-        Status = space_list_subtract2(&dev->space, br->size, delta,
-                                      NULL, NULL);
-        if (!NT_SUCCESS(Status)) {
-            dev->devitem.total_bytes = old_size;
+            space_list_add2(&dev->space, br->size, delta, NULL, NULL);
             goto end;
         }
 
