@@ -226,11 +226,11 @@ NTSTATUS registry_load_volume_options(device_extension* Vcb) {
 
                 options->dir_mode = *val;
             }
-        } else if (Status != STATUS_NO_MORE_ENTRIES) {
+        } else if (Status != STATUS_NO_MORE_ENTRIES && Status != STATUS_BUFFER_OVERFLOW) {
             ERR("ZwEnumerateValueKey returned %08lx\n", Status);
             goto end2;
         }
-    } while (NT_SUCCESS(Status));
+    } while (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW); // if it doesn't fit it isn't one of ours
 
     if (!options->compress && options->compress_force)
         options->compress = true;
@@ -368,6 +368,9 @@ static NTSTATUS registry_mark_volume_unmounted_path(PUNICODE_STRING path) {
                 has_options = true;
                 break;
             }
+        } else if (Status == STATUS_BUFFER_OVERFLOW) { // a value with a longer name
+            has_options = true;
+            break;
         } else if (Status != STATUS_NO_MORE_ENTRIES) {
             ERR("ZwEnumerateValueKey returned %08lx\n", Status);
             goto end2;
@@ -729,6 +732,7 @@ static void read_group_mappings(PUNICODE_STRING regpath) {
             Status = ZwSetValueKey(h, &us2, 0, REG_DWORD, &val, sizeof(DWORD));
             if (!NT_SUCCESS(Status)) {
                 ERR("ZwSetValueKey returned %08lx\n", Status);
+                ExFreePool(us2.Buffer);
                 ZwClose(h);
                 return;
             }
