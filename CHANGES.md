@@ -157,6 +157,8 @@ image after the test.
 | `d18a062d` | Saving a file on a failing disk could replace the old version with a damaged one. | The rename went on although the new data could not be written. | F52 |
 | `d384094e` | With one disk missing and another one failing, RAID5 and RAID6 could report data as saved that could not be read any more. | The missing disks were only counted while writing. | B56 |
 | `61071806` | Zeroing or cloning part of a file opened for write-through was not on the disk yet when the call returned. | Only normal writes were flushed. | B54 |
+| `5f4b1017` | A scrub of RAID5 or RAID6 skipped parts of large files and did not repair bad sectors there. | It works in portions and left out any extent that began in the portion before. | B60 |
+| `12c94f64` | If memory ran out at the wrong moment, references to an extent could be lost or space given back that had not been taken. | The entry added before the error stayed in the list. | Code review |
 
 ## Crashes and hangs
 
@@ -267,6 +269,8 @@ image after the test.
 | `dabb332f` | A scrub of a damaged volume could crash Windows. | The sizes in the extent tree were not checked. | Code review |
 | `16a73982` | Windows could crash if a disk was pulled out right after it had been plugged in. | The thread that removes drive letters still used it. | Code review |
 | `6a83b65b` | A device with a size of 0 or an extent outside of all chunks crashed Windows. | Neither was checked. | Code review |
+| `4ddeb0a4` | A security descriptor without an owner on the disk or a program that took its buffer away could crash Windows. | Only the format was checked, and the program's buffer was written without protection. | Code review |
+| `5685fc9c` | The list of filesystems could show a device as missing that was there. Asking for a file's size could crash Windows in a rare case. | A field was not set, a pointer was not checked. | Code review |
 
 ## Wrong results
 
@@ -466,3 +470,6 @@ image after the test.
 | `27333cd4` | A device could be resized to almost nothing. A failed resize left wrong sizes behind. | The size was not checked, the steps were in the wrong order. | Code review |
 | `8b6f4320` | A volume made by Linux on fewer disks than before was "full" once its first chunks were. | The driver wanted more disks for a new chunk than Linux 5.15 and later. | B60 |
 | `2cc48e3b` | After converting to RAID1C3 or RAID1C4, old versions of Linux could mount a volume that they can't read. | The feature flag was not set. | B58 |
+| `3ebd8fd3` | Setting the size of a file could round it up to a whole sector, seen when it was done over the network. | A smaller allocation cuts the file. The size was rounded first, which NTFS does not do. | F34, F37 |
+| `af8a10c5` | A long value in the registry made the driver ignore the options of a volume. | It does not fit into the buffer, which counted as an error. | Code review |
+| `99cad48d` | A program with a small buffer got half of a reparse point as if it was all of it. | The length was not compared. | Code review |
