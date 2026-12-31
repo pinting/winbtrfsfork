@@ -890,7 +890,33 @@ static bool compare_strings(const UNICODE_STRING* us1, const UNICODE_STRING* us2
     return true;
 }
 
-#define INIT_UNICODE_STRING(var, val) UNICODE_STRING us##var; us##var.Buffer = (WCHAR*)val; us##var.Length = us##var.MaximumLength = sizeof(val) - sizeof(WCHAR);
+// Reads memory of the calling program, which might contain anything and change at any time. Raises an exception
+// if it can't.
+static void read_user_memory(void* dest, const void* src, ULONG length) {
+    ProbeForRead((void*)src, length, 1);
+    RtlCopyMemory(dest, src, length);
+}
+
+// Whether the path of a module of the calling program ends with this name. Can raise an exception.
+static bool is_module_name(const UNICODE_STRING* path, const WCHAR* name) {
+    WCHAR buf[16];
+    UNICODE_STRING us1, us2;
+
+    us1.Buffer = (WCHAR*)name;
+    us1.Length = us1.MaximumLength = (USHORT)(wcslen(name) * sizeof(WCHAR));
+
+    if (path->Length < us1.Length || us1.Length > sizeof(buf))
+        return false;
+
+    us2.Buffer = buf;
+    us2.Length = us2.MaximumLength = us1.Length;
+
+    read_user_memory(buf, &path->Buffer[(path->Length - us1.Length) / sizeof(WCHAR)], us1.Length);
+
+    return compare_strings(&us1, &us2);
+}
+
+#define MAX_MODULES 4096 // a program could make its list go round in circles
 
 // This function exists because we have to lie about our FS type in certain situations.
 // MPR!MprGetConnection queries the FS type, and compares it to a whitelist. If it doesn't match,
@@ -901,20 +927,14 @@ static bool compare_strings(const UNICODE_STRING* us1, const UNICODE_STRING* us2
 static bool lie_about_fs_type() {
     NTSTATUS Status;
     PROCESS_BASIC_INFORMATION pbi;
-    PPEB peb;
-    LIST_ENTRY* le;
     ULONG retlen;
+    bool ret = false;
 #ifdef _AMD64_
     ULONG_PTR wow64info;
 #endif
 
-    INIT_UNICODE_STRING(mpr, L"MPR.DLL");
-    INIT_UNICODE_STRING(cmd, L"CMD.EXE");
-    INIT_UNICODE_STRING(fsutil, L"FSUTIL.EXE");
-    INIT_UNICODE_STRING(storsvc, L"STORSVC.DLL");
-
     /* Not doing a Volkswagen, honest! Some IFS tests won't run if not recognized FS. */
-    INIT_UNICODE_STRING(ifstest, L"IFSTEST.EXE");
+    static const WCHAR* const names[] = { L"MPR.DLL", L"CMD.EXE", L"FSUTIL.EXE", L"STORSVC.DLL", L"IFSTEST.EXE" };
 
     if (!PsGetCurrentProcess())
         return false;
@@ -936,88 +956,59 @@ static bool lie_about_fs_type() {
     if (!pbi.PebBaseAddress)
         return false;
 
-    peb = pbi.PebBaseAddress;
+    // The list belongs to the program, which might be loading a module right now.
+    try {
+        PPEB_LDR_DATA ldr;
+        LIST_ENTRY *head, *le;
+        unsigned int num;
 
-    if (!peb->Ldr)
-        return false;
+        read_user_memory(&ldr, &pbi.PebBaseAddress->Ldr, sizeof(ldr));
 
-    le = peb->Ldr->InMemoryOrderModuleList.Flink;
-    while (le != &peb->Ldr->InMemoryOrderModuleList) {
-        LDR_DATA_TABLE_ENTRY* entry = CONTAINING_RECORD(le, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
-        bool blacklist = false;
+        if (ldr) {
+            head = &ldr->InMemoryOrderModuleList;
+            read_user_memory(&le, &head->Flink, sizeof(le));
 
-        if (entry->FullDllName.Length >= usmpr.Length) {
-            UNICODE_STRING name;
+            for (num = 0; le != head && num < MAX_MODULES && !ret; num++) {
+                LDR_DATA_TABLE_ENTRY entry;
+                bool blacklist = false;
+                unsigned int i;
 
-            name.Buffer = &entry->FullDllName.Buffer[(entry->FullDllName.Length - usmpr.Length) / sizeof(WCHAR)];
-            name.Length = name.MaximumLength = usmpr.Length;
+                read_user_memory(&entry, CONTAINING_RECORD(le, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks), sizeof(entry));
 
-            blacklist = compare_strings(&name, &usmpr);
-        }
-
-        if (!blacklist && entry->FullDllName.Length >= uscmd.Length) {
-            UNICODE_STRING name;
-
-            name.Buffer = &entry->FullDllName.Buffer[(entry->FullDllName.Length - uscmd.Length) / sizeof(WCHAR)];
-            name.Length = name.MaximumLength = uscmd.Length;
-
-            blacklist = compare_strings(&name, &uscmd);
-        }
-
-        if (!blacklist && entry->FullDllName.Length >= usfsutil.Length) {
-            UNICODE_STRING name;
-
-            name.Buffer = &entry->FullDllName.Buffer[(entry->FullDllName.Length - usfsutil.Length) / sizeof(WCHAR)];
-            name.Length = name.MaximumLength = usfsutil.Length;
-
-            blacklist = compare_strings(&name, &usfsutil);
-        }
-
-        if (!blacklist && entry->FullDllName.Length >= usstorsvc.Length) {
-            UNICODE_STRING name;
-
-            name.Buffer = &entry->FullDllName.Buffer[(entry->FullDllName.Length - usstorsvc.Length) / sizeof(WCHAR)];
-            name.Length = name.MaximumLength = usstorsvc.Length;
-
-            blacklist = compare_strings(&name, &usstorsvc);
-        }
-
-        if (!blacklist && entry->FullDllName.Length >= usifstest.Length) {
-            UNICODE_STRING name;
-
-            name.Buffer = &entry->FullDllName.Buffer[(entry->FullDllName.Length - usifstest.Length) / sizeof(WCHAR)];
-            name.Length = name.MaximumLength = usifstest.Length;
-
-            blacklist = compare_strings(&name, &usifstest);
-        }
-
-        if (blacklist) {
-            void** frames;
-            ULONG i, num_frames;
-
-            frames = ExAllocatePoolWithTag(PagedPool, 256 * sizeof(void*), ALLOC_TAG);
-            if (!frames) {
-                ERR("out of memory\n");
-                return false;
-            }
-
-            num_frames = RtlWalkFrameChain(frames, 256, 1);
-
-            for (i = 0; i < num_frames; i++) {
-                // entry->Reserved3[1] appears to be the image size
-                if (frames[i] >= entry->DllBase && (ULONG_PTR)frames[i] <= (ULONG_PTR)entry->DllBase + (ULONG_PTR)entry->Reserved3[1]) {
-                    ExFreePool(frames);
-                    return true;
+                for (i = 0; i < sizeof(names) / sizeof(names[0]) && !blacklist; i++) {
+                    blacklist = is_module_name(&entry.FullDllName, names[i]);
                 }
+
+                if (blacklist) {
+                    void** frames;
+                    ULONG num_frames, j;
+
+                    frames = ExAllocatePoolWithTag(PagedPool, 256 * sizeof(void*), ALLOC_TAG);
+                    if (!frames) {
+                        ERR("out of memory\n");
+                        break;
+                    }
+
+                    num_frames = RtlWalkFrameChain(frames, 256, 1);
+
+                    for (j = 0; j < num_frames && !ret; j++) {
+                        // entry.Reserved3[1] appears to be the image size
+                        if (frames[j] >= entry.DllBase && (ULONG_PTR)frames[j] <= (ULONG_PTR)entry.DllBase + (ULONG_PTR)entry.Reserved3[1])
+                            ret = true;
+                    }
+
+                    ExFreePool(frames);
+                }
+
+                le = entry.InMemoryOrderLinks.Flink;
             }
-
-            ExFreePool(frames);
         }
-
-        le = le->Flink;
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        TRACE("exception %08lx\n", GetExceptionCode());
+        ret = false;
     }
 
-    return false;
+    return ret;
 }
 
 // version of RtlUTF8ToUnicodeN for Vista and below
