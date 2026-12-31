@@ -853,6 +853,8 @@ static NTSTATUS vol_ioctl_passthrough(volume_device_extension* vde, PIRP Irp) {
     Irp2->MdlAddress = Irp->MdlAddress;
     Irp2->UserBuffer = Irp->UserBuffer;
     Irp2->Flags = Irp->Flags;
+    Irp2->RequestorMode = Irp->RequestorMode; // so that the disk's driver doesn't trust a program's pointers
+    Irp2->Tail.Overlay.Thread = Irp->Tail.Overlay.Thread;
 
     KeInitializeEvent(&Event, NotificationEvent, false);
 
