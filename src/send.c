@@ -1520,6 +1520,7 @@ static NTSTATUS break_cycle(send_context* context, send_dir* target) {
     while (true) {
         NTSTATUS Status;
         send_dir *sd = target, *moving = NULL;
+        unsigned int depth = 0;
         ref* r;
 
         if (context->datalen > SEND_BUFFER_LENGTH) {
@@ -1534,6 +1535,11 @@ static NTSTATUS break_cycle(send_context* context, send_dir* target) {
         }
 
         while (sd && sd != context->lastinode.sd) {
+            if (++depth > MAX_DIR_DEPTH) {
+                ERR("inode %I64x is its own parent\n", target->inode);
+                return STATUS_FILE_CORRUPT_ERROR;
+            }
+
             if (!moving && sd->parent && sd->inode != BTRFS_FIRST_FREE_OBJECTID) {
                 struct btrfs_key searchkey;
                 traverse_ptr tp;
@@ -1587,6 +1593,46 @@ static NTSTATUS break_cycle(send_context* context, send_dir* target) {
     }
 }
 
+// Frees a directory that the receiver has just deleted. If the subvolume is damaged, something might still
+// refer to it.
+static void remove_send_dir(send_context* context, send_dir* sd) {
+    LIST_ENTRY* le;
+
+    RemoveEntryList(&sd->list_entry);
+
+    le = context->dirs.Flink;
+    while (le != &context->dirs) {
+        send_dir* sd2 = CONTAINING_RECORD(le, send_dir, list_entry);
+
+        if (sd2->parent == sd)
+            sd2->parent = NULL;
+
+        le = le->Flink;
+    }
+
+    le = context->orphans.Flink;
+    while (le != &context->orphans) {
+        orphan* o = CONTAINING_RECORD(le, orphan, list_entry);
+
+        if (o->sd == sd)
+            o->sd = NULL;
+
+        le = le->Flink;
+    }
+
+    if (context->lastinode.sd == sd)
+        context->lastinode.sd = NULL;
+
+    while (!IsListEmpty(&sd->deleted_children)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&sd->deleted_children), deleted_child, list_entry));
+    }
+
+    if (sd->name)
+        ExFreePool(sd->name);
+
+    ExFreePool(sd);
+}
+
 static NTSTATUS flush_refs(send_context* context) {
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -1619,6 +1665,11 @@ static NTSTATUS flush_refs(send_context* context) {
             }
 
             context->lastinode.sd = context->lastinode.o->sd;
+        }
+
+        if (!context->lastinode.sd) { // its directory entry says that it's something else
+            ERR("inode %I64x should not be a directory\n", context->lastinode.inode);
+            return STATUS_FILE_CORRUPT_ERROR;
         }
 
         if (r && context->parent) {
@@ -3070,17 +3121,7 @@ static NTSTATUS finish_inode(send_context* context) {
 
                 send_rmdir_command(context, pr->sd->namelen, pr->sd->name);
 
-                RemoveEntryList(&pr->sd->list_entry);
-
-                if (pr->sd->name)
-                    ExFreePool(pr->sd->name);
-
-                while (!IsListEmpty(&pr->sd->deleted_children)) {
-                    deleted_child* dc = CONTAINING_RECORD(RemoveHeadList(&pr->sd->deleted_children), deleted_child, list_entry);
-                    ExFreePool(dc);
-                }
-
-                ExFreePool(pr->sd);
+                remove_send_dir(context, pr->sd);
 
                 RemoveEntryList(&pr->list_entry);
                 ExFreePool(pr);
