@@ -1612,16 +1612,9 @@ static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64
             IrpSp->FileObject = c->devices[i]->fileobj;
 
             if (c->devices[i]->devobj->Flags & DO_BUFFERED_IO) {
-                context.stripes[i].Irp->AssociatedIrp.SystemBuffer = ExAllocatePoolWithTag(NonPagedPool, context.stripes[i].length, ALLOC_TAG);
-                if (!context.stripes[i].Irp->AssociatedIrp.SystemBuffer) {
-                    ERR("out of memory\n");
-                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                    goto end;
-                }
-
-                context.stripes[i].Irp->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
-
-                context.stripes[i].Irp->UserBuffer = context.stripes[i].buf;
+                // see read_data
+                context.stripes[i].Irp->AssociatedIrp.SystemBuffer = context.stripes[i].Irp->UserBuffer = context.stripes[i].buf;
+                context.stripes[i].Irp->Flags |= IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
             } else if (c->devices[i]->devobj->Flags & DO_DIRECT_IO) {
                 context.stripes[i].Irp->MdlAddress = IoAllocateMdl(context.stripes[i].buf, context.stripes[i].length, false, false, NULL);
                 if (!context.stripes[i].Irp->MdlAddress) {
@@ -3020,7 +3013,9 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
         scrub_context_raid56_stripe* s = &context.stripes[i];
 
-        s->buf = ExAllocatePoolWithTag(PagedPool, (ULONG)(max_read * c->chunk_item->stripe_len), ALLOC_TAG);
+        // a buffered device gets this as it is, without any pages being locked
+        s->buf = ExAllocatePoolWithTag(c->devices[i]->devobj && c->devices[i]->devobj->Flags & DO_BUFFERED_IO ? NonPagedPool : PagedPool,
+                                       (ULONG)(max_read * c->chunk_item->stripe_len), ALLOC_TAG);
         s->errorarr = ExAllocatePoolWithTag(PagedPool, errorlen, ALLOC_TAG);
         s->unreadarr = ExAllocatePoolWithTag(PagedPool, errorlen, ALLOC_TAG);
         s->fixedarr = ExAllocatePoolWithTag(PagedPool, errorlen, ALLOC_TAG);
@@ -3079,16 +3074,9 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
                 IrpSp->FileObject = c->devices[i]->fileobj;
 
                 if (c->devices[i]->devobj->Flags & DO_BUFFERED_IO) {
-                    context.stripes[i].Irp->AssociatedIrp.SystemBuffer = ExAllocatePoolWithTag(NonPagedPool, (ULONG)(read_stripes * c->chunk_item->stripe_len), ALLOC_TAG);
-                    if (!context.stripes[i].Irp->AssociatedIrp.SystemBuffer) {
-                        ERR("out of memory\n");
-                        Status = STATUS_INSUFFICIENT_RESOURCES;
-                        goto end4;
-                    }
-
-                    context.stripes[i].Irp->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
-
-                    context.stripes[i].Irp->UserBuffer = context.stripes[i].buf;
+                    // see read_data
+                    context.stripes[i].Irp->AssociatedIrp.SystemBuffer = context.stripes[i].Irp->UserBuffer = context.stripes[i].buf;
+                    context.stripes[i].Irp->Flags |= IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
                 } else if (c->devices[i]->devobj->Flags & DO_DIRECT_IO) {
                     context.stripes[i].Irp->MdlAddress = IoAllocateMdl(context.stripes[i].buf, (ULONG)(read_stripes * c->chunk_item->stripe_len), false, false, NULL);
                     if (!context.stripes[i].Irp->MdlAddress) {
