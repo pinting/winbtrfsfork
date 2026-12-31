@@ -2018,7 +2018,8 @@ static NTSTATUS copy_to_user(PIRP Irp, void* user, const void* src, ULONG length
     return STATUS_SUCCESS;
 }
 
-// Flushes the file's cached data, so that the extents are up to date.
+// Flushes the file's cached data, so that the extents are up to date. Called with the file's lock held
+// exclusively, everybody else has to use flush_cached_data.
 static NTSTATUS flush_file_data(fcb* fcb) {
     IO_STATUS_BLOCK iosb;
 
@@ -2350,7 +2351,7 @@ static NTSTATUS query_ranges(PFILE_OBJECT FileObject, void* user_in, ULONG inbuf
     // Flush first, as data that's still in the cache has no extents yet, and would be missed by anybody
     // copying only these ranges.
     if (!fcb->ads && fcb->atts & FILE_ATTRIBUTE_SPARSE_FILE) {
-        Status = flush_file_data(fcb);
+        Status = flush_cached_data(fcb, 0, 0);
         if (!NT_SUCCESS(Status)) {
             ExFreePool(ranges);
             return Status;
@@ -6024,7 +6025,7 @@ static NTSTATUS fsctl_get_retrieval_pointers(device_extension* Vcb, PFILE_OBJECT
     RtlZeroMemory(out, outlen);
 
     if (!fcb->ads && fcb->type == BTRFS_FT_REG_FILE) {
-        Status = flush_file_data(fcb);
+        Status = flush_cached_data(fcb, 0, 0);
         if (!NT_SUCCESS(Status)) {
             ExFreePool(out);
             return Status;
