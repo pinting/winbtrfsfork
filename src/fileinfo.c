@@ -3834,22 +3834,27 @@ static NTSTATUS set_allocation_information(device_extension* Vcb, PIRP Irp, PFIL
 
     TRACE("setting new allocation size to %I64x bytes (currently %I64x)\n", new_allocation_size, old_allocation_size);
 
-    if (fcb->type == BTRFS_FT_SYMLINK && new_allocation_size != old_allocation_size)
+    if (fcb->type == BTRFS_FT_SYMLINK && ((uint64_t)fai->AllocationSize.QuadPart < fcb->inode_item.size || new_allocation_size > old_allocation_size))
         symlink_to_file(fcb, fileref, ccb);
 
-    if (new_allocation_size < old_allocation_size) {
-        TRACE("truncating file to %I64x bytes\n", new_allocation_size);
+    if ((uint64_t)fai->AllocationSize.QuadPart < fcb->inode_item.size) {
+        // The size isn't rounded, as with NTFS. SetEndOfFile does this after setting the size, and somebody
+        // might have written to the file in between, such as the cache of a computer in the network.
+        TRACE("truncating file to %I64x bytes\n", fai->AllocationSize.QuadPart);
 
         if (!MmCanFileBeTruncated(&fcb->nonpaged->segment_object, &fai->AllocationSize)) {
             Status = STATUS_USER_MAPPED_FILE;
             goto end;
         }
 
-        Status = truncate_file(fcb, new_allocation_size, Irp, &rollback);
+        Status = truncate_file(fcb, fai->AllocationSize.QuadPart, Irp, &rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("error - truncate_file failed\n");
             goto end;
         }
+
+        if (fcb->grown_from >= (uint64_t)fai->AllocationSize.QuadPart)
+            fcb->grown_from = UINT64_MAX;
     } else if (new_allocation_size > old_allocation_size) {
         TRACE("extending file to %I64x bytes\n", new_allocation_size);
 
