@@ -1020,14 +1020,14 @@ void raid6_recover2(uint8_t* sectors, uint16_t num_stripes, ULONG sector_size, u
         else
             RtlCopyMemory(out, sectors + (stripe * sector_size), sector_size);
 
-        do {
+        while (stripe > 0) { // with three disks there's only one stripe of data
             stripe--;
 
             galois_double(out, sector_size);
 
             if (stripe != missing)
                 do_xor(out, sectors + (stripe * sector_size), sector_size);
-        } while (stripe > 0);
+        }
 
         do_xor(out, sectors + ((num_stripes - 1) * sector_size), sector_size);
 
