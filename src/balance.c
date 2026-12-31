@@ -3413,9 +3413,17 @@ void __stdcall balance_thread(void* context) {
     LIST_ENTRY* le;
     uint64_t num_chunks[3], okay_metadata_chunks = 0, okay_data_chunks = 0, okay_system_chunks = 0;
     uint64_t old_data_flags = 0, old_metadata_flags = 0, old_system_flags = 0;
+    bool mixed = Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_MIXED_GROUPS;
     NTSTATUS Status;
 
     Vcb->balance.balance_num++;
+
+    if (mixed) { // each chunk has both data and metadata, so they can't have different options
+        if (Vcb->balance.opts[BALANCE_OPTS_DATA].flags & BTRFS_BALANCE_OPTS_ENABLED)
+            RtlCopyMemory(&Vcb->balance.opts[BALANCE_OPTS_METADATA], &Vcb->balance.opts[BALANCE_OPTS_DATA], sizeof(btrfs_balance_opts));
+        else if (Vcb->balance.opts[BALANCE_OPTS_METADATA].flags & BTRFS_BALANCE_OPTS_ENABLED)
+            RtlCopyMemory(&Vcb->balance.opts[BALANCE_OPTS_DATA], &Vcb->balance.opts[BALANCE_OPTS_METADATA], sizeof(btrfs_balance_opts));
+    }
 
     if (Vcb->balance.opts[BALANCE_OPTS_DATA].flags & BTRFS_BALANCE_OPTS_ENABLED && Vcb->balance.opts[BALANCE_OPTS_DATA].flags & BTRFS_BALANCE_OPTS_CONVERT) {
         old_data_flags = Vcb->data_flags;
@@ -3434,11 +3442,9 @@ void __stdcall balance_thread(void* context) {
         Vcb->system_flags = BTRFS_BLOCK_GROUP_SYSTEM | (Vcb->balance.opts[BALANCE_OPTS_SYSTEM].convert == BTRFS_AVAIL_ALLOC_BIT_SINGLE ? 0 : Vcb->balance.opts[BALANCE_OPTS_SYSTEM].convert);
     }
 
-    if (Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_MIXED_GROUPS) {
-        if (Vcb->balance.opts[BALANCE_OPTS_DATA].flags & BTRFS_BALANCE_OPTS_ENABLED)
-            RtlCopyMemory(&Vcb->balance.opts[BALANCE_OPTS_METADATA], &Vcb->balance.opts[BALANCE_OPTS_DATA], sizeof(btrfs_balance_opts));
-        else if (Vcb->balance.opts[BALANCE_OPTS_METADATA].flags & BTRFS_BALANCE_OPTS_ENABLED)
-            RtlCopyMemory(&Vcb->balance.opts[BALANCE_OPTS_DATA], &Vcb->balance.opts[BALANCE_OPTS_METADATA], sizeof(btrfs_balance_opts));
+    if (mixed && old_data_flags != 0) {
+        Vcb->data_flags |= BTRFS_BLOCK_GROUP_METADATA;
+        Vcb->metadata_flags = Vcb->data_flags;
     }
 
     num_chunks[0] = num_chunks[1] = num_chunks[2] = 0;
@@ -3545,12 +3551,15 @@ void __stdcall balance_thread(void* context) {
 
     ExReleaseResourceLite(&Vcb->chunk_lock);
 
+    if (mixed)
+        okay_metadata_chunks = okay_data_chunks;
+
     // If we're doing a full balance, try and allocate a new chunk now, before we mess things up
     if (okay_metadata_chunks == 0 || okay_data_chunks == 0 || okay_system_chunks == 0) {
         bool consolidated = false;
         chunk* c;
 
-        if (okay_metadata_chunks == 0) {
+        if (okay_metadata_chunks == 0 && !mixed) {
             ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
 
             Status = alloc_chunk(Vcb, Vcb->metadata_flags, &c, true);
