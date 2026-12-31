@@ -3336,6 +3336,14 @@ static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* of
                 return STATUS_INTERNAL_ERROR;
             }
 
+            // tree nodes are checked and repaired as a whole, so they have to be within one stripe
+            if ((tp.item->key.type == BTRFS_METADATA_ITEM_KEY || (tp.item->size >= sizeof(struct btrfs_extent_item) &&
+                ((struct btrfs_extent_item*)tp.item->data)->flags & BTRFS_EXTENT_FLAG_TREE_BLOCK)) &&
+                (size != Vcb->superblock.nodesize || ((tp.item->key.objectid - c->offset) % c->chunk_item->stripe_len) + size > c->chunk_item->stripe_len)) {
+                ERR("tree node %I64x (size %I64x) isn't within one stripe\n", tp.item->key.objectid, size);
+                return STATUS_INTERNAL_ERROR;
+            }
+
             if (tp.item->key.objectid + size > *offset) {
                 stripe = (start - c->offset) / full_stripe_len;
 
