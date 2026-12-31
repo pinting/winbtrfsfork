@@ -285,6 +285,7 @@ image after the test.
 | `23f7f6f1` | A short lack of memory could make the volume readonly or fail a write. | Allocations for a commit were tried again, but locking the pages of a buffer was not. | F17 |
 | `d509938d` | A short lack of memory in LUKS or a disk driver could make the volume readonly or fail a read. | It was treated like an error of the disk. | F1 and F2 on a LUKS driver with failures built in |
 | `ab63c2a6` | While a subvolume was being sent, the volume could hang for good if a file was changed or deleted. | Every close waited for the lock of the sends. Windows can close a file while another thread changes its size and holds tree_lock. Whoever waits for a send's data has the lock of the sends, and the send's thread waits for tree_lock behind the flush thread. | B46 (memory dump), B62 |
+| `eab3f926` | Listing a directory could hang for good if a junction in it was made, renamed or deleted at the same time. | The list locks the directory first and then the junction, to say where it leads. The others lock the junction first. | Code review, F39 |
 
 ## Wrong results
 
