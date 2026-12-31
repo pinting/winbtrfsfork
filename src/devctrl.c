@@ -130,6 +130,7 @@ static NTSTATUS query_filesystems(void* data, ULONG length) {
                     goto end;
                 }
 
+                bfd->missing = false;
                 namelen = mdn.NameLength;
                 itemsize += namelen;
                 length -= namelen;

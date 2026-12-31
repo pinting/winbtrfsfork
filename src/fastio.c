@@ -115,7 +115,7 @@ static BOOLEAN __stdcall fast_query_standard_info(PFILE_OBJECT FileObject, BOOLE
     fcb = FileObject->FsContext;
     ccb = FileObject->FsContext2;
 
-    if (!fcb) {
+    if (!fcb || !ccb) {
         FsRtlExitFileSystem();
         return false;
     }
@@ -130,7 +130,7 @@ static BOOLEAN __stdcall fast_query_standard_info(PFILE_OBJECT FileObject, BOOLE
     if (ads) {
         struct _fcb* fcb2;
 
-        if (!ccb || !ccb->fileref || !ccb->fileref->parent || !ccb->fileref->parent->fcb) {
+        if (!ccb->fileref || !ccb->fileref->parent || !ccb->fileref->parent->fcb) {
             ExReleaseResourceLite(fcb->Header.Resource);
             FsRtlExitFileSystem();
             return false;
