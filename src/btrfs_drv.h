@@ -653,6 +653,7 @@ typedef struct _chunk {
     LIST_ENTRY changed_extents;
     uint32_t num_changed_extents;
     LIST_ENTRY* changed_index; // by address, used once there are many of them. See add_changed_extent.
+    uint32_t changed_index_size; // a power of two
     LIST_ENTRY range_locks;
     ERESOURCE range_locks_lock;
     KEVENT range_locks_event;
@@ -978,8 +979,8 @@ typedef struct _device_extension {
     LIST_ENTRY list_entry;
     FILESYSTEM_STATISTICS stats; // counters for FSCTL_FILESYSTEM_GET_STATISTICS, only changed by interlocked operations
     LONG64 data_since_commit; // allocated since the last commit, see note_data_allocation
-    LONG64 data_to_free; // to be freed by the next commit, see note_extent_count
     LONG num_commits; // since the volume was mounted
+    LONG64 data_to_free; // to be freed by the next commit, see note_extent_count
     uint64_t data_free_at_commit; // space available for data after the last commit
     LONG unreserved_since_commit; // set if a paging write had no reservation, i.e. came from a mapped view
     LONG commit_wanted;
@@ -1995,6 +1996,7 @@ NTSTATUS find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
 NTSTATUS find_extent_shared_data_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, uint32_t* count, PIRP Irp);
 NTSTATUS insert_data_ref(device_extension* Vcb, uint64_t address, struct btrfs_extent_data_ref* edr, PIRP Irp);
 uint64_t get_extent_data_ref_hash2(uint64_t root, uint64_t objid, uint64_t offset);
+changed_extent* find_changed_extent(chunk* c, uint64_t address, uint64_t size);
 changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t size,
                                         bool no_csum);
 

@@ -2996,47 +2996,57 @@ NTSTATUS update_extent_flags(device_extension* Vcb, uint64_t address, uint64_t f
     return STATUS_SUCCESS;
 }
 
-#define CHANGED_INDEX_SIZE 4096
+#define CHANGED_INDEX_MIN 0x1000
+#define CHANGED_INDEX_MAX 0x100000
 #define CHANGED_INDEX_FROM 64
 
 static __inline LIST_ENTRY* changed_index_slot(chunk* c, uint64_t address) {
-    return &c->changed_index[(address >> 12) % CHANGED_INDEX_SIZE];
+    return &c->changed_index[(address >> 12) & (c->changed_index_size - 1)];
+}
+
+// Makes the index, or replaces it with a larger one.
+static void make_changed_index(chunk* c, uint32_t size) {
+    LIST_ENTRY *index, *le;
+    uint32_t i;
+
+    index = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY) * size, ALLOC_TAG);
+    if (!index) // works without this, only slower
+        return;
+
+    for (i = 0; i < size; i++) {
+        InitializeListHead(&index[i]);
+    }
+
+    if (c->changed_index)
+        ExFreePool(c->changed_index);
+
+    c->changed_index = index;
+    c->changed_index_size = size;
+
+    le = c->changed_extents.Flink;
+    while (le != &c->changed_extents) {
+        changed_extent* ce = CONTAINING_RECORD(le, changed_extent, list_entry);
+
+        InsertTailList(changed_index_slot(c, ce->address), &ce->index_entry);
+
+        le = le->Flink;
+    }
 }
 
 // Called with either c->changed_extents_lock or tree_lock held exclusively. Random writes can create a
 // hundred thousand of these between commits, and searching the list for each one is slow, so index them by
-// address once there are many.
+// address once there are many. The index grows along with them.
 void add_changed_extent(chunk* c, changed_extent* ce) {
-    unsigned int i;
-    LIST_ENTRY* le;
-
     InsertTailList(&c->changed_extents, &ce->list_entry);
     c->num_changed_extents++;
 
     if (c->changed_index) {
         InsertTailList(changed_index_slot(c, ce->address), &ce->index_entry);
-        return;
-    }
 
-    if (c->num_changed_extents < CHANGED_INDEX_FROM)
-        return;
-
-    c->changed_index = alloc_patiently(PagedPool, sizeof(LIST_ENTRY) * CHANGED_INDEX_SIZE);
-    if (!c->changed_index) // works without this, only slower
-        return;
-
-    for (i = 0; i < CHANGED_INDEX_SIZE; i++) {
-        InitializeListHead(&c->changed_index[i]);
-    }
-
-    le = c->changed_extents.Flink;
-    while (le != &c->changed_extents) {
-        changed_extent* ce2 = CONTAINING_RECORD(le, changed_extent, list_entry);
-
-        InsertTailList(changed_index_slot(c, ce2->address), &ce2->index_entry);
-
-        le = le->Flink;
-    }
+        if (c->num_changed_extents > c->changed_index_size && c->changed_index_size < CHANGED_INDEX_MAX)
+            make_changed_index(c, c->changed_index_size * 2);
+    } else if (c->num_changed_extents >= CHANGED_INDEX_FROM)
+        make_changed_index(c, CHANGED_INDEX_MIN);
 }
 
 // The caller either frees this or adds it to another chunk. Don't change its address before calling this.
@@ -3054,28 +3064,37 @@ void remove_changed_extent(chunk* c, changed_extent* ce) {
     }
 }
 
-changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t size,
-                                        bool no_csum) {
+// The locks are the same as for add_changed_extent.
+changed_extent* find_changed_extent(chunk* c, uint64_t address, uint64_t size) {
     LIST_ENTRY* le;
-    changed_extent* ce;
 
     if (c->changed_index) {
         LIST_ENTRY* slot = changed_index_slot(c, address);
 
         for (le = slot->Flink; le != slot; le = le->Flink) {
-            ce = CONTAINING_RECORD(le, changed_extent, index_entry);
+            changed_extent* ce = CONTAINING_RECORD(le, changed_extent, index_entry);
 
             if (ce->address == address && ce->size == size)
                 return ce;
         }
     } else {
         for (le = c->changed_extents.Flink; le != &c->changed_extents; le = le->Flink) {
-            ce = CONTAINING_RECORD(le, changed_extent, list_entry);
+            changed_extent* ce = CONTAINING_RECORD(le, changed_extent, list_entry);
 
             if (ce->address == address && ce->size == size)
                 return ce;
         }
     }
+
+    return NULL;
+}
+
+changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t size,
+                                        bool no_csum) {
+    changed_extent* ce = find_changed_extent(c, address, size);
+
+    if (ce)
+        return ce;
 
     ce = alloc_patiently(PagedPool, sizeof(changed_extent));
     if (!ce) {

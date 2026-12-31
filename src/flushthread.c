@@ -1240,21 +1240,8 @@ static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
                             changed_extent* ce = NULL;
                             chunk* c = get_chunk_from_address(Vcb, ed->disk_bytenr);
 
-                            if (c) {
-                                LIST_ENTRY* le2;
-
-                                le2 = c->changed_extents.Flink;
-                                while (le2 != &c->changed_extents) {
-                                    changed_extent* ce2 = CONTAINING_RECORD(le2, changed_extent, list_entry);
-
-                                    if (ce2->address == ed->disk_bytenr) {
-                                        ce = ce2;
-                                        break;
-                                    }
-
-                                    le2 = le2->Flink;
-                                }
-                            }
+                            if (c)
+                                ce = find_changed_extent(c, ed->disk_bytenr, ed->disk_num_bytes);
 
                             edr.root = t->root->id;
                             edr.objectid = td->key.objectid;
@@ -1512,21 +1499,8 @@ static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
                             changed_extent* ce = NULL;
                             chunk* c = get_chunk_from_address(Vcb, ed->disk_bytenr);
 
-                            if (c) {
-                                LIST_ENTRY* le2;
-
-                                le2 = c->changed_extents.Flink;
-                                while (le2 != &c->changed_extents) {
-                                    changed_extent* ce2 = CONTAINING_RECORD(le2, changed_extent, list_entry);
-
-                                    if (ce2->address == ed->disk_bytenr) {
-                                        ce = ce2;
-                                        break;
-                                    }
-
-                                    le2 = le2->Flink;
-                                }
-                            }
+                            if (c)
+                                ce = find_changed_extent(c, ed->disk_bytenr, ed->disk_num_bytes);
 
                             if (t->header.owner == t->root->id) {
                                 if (ce) {
