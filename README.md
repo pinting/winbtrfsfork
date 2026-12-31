@@ -106,6 +106,11 @@ which holds the tests and the other drivers:
 
 **NTFS vs. LUKS + ext4 vs. LUKS + btrfs on Samsung SSD 970 EVO Plus 1TB NVMe**
 
+Measured with volume-drivers [`da69f2a`](https://github.com/pinting/volume-drivers/commit/da69f2a): WinLUKS
+[`6a5f1a7`](https://github.com/pinting/winluks/commit/6a5f1a7), WinExt4
+[`eecbfb0`](https://github.com/pinting/winext4/commit/eecbfb0) and WinBtrfsFork
+[`7a1cae49`](https://github.com/pinting/winbtrfsfork/commit/7a1cae49).
+
 ![NTFS vs. LUKS + ext4 vs. LUKS + btrfs](screenshot.png)
 
 ## Building
