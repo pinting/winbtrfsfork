@@ -966,6 +966,7 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
     unsigned int num_parts = (unsigned int)(sector_align(end_data - start_data, COMPRESSED_EXTENT_SIZE) / COMPRESSED_EXTENT_SIZE);
     comp_part* parts;
     unsigned int buflen = 0, off;
+    bool failed = false;
     uint8_t* buf = NULL;
     void* csum = NULL;
     chunk* c;
@@ -1000,30 +1001,19 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
         }
     }
 
-    Status = STATUS_SUCCESS;
-
     for (int i = num_parts - 1; i >= 0; i--) {
         calc_thread_main(fcb->Vcb, parts[i].cj);
 
         KeWaitForSingleObject(&parts[i].cj->event, Executive, KernelMode, false, NULL);
 
-        if (!NT_SUCCESS(parts[i].cj->Status))
-            Status = parts[i].cj->Status;
-    }
-
-    if (!NT_SUCCESS(Status)) {
-        ERR("calc job returned %08lx\n", Status);
-
-        for (unsigned int i = 0; i < num_parts; i++) {
-            ExFreePool(parts[i].cj);
+        if (!NT_SUCCESS(parts[i].cj->Status)) {
+            WARN("calc job returned %08lx, not compressing\n", parts[i].cj->Status);
+            failed = true;
         }
-
-        ExFreePool(parts);
-        return Status;
     }
 
     for (unsigned int i = 0; i < num_parts; i++) {
-        if (parts[i].cj->space_left >= fcb->Vcb->superblock.sectorsize) {
+        if (NT_SUCCESS(parts[i].cj->Status) && parts[i].cj->space_left >= fcb->Vcb->superblock.sectorsize) {
             parts[i].compression_type = type;
             parts[i].outlen = parts[i].inlen - parts[i].cj->space_left;
 
@@ -1052,7 +1042,7 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
     // compression was requested through the btrfs.compression property, as the beginning of e.g. a disk image
     // doesn't tell us much about the rest.
 
-    if (start_data == 0 && parts[0].compression_type == BTRFS_COMPRESS_NONE && !fcb->Vcb->options.compress_force &&
+    if (start_data == 0 && parts[0].compression_type == BTRFS_COMPRESS_NONE && !failed && !fcb->Vcb->options.compress_force &&
         fcb->prop_compression == PropCompression_None) {
         TRACE("adding nocompress flag to subvol %I64x, inode %I64x\n", fcb->subvol->id, fcb->inode);
 
