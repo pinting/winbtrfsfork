@@ -1359,12 +1359,6 @@ static NTSTATUS prepare_raid0_write(_Pre_satisfies_(_Curr_->chunk_item->num_stri
     PMDL master_mdl;
     PFN_NUMBER* pfns;
 
-    stripeoff = alloc_patiently(PagedPool, sizeof(uint64_t) * c->chunk_item->num_stripes);
-    if (!stripeoff) {
-        ERR("out of memory\n");
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
     get_raid0_offset(address - c->offset, c->chunk_item->stripe_len, c->chunk_item->num_stripes, &startoff, &startoffstripe);
     get_raid0_offset(address + length - c->offset - 1, c->chunk_item->stripe_len, c->chunk_item->num_stripes, &endoff, &endoffstripe);
 
@@ -1438,10 +1432,15 @@ static NTSTATUS prepare_raid0_write(_Pre_satisfies_(_Curr_->chunk_item->num_stri
             stripes[i].mdl = alloc_mdl_patiently(NULL, (ULONG)(stripes[i].end - stripes[i].start));
             if (!stripes[i].mdl) {
                 ERR("IoAllocateMdl failed\n");
-                ExFreePool(stripeoff);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
+    }
+
+    stripeoff = alloc_patiently(PagedPool, sizeof(uint64_t) * c->chunk_item->num_stripes);
+    if (!stripeoff) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     pos = 0;
@@ -1935,7 +1934,7 @@ static NTSTATUS prepare_raid5_write(device_extension* Vcb, chunk* c, uint64_t ad
         if (!NT_SUCCESS(Status)) {
             ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
             IoFreeMdl(master_mdl);
-            return Status;
+            goto exit;
         }
 
         wtc->mdl = master_mdl;

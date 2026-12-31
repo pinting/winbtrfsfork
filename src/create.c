@@ -1281,6 +1281,8 @@ static NTSTATUS open_fcb_stream(_Requires_lock_held_(_Curr_->tree_lock) _Require
     fcb->ads = true;
     fcb->adshash = crc32;
     fcb->adsxattr = xattr;
+    fcb->adsdata.Buffer = (char*)xattrdata; // freed by reap_fcb
+    fcb->adsdata.Length = fcb->adsdata.MaximumLength = xattrlen;
 
     // find XATTR_ITEM overhead and hence calculate maximum length
 
@@ -1310,9 +1312,6 @@ static NTSTATUS open_fcb_stream(_Requires_lock_held_(_Curr_->tree_lock) _Require
     overhead = tp.item->size - xattrlen;
 
     fcb->adsmaxlen = Vcb->superblock.nodesize - sizeof(struct btrfs_header) - sizeof(struct btrfs_item) - overhead;
-
-    fcb->adsdata.Buffer = (char*)xattrdata;
-    fcb->adsdata.Length = fcb->adsdata.MaximumLength = xattrlen;
 
     fcb->Header.IsFastIoPossible = fast_io_possible(fcb);
     fcb->Header.AllocationSize.QuadPart = xattrlen;

@@ -1554,8 +1554,7 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
             ExDeleteResourceLite(&r->nonpaged->load_tree_lock);
 
             ExFreePool(r->nonpaged);
-            ExFreePool(r);
-            ExFreePool(ri);
+            ExFreePool(r); // ri still belongs to the deleted item
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 

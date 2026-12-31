@@ -1754,6 +1754,12 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                         if (!inserted)
                             InsertTailList(listhead, &bi2->list_entry);
 
+                        ExFreePool(bi->data);
+                        bi->data = NULL;
+
+                        if (newtd) // not used by the caller either
+                            ExFreeToPagedLookasideList(&Vcb->tree_data_lookaside, newtd);
+
                         *ignore = true;
                         return STATUS_SUCCESS;
                     } else {

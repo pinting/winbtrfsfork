@@ -3188,7 +3188,7 @@ static void trim_unalloc_space(_Requires_lock_held_(_Curr_->tree_lock) device_ex
                 lastoff = tp.item->key.offset + de->length;
             } else {
                 ERR("(%I64x,%x,%I64x) was %u bytes, expected %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_dev_extent));
-                return;
+                goto end;
             }
         }
 

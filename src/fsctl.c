@@ -1072,6 +1072,10 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
 
     mark_fcb_dirty(rootfcb);
 
+    Status = add_dir_hash(rootfcb);
+    if (!NT_SUCCESS(Status))
+        goto end;
+
     Status = add_dir_child(fileref->fcb, r->id, true, &utf8, &nameus, BTRFS_FT_DIR,
                            &dc, NULL);
     if (!NT_SUCCESS(Status)) {
@@ -1085,10 +1089,6 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
 
     fr->dc = dc;
     dc->fileref = fr;
-
-    Status = add_dir_hash(fr->fcb);
-    if (!NT_SUCCESS(Status))
-        goto end;
 
     ExAcquireResourceExclusiveLite(&fileref->fcb->nonpaged->dir_children_lock, true);
     InsertTailList(&fileref->children, &fr->list_entry);

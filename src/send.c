@@ -2817,7 +2817,7 @@ static NTSTATUS flush_extents(send_context* context) {
                         ExFreePool(buf);
                         ExFreePool(se);
                         if (se2) ExFreePool(se2);
-                        return STATUS_INSUFFICIENT_RESOURCES;
+                        return Status;
                     }
                 }
 
@@ -3364,6 +3364,11 @@ static NTSTATUS send_xattr(send_context* context, traverse_ptr* tp, traverse_ptr
 
             if (len < sizeof(struct btrfs_dir_item) || len < sizeof(struct btrfs_dir_item) + di->data_len + di->name_len) {
                 ERR("(%I64x,%x,%I64x) was truncated\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset);
+
+                while (!IsListEmpty(&xattrs)) {
+                    ExFreePool(CONTAINING_RECORD(RemoveHeadList(&xattrs), xattr_cmp, list_entry));
+                }
+
                 return STATUS_INTERNAL_ERROR;
             }
 
@@ -3401,6 +3406,11 @@ static NTSTATUS send_xattr(send_context* context, traverse_ptr* tp, traverse_ptr
 
             if (len < sizeof(struct btrfs_dir_item) || len < sizeof(struct btrfs_dir_item) + di->data_len + di->name_len) {
                 ERR("(%I64x,%x,%I64x) was truncated\n", tp2->item->key.objectid, tp2->item->key.type, tp2->item->key.offset);
+
+                while (!IsListEmpty(&xattrs)) {
+                    ExFreePool(CONTAINING_RECORD(RemoveHeadList(&xattrs), xattr_cmp, list_entry));
+                }
+
                 return STATUS_INTERNAL_ERROR;
             }
 

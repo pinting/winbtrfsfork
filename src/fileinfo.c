@@ -576,6 +576,7 @@ static NTSTATUS duplicate_fcb(fcb* oldfcb, fcb** pfcb) {
                 ext2->csum = ExAllocatePoolWithTag(PagedPool, len, ALLOC_TAG);
                 if (!ext2->csum) {
                     ERR("out of memory\n");
+                    ExFreePool(ext2);
                     free_fcb(fcb);
                     return STATUS_INSUFFICIENT_RESOURCES;
                 }
@@ -729,6 +730,7 @@ static NTSTATUS add_children_to_move_list(device_extension* Vcb, move_entry* me,
         me2 = ExAllocatePoolWithTag(PagedPool, sizeof(move_entry), ALLOC_TAG);
         if (!me2) {
             ERR("out of memory\n");
+            free_fileref(fr);
             ExReleaseResourceLite(&me->fileref->fcb->nonpaged->dir_children_lock);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -941,8 +943,10 @@ static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb
     fcb->prop_compression_changed = fcb->prop_compression != PropCompression_None;
 
     Status = add_dir_hash(fcb);
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
+        reap_fcb(fcb);
         return Status;
+    }
 
     acquire_fcb_lock_exclusive(Vcb);
     add_fcb_to_subvol(fcb);
@@ -2487,7 +2491,10 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
             ExFreePool(utf16.Buffer);
             ExFreePool(utf16uc.Buffer);
             ExFreePool(adsxattr.Buffer);
-            ExFreePool(adsdata.Buffer);
+
+            if (adsdata.Buffer)
+                ExFreePool(adsdata.Buffer);
+
             ExFreePool(dc);
 
             reap_fileref(Vcb, dummyfileref);

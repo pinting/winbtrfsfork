@@ -872,9 +872,14 @@ static NTSTATUS list_directory(PIRP Irp) {
         if (ccb->query_string.Buffer)
             RtlFreeUnicodeString(&ccb->query_string);
 
-        if (has_wildcard)
-            RtlUpcaseUnicodeString(&ccb->query_string, IrpSp->Parameters.QueryDirectory.FileName, true);
-        else {
+        if (has_wildcard) {
+            Status = RtlUpcaseUnicodeString(&ccb->query_string, IrpSp->Parameters.QueryDirectory.FileName, true);
+            if (!NT_SUCCESS(Status)) {
+                ERR("RtlUpcaseUnicodeString returned %08lx\n", Status);
+                ccb->query_string.Buffer = NULL;
+                return Status;
+            }
+        } else {
             ccb->query_string.Buffer = ExAllocatePoolWithTag(PagedPool, IrpSp->Parameters.QueryDirectory.FileName->Length, ALLOC_TAG);
             if (!ccb->query_string.Buffer) {
                 ERR("out of memory\n");
@@ -1147,6 +1152,8 @@ static NTSTATUS notify_change_directory(device_extension* Vcb, PIRP Irp) {
             Status = fileref_get_filename(fileref, &ccb->filename, NULL, &reqlen);
             if (!NT_SUCCESS(Status)) {
                 ERR("fileref_get_filename returned %08lx\n", Status);
+                ExFreePool(ccb->filename.Buffer);
+                RtlInitUnicodeString(&ccb->filename, NULL);
                 goto end;
             }
         } else {
