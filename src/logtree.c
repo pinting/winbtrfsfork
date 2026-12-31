@@ -894,8 +894,12 @@ static NTSTATUS place_log_block(device_extension* Vcb, log_block* b) {
         if (find_metadata_address_in_chunk(Vcb, c, &address)) {
             Status = note_log_space(Vcb, address);
 
-            if (NT_SUCCESS(Status))
+            if (NT_SUCCESS(Status)) {
                 Status = space_list_subtract(c, address, Vcb->superblock.nodesize, NULL);
+
+                if (!NT_SUCCESS(Status)) // end_log would give back what we never had
+                    ExFreePool(CONTAINING_RECORD(RemoveTailList(&Vcb->log.space), log_space, list_entry));
+            }
 
             release_chunk_lock(c, Vcb);
 

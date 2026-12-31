@@ -3254,6 +3254,9 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
         if (rollback)
             ExFreePool(ri);
 
+        if (old_count > 0) // without a new count, the commit would drop these references
+            ExFreePool(CONTAINING_RECORD(RemoveTailList(&ce->old_refs), changed_extent_ref, list_entry));
+
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto end;
     }
