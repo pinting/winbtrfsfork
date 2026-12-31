@@ -1586,7 +1586,7 @@ static NTSTATUS delete_fst_entries(device_extension* Vcb, chunk* c, PIRP Irp) {
 
     searchkey.objectid = c->offset;
     searchkey.type = BTRFS_FREE_SPACE_EXTENT_KEY;
-    searchkey.offset = 0xffffffffffffffff;
+    searchkey.offset = 0; // a damaged tree can have more than one range at the same address
 
     Status = find_item(Vcb, Vcb->space_root, &tp, &searchkey, false, Irp);
     if (Status == STATUS_NOT_FOUND)
@@ -1884,7 +1884,7 @@ static NTSTATUS update_chunk_cache_tree(device_extension* Vcb, chunk* c, PIRP Ir
 
     searchkey.objectid = c->offset;
     searchkey.type = BTRFS_FREE_SPACE_EXTENT_KEY;
-    searchkey.offset = 0xffffffffffffffff;
+    searchkey.offset = 0; // a damaged tree can have more than one range at the same address
 
     Status = find_item(Vcb, Vcb->space_root, &tp, &searchkey, false, Irp);
     if (Status == STATUS_NOT_FOUND)
@@ -1895,7 +1895,8 @@ static NTSTATUS update_chunk_cache_tree(device_extension* Vcb, chunk* c, PIRP Ir
         return Status;
     }
 
-    // A new chunk has no items yet, so find_item returned the last one of the previous chunk.
+    // Unless there's a range at the start of the chunk, find_item returned the item before. This is the last one of the
+    // previous chunk if the chunk is new.
     while (tp.item->key.objectid < c->offset) {
         traverse_ptr next_tp;
 
