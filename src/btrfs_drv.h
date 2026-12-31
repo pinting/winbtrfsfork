@@ -230,6 +230,7 @@ typedef struct {
 typedef struct {
     uint32_t num;
     uint8_t shift;
+    uint32_t steps; // number of extents that searches have gone through
     extent* ext[1]; // one per 2^shift bytes of the file: an extent beginning there or earlier, or NULL
 } extent_index;
 

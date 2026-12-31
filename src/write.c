@@ -3157,7 +3157,8 @@ void free_write_data_stripes(write_data_context* wtc) {
 
 #define EXTENT_WALK_LONG 64
 #define EXTENT_INDEX_MIN 1024
-#define EXTENT_INDEX_MAX 65536
+#define EXTENT_INDEX_MAX 0x100000
+#define EXTENT_INDEX_STEPS 16
 
 // Has to be called before extents are removed from the list and freed. Nobody else may be using the list.
 void drop_extent_index(fcb* fcb) {
@@ -3173,7 +3174,8 @@ static uint32_t extent_index_slot(extent_index* idx, uint64_t offset) {
     return slot < idx->num ? (uint32_t)slot : idx->num - 1;
 }
 
-static void make_extent_index(fcb* fcb) {
+// If old isn't NULL it gets replaced, and nobody else may be using it, i.e. fcb has to be locked exclusively.
+static void make_extent_index(fcb* fcb, extent_index* old) {
     extent_index* idx;
     LIST_ENTRY* le;
     uint64_t end = fcb->inode_item.size, n = 0;
@@ -3202,8 +3204,12 @@ static void make_extent_index(fcb* fcb) {
     size = offsetof(extent_index, ext) + (num * sizeof(extent*));
 
     idx = alloc_patiently(PagedPool, size);
-    if (!idx) // works without the index, only slower
+    if (!idx) { // works without the index, only slower
+        if (old)
+            old->steps = 0;
+
         return;
+    }
 
     RtlZeroMemory(idx, size);
     idx->num = num;
@@ -3217,8 +3223,10 @@ static void make_extent_index(fcb* fcb) {
     }
 
     // readers only hold the lock shared, so two of them might get here at once
-    if (InterlockedCompareExchangePointer((void**)&fcb->extent_index, idx, NULL))
+    if (InterlockedCompareExchangePointer((void**)&fcb->extent_index, idx, old) != old)
         ExFreePool(idx);
+    else if (old)
+        ExFreePool(old);
 }
 
 // Returns where to start looking for extents at or after offset, which is the last extent beginning at or
@@ -3228,6 +3236,9 @@ static void make_extent_index(fcb* fcb) {
 // and write is slow. The index is only a hint, and improves as the list is searched. Extents inserted since
 // it was built aren't in it, but everything that is in it is still in the list, as drop_extent_index gets
 // called before anything is freed.
+//
+// Random writes can turn a file of a few extents into one of hundreds of thousands, so the index has to grow with it.
+// We make a new one once the searches have gone through as many extents as making it takes.
 LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) {
     extent_index* idx = fcb->extent_index;
     LIST_ENTRY *le = fcb->extents.Flink, *found = le;
@@ -3272,7 +3283,7 @@ LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) {
 
     if (!idx) {
         if (steps > EXTENT_WALK_LONG)
-            make_extent_index(fcb);
+            make_extent_index(fcb, NULL);
     } else if (found != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(found, extent, list_entry);
         uint32_t slot = extent_index_slot(idx, offset);
@@ -3281,6 +3292,11 @@ LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) {
         // have to go through empty slots.
         if (!idx->ext[slot] && !ext->ignore && ext->offset <= offset)
             idx->ext[slot] = ext;
+
+        idx->steps += steps; // it doesn't matter if other threads do this at the same time
+
+        if (idx->steps / EXTENT_INDEX_STEPS > idx->num && ExIsResourceAcquiredExclusiveLite(fcb->Header.Resource))
+            make_extent_index(fcb, idx);
     }
 
     return found;
