@@ -2401,7 +2401,11 @@ static NTSTATUS get_object_id(PFILE_OBJECT FileObject, FILE_OBJECTID_BUFFER* buf
 }
 
 // Flushes the cached data of all files, and returns the first error.
-NTSTATUS flush_fcb_caches(device_extension* Vcb) {
+//
+// If the disk doesn't accept anything any more, the pages stay dirty and this fails every time. The volume
+// then could never be locked, formatted or removed. So with tell_once, a file's error is only returned the
+// first time, unless somebody has written to the file since.
+NTSTATUS flush_fcb_caches(device_extension* Vcb, bool tell_once) {
     NTSTATUS Status = STATUS_SUCCESS;
     LIST_ENTRY* le;
 
@@ -2415,9 +2419,13 @@ NTSTATUS flush_fcb_caches(device_extension* Vcb) {
             if (!NT_SUCCESS(Status2)) {
                 ERR("inode %I64x: flush_cached_data returned %08lx\n", fcb->inode, Status2);
 
-                if (NT_SUCCESS(Status))
+                if (NT_SUCCESS(Status) && !(tell_once && fcb->loss_told))
                     Status = Status2;
-            }
+
+                if (tell_once)
+                    fcb->loss_told = true;
+            } else
+                fcb->loss_told = false;
         }
 
         le = le->Flink;
@@ -2579,6 +2587,25 @@ void purge_fcb_caches(device_extension* Vcb) {
         ExFreePool(fcbs);
 }
 
+// Writes everything to the disk before the volume is locked, or before its disk is removed. This also fails if
+// any data couldn't be written. The programs have already been told that it was, and Windows drops it after the
+// first attempt. So this is the last chance to tell somebody, for instance whoever wants to remove the disk. They
+// can then try again. Called with tree_lock held exclusively.
+NTSTATUS write_before_removal(device_extension* Vcb, PIRP Irp) {
+    NTSTATUS Status, flush_status;
+
+    flush_status = flush_fcb_caches(Vcb, true);
+
+    if (Vcb->need_write && !Vcb->readonly)
+        Status = do_write(Vcb, Irp);
+    else
+        Status = STATUS_SUCCESS;
+
+    free_trees(Vcb);
+
+    return NT_SUCCESS(Status) ? flush_status : Status;
+}
+
 static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status;
@@ -2636,17 +2663,10 @@ static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
         Vcb->lock_paused_balance = true;
     }
 
-    flush_fcb_caches(Vcb);
-
-    if (Vcb->need_write && !Vcb->readonly)
-        Status = do_write(Vcb, Irp);
-    else
-        Status = STATUS_SUCCESS;
-
-    free_trees(Vcb);
+    Status = write_before_removal(Vcb, Irp);
 
     if (!NT_SUCCESS(Status)) {
-        ERR("do_write returned %08lx\n", Status);
+        ERR("write_before_removal returned %08lx\n", Status);
         do_unlock_volume(Vcb);
     }
 
@@ -2767,7 +2787,7 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
 
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-        flush_fcb_caches(Vcb);
+        flush_fcb_caches(Vcb, false);
 
         if (Vcb->need_write && !Vcb->readonly)
             Status = do_write(Vcb, Irp);
@@ -2784,7 +2804,7 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
             goto end;
         }
 
-        flush_fcb_caches(Vcb);
+        flush_fcb_caches(Vcb, false);
 
         leave_volume_device(Vcb);
         ExReleaseResourceLite(&Vcb->tree_lock);
@@ -3025,7 +3045,7 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
     // If the volume is already being removed, it has either been flushed by a dismount or lost its disk. So
     // there's nothing to write, and maybe nowhere to write it to, for instance at shutdown.
     if (!Vcb->locked && !Vcb->removing) {
-        flush_fcb_caches(Vcb);
+        flush_fcb_caches(Vcb, false);
 
         if (Vcb->need_write && !Vcb->readonly) {
             Status = do_write(Vcb, Irp);

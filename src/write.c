@@ -5710,6 +5710,7 @@ void note_write_time(fcb* fcb, ccb* ccb) {
     }
 
     fcb->inode_item_changed = true;
+    fcb->loss_told = false;
 }
 
 #define WRITE_AT_ONCE 0x100000 // 1 MB

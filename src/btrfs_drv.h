@@ -325,6 +325,7 @@ typedef struct _fcb {
     uint64_t stale_from; // from here on the cache might have old data from before the file was truncated, or UINT64_MAX
     PKTHREAD flushing_thread; // for flush_cached_data
     ULONG failed_flushes; // number of places in a row that flushing_thread couldn't write
+    bool loss_told; // see flush_fcb_caches
     uint64_t failed_at; // the last of them
     uint64_t grown_from; // where the file ended before SetEndOfFile extended it, or UINT64_MAX. See alloc_grown_part.
     struct {
@@ -1787,7 +1788,8 @@ void flush_subvol_fcbs(root* subvol);
 bool fcb_is_inline(fcb* fcb);
 void stop_balance_and_scrub(device_extension* Vcb);
 NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp);
-NTSTATUS flush_fcb_caches(device_extension* Vcb);
+NTSTATUS flush_fcb_caches(device_extension* Vcb, bool tell_once);
+NTSTATUS write_before_removal(device_extension* Vcb, PIRP Irp);
 void write_unwritten(device_extension* Vcb);
 void purge_fcb_caches(device_extension* Vcb);
 void volume_lost(device_extension* Vcb);

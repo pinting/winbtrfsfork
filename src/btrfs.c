@@ -740,7 +740,7 @@ NTSTATUS commit_for_flush(device_extension* Vcb, fcb* fcb, flush_scope scope, PI
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
     if (scope == Flush_Volume && !Vcb->removing && !Vcb->readonly)
-        flush_status = flush_fcb_caches(Vcb);
+        flush_status = flush_fcb_caches(Vcb, false);
 
     Status = commit_now(Vcb, Irp);
 

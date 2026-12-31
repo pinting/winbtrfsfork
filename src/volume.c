@@ -1092,14 +1092,8 @@ static NTSTATUS query_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fil
 
             if (Vcb->removing) // Dismounted in the meantime, and possibly mounted again. The user can retry the removal.
                 Status = STATUS_DEVICE_BUSY;
-            else {
-                flush_fcb_caches(Vcb);
-
-                if (Vcb->need_write && !Vcb->readonly)
-                    Status = do_write(Vcb, NULL);
-
-                free_trees(Vcb);
-            }
+            else
+                Status = write_before_removal(Vcb, NULL);
 
             if (NT_SUCCESS(Status))
                 set_child_fileobj(Vcb, vc, NULL);

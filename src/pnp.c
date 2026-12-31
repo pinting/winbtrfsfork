@@ -104,15 +104,10 @@ static NTSTATUS query_remove_direct_mount(device_extension* Vcb, PIRP Irp) {
     if (NT_SUCCESS(Status)) {
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-        flush_fcb_caches(Vcb);
+        Status = write_before_removal(Vcb, Irp);
 
-        if (Vcb->need_write && !Vcb->readonly) {
-            Status = do_write(Vcb, Irp);
-            if (!NT_SUCCESS(Status))
-                ERR("do_write returned %08lx\n", Status);
-        }
-
-        free_trees(Vcb);
+        if (!NT_SUCCESS(Status))
+            ERR("write_before_removal returned %08lx\n", Status);
 
         ExReleaseResourceLite(&Vcb->tree_lock);
     }
