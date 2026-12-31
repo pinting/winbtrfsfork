@@ -5196,10 +5196,10 @@ static NTSTATUS reserve_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, P
     if (!(fcb->subvol->root_item.flags & BTRFS_ROOT_SUBVOL_RDONLY))
         return STATUS_INVALID_PARAMETER;
 
-    if (fcb->subvol->reserved)
+    // two programs could try this at the same time
+    if (InterlockedCompareExchangePointer((void**)&fcb->subvol->reserved, PsGetCurrentProcess(), NULL))
         return STATUS_INVALID_PARAMETER;
 
-    fcb->subvol->reserved = PsGetCurrentProcess();
     ccb->reserving = true;
 
     return STATUS_SUCCESS;
