@@ -6099,6 +6099,15 @@ static bool may_dismount(PFILE_OBJECT FileObject) {
            (ccb->access & (FILE_READ_DATA | FILE_WRITE_DATA) || ccb->may_access_device || ccb->manage_volume_privilege);
 }
 
+// If the handle is a write-through one, the change to the file has to be on disk when the call returns. Must not
+// be called with any locks held.
+static NTSTATUS commit_if_write_through(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP Irp) {
+    if (!(FileObject->Flags & FO_WRITE_THROUGH))
+        return STATUS_SUCCESS;
+
+    return commit_for_flush(Vcb, FileObject->FsContext, Flush_File, Irp);
+}
+
 NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
     PIRP Irp = *Pirp;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -6308,6 +6317,9 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
         case FSCTL_SET_ZERO_DATA:
             Status = set_zero_data(DeviceObject->DeviceExtension, IrpSp->FileObject, Irp->AssociatedIrp.SystemBuffer,
                                    IrpSp->Parameters.FileSystemControl.InputBufferLength, Irp);
+
+            if (NT_SUCCESS(Status))
+                Status = commit_if_write_through(DeviceObject->DeviceExtension, IrpSp->FileObject, Irp);
             break;
 
         case FSCTL_QUERY_ALLOCATED_RANGES:
@@ -6593,6 +6605,9 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
         case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
             Status = duplicate_extents(DeviceObject->DeviceExtension, IrpSp->FileObject, Irp->AssociatedIrp.SystemBuffer,
                                        IrpSp->Parameters.FileSystemControl.InputBufferLength, Irp);
+
+            if (NT_SUCCESS(Status))
+                Status = commit_if_write_through(DeviceObject->DeviceExtension, IrpSp->FileObject, Irp);
             break;
 
         case FSCTL_BTRFS_GET_FILE_IDS:
