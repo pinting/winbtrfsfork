@@ -159,6 +159,7 @@ image after the test.
 | `61071806` | Zeroing or cloning part of a file opened for write-through was not on the disk yet when the call returned. | Only normal writes were flushed. | B54 |
 | `5f4b1017` | A scrub of RAID5 or RAID6 skipped parts of large files and did not repair bad sectors there. | It works in portions and left out any extent that began in the portion before. | B60 |
 | `12c94f64` | If memory ran out at the wrong moment, references to an extent could be lost or space given back that had not been taken. | The entry added before the error stayed in the list. | Code review |
+| `5e9c45aa` | If the free space stored on the disk was outdated or damaged, new files could overwrite others. | It was used as it was. Now it has to fit the space that is in use, otherwise it is worked out again. | B61 |
 
 ## Crashes and hangs
 
@@ -473,3 +474,6 @@ image after the test.
 | `3ebd8fd3` | Setting the size of a file could round it up to a whole sector, seen when it was done over the network. | A smaller allocation cuts the file. The size was rounded first, which NTFS does not do. | F34, F37 |
 | `af8a10c5` | A long value in the registry made the driver ignore the options of a volume. | It does not fit into the buffer, which counted as an error. | Code review |
 | `99cad48d` | A program with a small buffer got half of a reparse point as if it was all of it. | The length was not compared. | Code review |
+| `aea7b9e6` | A volume became readonly at the first change if its free space tree was damaged in a certain way. | The search began at the last range of an address and missed the ones before it. | B61 |
+| `f7fccde2` | Files compressed with LZO by other programs could be read wrongly. Tiny pieces were compressed wrongly. | One kind of back reference ended the loop. A condition was the wrong way round. | Compared with liblzo2 |
+| `6c3f31e3` | Writing a compressed file failed if there was not enough memory to compress it. | The data can be stored as it is instead. | Code review |
