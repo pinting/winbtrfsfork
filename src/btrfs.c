@@ -1871,10 +1871,11 @@ typedef struct {
 _Function_class_(IO_WORKITEM_ROUTINE)
 static void __stdcall notification_work_item(PDEVICE_OBJECT DeviceObject, PVOID con) {
     notification_fcb* nf = con;
+    device_extension* Vcb = nf->fileref->fcb->Vcb;
 
     UNUSED(DeviceObject);
 
-    ExAcquireResourceSharedLite(&nf->fileref->fcb->Vcb->tree_lock, TRUE); // protect us from fileref being reaped
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, TRUE); // protect us from fileref being reaped
 
     if (nf->merged) // any change after this needs a new work item
         nf->filter_match = InterlockedExchange(&nf->fileref->changes_to_tell, 0);
@@ -1883,11 +1884,13 @@ static void __stdcall notification_work_item(PDEVICE_OBJECT DeviceObject, PVOID 
 
     free_fileref(nf->fileref);
 
-    ExReleaseResourceLite(&nf->fileref->fcb->Vcb->tree_lock);
+    ExReleaseResourceLite(&Vcb->tree_lock);
 
     IoFreeWorkItem(nf->work_item);
 
     ExFreePool(nf);
+
+    release_volume(Vcb); // this might free it
 }
 
 void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In_ ULONG action, _In_opt_ PUNICODE_STRING stream) {
@@ -1929,6 +1932,13 @@ void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In
     work_item = IoAllocateWorkItem(master_devobj);
     if (!work_item) {
         ERR("out of memory\n");
+        ExFreePool(nf);
+        goto fail;
+    }
+
+    // by the time the work item runs, the volume might have been dismounted and its last file closed
+    if (!hold_volume(fileref->fcb->Vcb)) {
+        IoFreeWorkItem(work_item);
         ExFreePool(nf);
         goto fail;
     }
