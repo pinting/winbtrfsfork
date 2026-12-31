@@ -994,6 +994,12 @@ typedef struct _device_extension {
     FAST_MUTEX log_requests_lock;
 } device_extension;
 
+// Several threads can do this at the same time, so |= could lose a flag. The field isn't aligned to 8 bytes, but
+// all flags we set are in its lower half.
+static __inline void set_incompat_flag(device_extension* Vcb, ULONG flag) {
+    InterlockedOr((LONG*)&Vcb->superblock.incompat_flags, (LONG)flag);
+}
+
 // Marks a node to be written by the next commit. Called with tree_lock held exclusively.
 static __inline void set_tree_dirty(tree* t) {
     if (!t->write) {

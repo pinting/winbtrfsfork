@@ -1280,10 +1280,10 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
     Status = STATUS_SUCCESS;
 
     if (flags & BTRFS_BLOCK_GROUP_RAID5 || flags & BTRFS_BLOCK_GROUP_RAID6)
-        Vcb->superblock.incompat_flags |= BTRFS_FEATURE_INCOMPAT_RAID56;
+        set_incompat_flag(Vcb, BTRFS_FEATURE_INCOMPAT_RAID56);
 
     if (flags & BTRFS_BLOCK_GROUP_RAID1C3 || flags & BTRFS_BLOCK_GROUP_RAID1C4)
-        Vcb->superblock.incompat_flags |= BTRFS_FEATURE_INCOMPAT_RAID1C34;
+        set_incompat_flag(Vcb, BTRFS_FEATURE_INCOMPAT_RAID1C34);
 
 end:
     if (!NT_SUCCESS(Status)) {
