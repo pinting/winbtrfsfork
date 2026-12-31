@@ -7273,6 +7273,31 @@ void init_side_writes(device_extension* Vcb) {
     KeInitializeEvent(&Vcb->side_write_done, NotificationEvent, false);
 }
 
+// Whether some of this data is still being written.
+bool is_side_write(device_extension* Vcb, uint64_t address, uint64_t length) {
+    LIST_ENTRY* le;
+    KIRQL irql;
+    bool found = false;
+
+    if (IsListEmpty(&Vcb->side_writes))
+        return false;
+
+    KeAcquireSpinLock(&Vcb->side_writes_lock, &irql);
+
+    le = Vcb->side_writes.Flink;
+    while (le != &Vcb->side_writes && !found) {
+        side_write* sw = CONTAINING_RECORD(le, side_write, list_entry);
+
+        found = sw->address < address + length && address < sw->address + sw->length;
+
+        le = le->Flink;
+    }
+
+    KeReleaseSpinLock(&Vcb->side_writes_lock, irql);
+
+    return found;
+}
+
 // Waits until none of this data is still being written.
 void wait_for_side_writes(device_extension* Vcb, uint64_t address, uint64_t length) {
     while (!IsListEmpty(&Vcb->side_writes)) {

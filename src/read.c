@@ -3633,6 +3633,24 @@ exit:
     return Status;
 }
 
+// Task Manager's numbers for the program that sent the request.
+static void tell_disk_counters(PIRP Irp, ULONG bytes_read) {
+    PETHREAD thread = NULL;
+
+    if (!diskacc)
+        return;
+
+    if (Irp->Tail.Overlay.Thread && !IoIsSystemThread(Irp->Tail.Overlay.Thread))
+        thread = Irp->Tail.Overlay.Thread;
+    else if (!IoIsSystemThread(PsGetCurrentThread()))
+        thread = PsGetCurrentThread();
+    else if (IoIsSystemThread(PsGetCurrentThread()) && IoGetTopLevelIrp() == Irp)
+        thread = PsGetCurrentThread();
+
+    if (thread)
+        fPsUpdateDiskCounters(PsGetThreadProcess(thread), bytes_read, 0, 1, 0, 0);
+}
+
 NTSTATUS do_read(PIRP Irp, bool wait, ULONG* bytes_read) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT FileObject = IrpSp->FileObject;
@@ -3792,22 +3810,226 @@ NTSTATUS do_read(PIRP Irp, bool wait, ULONG* bytes_read) {
         if (NT_SUCCESS(Status))
             count_disk_io(fcb->Vcb, false, *bytes_read);
 
-        if (diskacc && Status != STATUS_PENDING) {
-            PETHREAD thread = NULL;
-
-            if (Irp->Tail.Overlay.Thread && !IoIsSystemThread(Irp->Tail.Overlay.Thread))
-                thread = Irp->Tail.Overlay.Thread;
-            else if (!IoIsSystemThread(PsGetCurrentThread()))
-                thread = PsGetCurrentThread();
-            else if (IoIsSystemThread(PsGetCurrentThread()) && IoGetTopLevelIrp() == Irp)
-                thread = PsGetCurrentThread();
-
-            if (thread)
-                fPsUpdateDiskCounters(PsGetThreadProcess(thread), *bytes_read, 0, 1, 0, 0);
-        }
+        if (Status != STATUS_PENDING)
+            tell_disk_counters(Irp, *bytes_read);
 
         return Status;
     }
+}
+
+// Small non-cached reads that the caller doesn't wait for. A worker thread takes longer than a fast disk to read 4 KB,
+// so we do without one. The disk reads straight into the program's buffer, and the request is completed once the
+// checksums have been verified, which takes a microsecond.
+//
+// Only the simple case is handled here. For anything else, including data that couldn't be read or has the wrong
+// checksum, a worker thread does the whole request the normal way, which can use other copies and do repairs.
+//
+// The file's lock is held until the data is there, by the direct_read rather than by the caller's thread.
+//
+// Sending a request to a disk takes a few microseconds. If a program sends many at once, a single processor would do
+// all of this work. So if there are others in progress the worker threads do it, but without waiting for the disk.
+
+#define MAX_DIRECT_SECTORS 8 // do_calc_job doesn't wait for other threads up to here
+
+typedef struct {
+    device_extension* Vcb;
+    ERESOURCE* lock; // of the file. The fcb itself is pageable, so the completion routine can't use it.
+    PIRP Irp;
+    PIRP Irp2;
+    uint8_t* data;
+    ULONG length;
+    bool checked;
+    WORK_QUEUE_ITEM item;
+    uint8_t csum[MAX_DIRECT_SECTORS * MAX_HASH_SIZE];
+} direct_read;
+
+#define direct_read_owner(dr) ((ULONG_PTR)(dr) | 3) // the lowest bits tell it from a thread
+
+_Function_class_(WORKER_THREAD_ROUTINE)
+static void __stdcall direct_read_failed(void* context) {
+    direct_read* dr = context;
+
+    FsRtlEnterFileSystem();
+    do_read_job(dr->Irp);
+    FsRtlExitFileSystem();
+
+    ExFreePool(dr);
+}
+
+_Function_class_(IO_COMPLETION_ROUTINE)
+static NTSTATUS __stdcall direct_read_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp2, PVOID conptr) {
+    direct_read* dr = conptr;
+    device_extension* Vcb = dr->Vcb;
+    PIRP Irp = dr->Irp;
+    ULONG length = dr->length;
+    bool good;
+
+    UNUSED(DeviceObject);
+
+    good = NT_SUCCESS(Irp2->IoStatus.Status) && Irp2->IoStatus.Information == length &&
+           (!dr->checked || NT_SUCCESS(check_csum(Vcb, dr->data, length >> Vcb->sector_shift, dr->csum)));
+
+    Irp2->MdlAddress = NULL; // belongs to the program's request
+    IoFreeIrp(Irp2);
+
+    InterlockedDecrement(&Vcb->direct_reads);
+    release_devices(Vcb);
+    ExReleaseResourceForThreadLite(dr->lock, direct_read_owner(dr));
+
+    if (!good) {
+        ExInitializeWorkItem(&dr->item, direct_read_failed, dr);
+        ExQueueWorkItem(&dr->item, DelayedWorkQueue);
+        return STATUS_MORE_PROCESSING_REQUIRED;
+    }
+
+    ExFreePool(dr);
+
+    Irp->IoStatus.Information = length;
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+
+    IoCompleteRequest(Irp, IO_DISK_INCREMENT); // the volume can go away after this
+
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+// Returns the extent that has all of this range, if it can be read as it is on the disk.
+static extent* find_plain_extent(fcb* fcb, uint64_t start, ULONG length) {
+    LIST_ENTRY* le = first_extent_for(fcb, start);
+
+    while (le != &fcb->extents) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+        const struct btrfs_file_extent_item* ed = &ext->extent_data;
+        uint64_t end = ext->offset + (ed->type == BTRFS_FILE_EXTENT_INLINE ? ed->ram_bytes : ed->num_bytes);
+
+        if (ext->offset > start)
+            break;
+
+        if (!ext->ignore && end > start) {
+            if (end < start + length || ed->type != BTRFS_FILE_EXTENT_REG || ed->compression != BTRFS_COMPRESS_NONE ||
+                ed->encryption != 0 || ed->other_encoding != 0 || ed->disk_bytenr == 0)
+                return NULL;
+
+            return ext;
+        }
+
+        le = le->Flink;
+    }
+
+    return NULL;
+}
+
+// Returns false if nothing has changed, and the request has to be done by a worker thread. Otherwise the request is
+// pending, and might already have been completed.
+bool start_direct_read(device_extension* Vcb, PIRP Irp) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    fcb* fcb = IrpSp->FileObject->FsContext;
+    uint64_t start = IrpSp->Parameters.Read.ByteOffset.QuadPart, address, offset;
+    ULONG length = IrpSp->Parameters.Read.Length;
+    direct_read* dr;
+    extent* ext;
+    chunk* c;
+    device* dev;
+    uint8_t* data;
+    int stripe;
+
+    if (!(Irp->Flags & IRP_NOCACHE) || Irp->Flags & IRP_PAGING_IO || IrpSp->MinorFunction & IRP_MN_MDL || !Irp->MdlAddress ||
+        !(Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL)) || length == 0 ||
+        length >> Vcb->sector_shift > MAX_DIRECT_SECTORS || (start | length) & (Vcb->superblock.sectorsize - 1) ||
+        IrpSp->Parameters.Read.ByteOffset.QuadPart < 0 || !Vcb->log_to_phys_loaded || !fcb->subvol || fcb->ads ||
+        fcb->type != BTRFS_FT_REG_FILE || fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ||
+        ExIsResourceAcquiredSharedLite(fcb->Header.Resource) || !FsRtlCheckLockForReadAccess(&fcb->lock, Irp))
+        return false;
+
+    data = map_user_buffer(Irp, NormalPagePriority);
+    if (!data)
+        return false;
+
+    dr = ExAllocatePoolWithTag(NonPagedPool, sizeof(direct_read), ALLOC_TAG);
+    if (!dr)
+        return false;
+
+    if (!ExAcquireResourceSharedLite(fcb->Header.Resource, false))
+        goto fail;
+
+    if (fcb->subvol->dropped || start + length > min(fcb->inode_item.size, (uint64_t)fcb->Header.ValidDataLength.QuadPart))
+        goto fail2;
+
+    ext = find_plain_extent(fcb, start, length);
+    if (!ext)
+        goto fail2;
+
+    offset = start - ext->offset;
+    address = ext->extent_data.disk_bytenr + ext->extent_data.offset + offset;
+
+    if (address & (Vcb->superblock.sectorsize - 1) || is_side_write(Vcb, address, length))
+        goto fail2;
+
+    c = get_chunk_from_address(Vcb, address);
+    if (!c)
+        goto fail2;
+
+    hold_devices(Vcb);
+
+    stripe = choose_stripe(c, ext->csum);
+    if (stripe < 0)
+        goto fail3;
+
+    dev = c->devices[stripe];
+
+    if (!(dev->devobj->Flags & DO_DIRECT_IO))
+        goto fail3;
+
+    dr->Irp2 = IoAllocateIrp(dev->devobj->StackSize, false);
+    if (!dr->Irp2)
+        goto fail3;
+
+    dr->Vcb = Vcb;
+    dr->lock = fcb->Header.Resource;
+    dr->Irp = Irp;
+    dr->data = data;
+    dr->length = length;
+    dr->checked = ext->csum;
+
+    if (dr->checked) {
+        RtlCopyMemory(dr->csum, (uint8_t*)ext->csum + ((offset >> Vcb->sector_shift) * Vcb->csum_size),
+                      (length >> Vcb->sector_shift) * Vcb->csum_size);
+    }
+
+    IrpSp = IoGetNextIrpStackLocation(dr->Irp2);
+    IrpSp->MajorFunction = IRP_MJ_READ;
+    IrpSp->MinorFunction = IRP_MN_NORMAL;
+    IrpSp->FileObject = dev->fileobj;
+    IrpSp->Parameters.Read.Length = length;
+    IrpSp->Parameters.Read.ByteOffset.QuadPart = address - c->offset + c->chunk_item->stripe[stripe].offset;
+
+    dr->Irp2->MdlAddress = Irp->MdlAddress;
+
+    IoSetCompletionRoutine(dr->Irp2, direct_read_completion, dr, true, true, true);
+
+    count_disk_io(Vcb, false, length);
+    tell_disk_counters(Irp, length);
+
+    if (diskacc)
+        fFsRtlUpdateDiskCounters(length, 0);
+
+    IoMarkIrpPending(Irp);
+    ExSetResourceOwnerPointer(fcb->Header.Resource, (void*)direct_read_owner(dr));
+    InterlockedIncrement(&Vcb->direct_reads);
+
+    call_device(dev, dr->Irp2); // the file and the volume can go away after this
+
+    return true;
+
+fail3:
+    release_devices(Vcb);
+
+fail2:
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+fail:
+    ExFreePool(dr);
+
+    return false;
 }
 
 _Dispatch_type_(IRP_MJ_READ)
@@ -3908,6 +4130,11 @@ NTSTATUS __stdcall drv_read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             ERR("flush_for_direct_io returned %08lx\n", Status);
             goto exit;
         }
+    }
+
+    if (!wait && Vcb->direct_reads == 0 && start_direct_read(Vcb, Irp)) {
+        Status = STATUS_PENDING;
+        goto exit2;
     }
 
     if (!ExIsResourceAcquiredSharedLite(fcb->Header.Resource)) {

@@ -23,7 +23,7 @@ typedef struct {
     WORK_QUEUE_ITEM item;
 } job_info;
 
-static void do_read_job(PIRP Irp) {
+void do_read_job(PIRP Irp) {
     NTSTATUS Status;
     ULONG bytes_read;
     bool top_level = is_top_level(Irp);
@@ -90,7 +90,8 @@ static void __stdcall do_job(void* context) {
     PIO_STACK_LOCATION IrpSp = ji->Irp ? IoGetCurrentIrpStackLocation(ji->Irp) : NULL;
 
     if (IrpSp->MajorFunction == IRP_MJ_READ) {
-        do_read_job(ji->Irp);
+        if (!start_direct_read(ji->Vcb, ji->Irp))
+            do_read_job(ji->Irp);
     } else if (IrpSp->MajorFunction == IRP_MJ_WRITE) {
         do_write_job(ji->Vcb, ji->Irp);
     }

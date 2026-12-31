@@ -897,6 +897,7 @@ typedef struct _device_extension {
     SLIST_HEADER copy_buffers; // see copy_changing_data
     EX_RUNDOWN_REF devices_used; // see hold_devices
     KEVENT devices_settled;
+    LONG direct_reads; // number in progress, see start_direct_read
     LIST_ENTRY side_writes; // see start_side_write
     KSPIN_LOCK side_writes_lock;
     KEVENT side_write_done;
@@ -1640,6 +1641,7 @@ extern CACHE_MANAGER_CALLBACKS cache_callbacks;
 NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_write) __attribute__((nonnull(1,2)));
 void init_side_writes(device_extension* Vcb);
 void wait_for_side_writes(device_extension* Vcb, uint64_t address, uint64_t length);
+bool is_side_write(device_extension* Vcb, uint64_t address, uint64_t length);
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2,4,5,11)));
 void note_write_time(fcb* fcb, ccb* ccb) __attribute__((nonnull(1)));
@@ -1995,6 +1997,8 @@ changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t siz
                                         bool no_csum);
 
 // in worker-thread.c
+void do_read_job(PIRP Irp);
+bool start_direct_read(device_extension* Vcb, PIRP Irp);
 NTSTATUS post_request(device_extension* Vcb, PIRP Irp);
 
 // in registry.c
