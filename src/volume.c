@@ -1291,13 +1291,38 @@ typedef struct {
     uint8_t uuid[BTRFS_UUID_SIZE];
 } drive_letter_removal;
 
+// Acquires child_lock, unless the last disk has been pulled out in the meantime and the PDO is gone.
+static bool lock_listed_pdo(pdo_device_extension* pdode) {
+    LIST_ENTRY* le;
+    bool found = false;
+
+    ExAcquireResourceSharedLite(&pdo_list_lock, true);
+
+    le = pdo_list.Flink;
+    while (le != &pdo_list) {
+        if (CONTAINING_RECORD(le, pdo_device_extension, list_entry) == pdode) {
+            ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+            found = true;
+            break;
+        }
+
+        le = le->Flink;
+    }
+
+    ExReleaseResourceLite(&pdo_list_lock);
+
+    return found;
+}
+
 static void drive_letter_callback2(pdo_device_extension* pdode, PDEVICE_OBJECT mountmgr) {
     LIST_ENTRY* le;
     LIST_ENTRY dlrlist;
+    bool locked;
 
     InitializeListHead(&dlrlist);
 
-    ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+    if (!lock_listed_pdo(pdode))
+        return;
 
     le = pdode->children.Flink;
 
@@ -1366,29 +1391,32 @@ static void drive_letter_callback2(pdo_device_extension* pdode, PDEVICE_OBJECT m
 
     // set vc->had_drive_letter
 
-    ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+    locked = lock_listed_pdo(pdode);
 
     while (!IsListEmpty(&dlrlist)) {
         drive_letter_removal* dlr = CONTAINING_RECORD(RemoveHeadList(&dlrlist), drive_letter_removal, list_entry);
 
-        le = pdode->children.Flink;
+        if (locked) {
+            le = pdode->children.Flink;
 
-        while (le != &pdode->children) {
-            volume_child* vc = CONTAINING_RECORD(le, volume_child, list_entry);
+            while (le != &pdode->children) {
+                volume_child* vc = CONTAINING_RECORD(le, volume_child, list_entry);
 
-            if (RtlCompareMemory(&vc->uuid, &dlr->uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
-                vc->had_drive_letter = NT_SUCCESS(dlr->Status);
-                break;
+                if (RtlCompareMemory(&vc->uuid, &dlr->uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
+                    vc->had_drive_letter = NT_SUCCESS(dlr->Status);
+                    break;
+                }
+
+                le = le->Flink;
             }
-
-            le = le->Flink;
         }
 
         ExFreePool(dlr->name.Buffer);
         ExFreePool(dlr);
     }
 
-    ExReleaseResourceLite(&pdode->child_lock);
+    if (locked)
+        ExReleaseResourceLite(&pdode->child_lock);
 }
 
 _Function_class_(IO_WORKITEM_ROUTINE)
