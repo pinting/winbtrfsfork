@@ -33,6 +33,10 @@ image after the test.
 | `7a5ff3ea` | A program could empty a file (CREATE_ALWAYS with GENERIC_READ) that another had open without sharing it for writing. | Only the access that was asked for was checked against the others' sharing. | F15 (create_share_test), F37 |
 | `f90f3997` | A crafted volume with the old free space cache could have kernel memory read and changed beyond the end of a buffer. | How many entries and bitmaps the cache has was taken from the disk and not compared with the size of the file. | Code review |
 | `5b86fcfc` | On volumes without skinny metadata (an older format), a few bytes of the kernel's stack could be written to the disk. | The first key of an empty tree wasn't initialised. | Code review |
+| `563372a5` | With debug messages turned on, a file name with percent signs in it could crash Windows. | The finished message was used as a format string. | Code review |
+| `3f257518` | A program could crash Windows with a damaged list of its own modules or by loading a module at the wrong moment. | The driver read the program's memory without checking the addresses. | Code review |
+| `7fc1d8f9` | A damaged label or a program that gave a wrong length for a new one made the driver read past the end of the buffer. | The lengths were not checked. | Code review |
+| `ae4900d8` | A program could crash Windows by using an old handle for a snapshot, a clone or a send. | Only the device was compared, not whether the handle belongs to the same mount. | Code review |
 
 ## Data loss and corruption
 
@@ -146,6 +150,13 @@ image after the test.
 | `b30e0808` | A power cut while the superblock was written could leave a volume that didn't mount. | Only the first superblock was read. Now a torn one is replaced by its copy. On disks with small sectors the copies are written before it. | F5, B40 |
 | `6f72e4db`, `155ef309` | A file couldn't be read any more ("wrong checksum") if a program had changed its buffer while it was written. | The checksum was calculated before the data went to the disk, from memory that the program could change. Such data is copied first. | B41 |
 | `2319babd` | A direct read could blame the disk for a wrong checksum if the program changed its buffer meanwhile. | The checksum was calculated in the program's memory. The read is repeated into the driver's own before that. | Code review |
+| `48a6811e` | After sleep, a volume could be lost although its disk was fine or kept although it was another disk. | A failed allocation counted as a missing disk, removable disks asked to be verified first and the UUID was not compared. | Code review |
+| `c8a7aec2` | "Safely Remove Hardware" said that everything was fine even if the disk had not accepted the last data. | The errors of the last writes were ignored. | F52 |
+| `bbb1d9bd` | A program that made hundreds of files whose names have the same hash could make the volume readonly. | These names share an item, which can't get larger than a tree block. | B59 |
+| `2199ae03` | A snapshot could have old data in some files without anybody noticing. | The errors of the writes before it were ignored. | B54 |
+| `d18a062d` | Saving a file on a failing disk could replace the old version with a damaged one. | The rename went on although the new data could not be written. | F52 |
+| `d384094e` | With one disk missing and another one failing, RAID5 and RAID6 could report data as saved that could not be read any more. | The missing disks were only counted while writing. | B56 |
+| `61071806` | Zeroing or cloning part of a file opened for write-through was not on the disk yet when the call returned. | Only normal writes were flushed. | B54 |
 
 ## Crashes and hangs
 
@@ -245,6 +256,17 @@ image after the test.
 | `7f562f14` | The volume could hang after a commit that had run out of memory. | The lock of the chunks stayed taken when the free space lists couldn't be merged. | Code review |
 | `852487f2` | A TRIM could stop Windows (bugcheck 0xA or 0xD1) with drivers that read its ranges at DISPATCH_LEVEL. | The ranges were in paged memory. | Code review |
 | `310adf76` | A program that opened a file could be neither killed nor get out of the open while somebody held an oplock on the file and didn't answer. | The wait couldn't be interrupted, and the kernel APC that cancels was kept off. | F37 |
+| `dd6b08bf` | Memory was lost, freed twice or used after an error, mostly if Windows had run out of memory. | Error paths that hardly ever run. | Code review |
+| `c88e0055` | Windows could crash if a disk was removed right after a file on it had changed. | The work item for the change notification used the volume after it had been freed. | Code review |
+| `9b1ec37e` | A file that could not be deleted stayed locked and could not be opened again. | The rest of the cleanup was skipped after the error. | Code review |
+| `bfc64886` | Taking the medium out of a drive could crash Windows or leave a lock held. An error of one disk was also forgotten if the next one was fine. | The device was still used after it had been removed. | Code review |
+| `1ff20434` | Creating a file with a name of almost 64 KiB overflowed a length. | There was no check. | F54 |
+| `01f3c550` | Opening the parent of the root directory by its ID crashed Windows. | The root has no parent. | Code review |
+| `8623ce8e` | Reading a RAID6 on three disks with one of them missing crashed Windows. | A loop expected at least two data stripes. | B60 |
+| `3f2cb652` | A scrub of a disk that uses buffered I/O freed memory that was still needed. | Windows does not copy the data for requests made this way. | Code review |
+| `dabb332f` | A scrub of a damaged volume could crash Windows. | The sizes in the extent tree were not checked. | Code review |
+| `16a73982` | Windows could crash if a disk was pulled out right after it had been plugged in. | The thread that removes drive letters still used it. | Code review |
+| `6a83b65b` | A device with a size of 0 or an extent outside of all chunks crashed Windows. | Neither was checked. | Code review |
 
 ## Wrong results
 
@@ -434,3 +456,13 @@ image after the test.
 | `f424da52` | `mkbtrfs` could format the wrong disk. If the disk was replaced while the question was on the screen, the other one was formatted. | It opened the device again by its name after the answer, and a new disk can get the same number. The device stays open now from the check to the end. | B53 |
 | `0192112e` | `mkbtrfs` formatted a disk that had been partitioned while the question was on the screen. A label with control characters could also hide what it was asking about. | It only checked who uses the device before asking. | B53 |
 | `5000644f` | A power cut during `mkbtrfs` could leave a volume whose trees had never been written. | It didn't flush the disk's cache, so the disk could write the superblocks first. | B55 |
+| `5feabcee` | Converting a volume with mixed block groups to another profile failed or left chunks of the wrong type. | The options for data and metadata were only made equal after the new flags had been worked out from them. | B58 |
+| `3cd1cec1` | Files written by newer versions of Samba got wrong attributes. | The number was read past its end, uppercase digits were converted wrongly too. | Code review |
+| `670290df` | Programs with a small buffer could miss files with long names or got entries at unaligned addresses. | A name that did not fit was skipped, the alignment was worked out from the end of the buffer. | F37 |
+| `e5d568fd` | Some requests could still change files after the volume or subvolume had become readonly. | Only opening a file checked for it. | Code review |
+| `00e756e5` | A file that was overwritten could keep attributes on disk that it no longer had. | The attributes given by the program were compared with the default, not the resulting ones. | Code review |
+| `1b16e9d8` | Renaming a file to another one of its own hard links failed. | NTFS allows this, as nothing gets lost. | F37 |
+| `605371db` | A hard link given only by its name was created in the root directory. | It has to be in the directory of the file. | F53 |
+| `27333cd4` | A device could be resized to almost nothing. A failed resize left wrong sizes behind. | The size was not checked, the steps were in the wrong order. | Code review |
+| `8b6f4320` | A volume made by Linux on fewer disks than before was "full" once its first chunks were. | The driver wanted more disks for a new chunk than Linux 5.15 and later. | B60 |
+| `2cc48e3b` | After converting to RAID1C3 or RAID1C4, old versions of Linux could mount a volume that they can't read. | The feature flag was not set. | B58 |
