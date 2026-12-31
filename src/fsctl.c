@@ -3771,6 +3771,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
     struct btrfs_timespec now;
     bool make_inline;
     HANDLE file_handle;
+    uint8_t* last_sector = NULL;
 
     if (!ded || datalen < sizeof(DUPLICATE_EXTENTS_DATA))
         return STATUS_BUFFER_TOO_SMALL;
@@ -3859,12 +3860,6 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         return STATUS_INVALID_PARAMETER;
     }
 
-    // fail if nocsum flag set on one file but not the other
-    if (!fcb->ads && !sourcefcb->ads && (fcb->inode_item.flags & BTRFS_INODE_NODATASUM) != (sourcefcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
-        ObDereferenceObject(sourcefo);
-        return STATUS_INVALID_PARAMETER;
-    }
-
     InitializeListHead(&rollback);
     InitializeListHead(&newexts);
 
@@ -3879,6 +3874,12 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
     if (fcb > sourcefcb)
         ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    // Fail if nocsum flag set on one file but not the other. The flag can change until we have the locks.
+    if (!fcb->ads && !sourcefcb->ads && (fcb->inode_item.flags & BTRFS_INODE_NODATASUM) != (sourcefcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
+        Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
 
     sourcelen = sourcefcb->ads ? sourcefcb->adsdata.Length : sourcefcb->inode_item.size;
 
@@ -4069,6 +4070,10 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         } else {
             uint64_t start = ded->TargetFileOffset.QuadPart - (ded->TargetFileOffset.QuadPart & (Vcb->superblock.sectorsize - 1));
 
+            // as with the last sector below
+            if (start + datalen2 > targetlen)
+                RtlZeroMemory(data2 + (targetlen - start), (ULONG)(start + datalen2 - targetlen));
+
             Status = do_write_file(fcb, start, start + datalen2, data2, Irp, false, 0, &rollback);
             if (!NT_SUCCESS(Status)) {
                 ERR("do_write_file returned %08lx\n", Status);
@@ -4080,13 +4085,37 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         ExFreePool(data2);
     } else {
         LIST_ENTRY* lastextle;
+        uint64_t count = ded->ByteCount.QuadPart, target_end = (uint64_t)ded->TargetFileOffset.QuadPart + count;
+
+        // If the target ends within its last sector but the source goes on, we can't share this sector. The
+        // source's data would show up instead of zeroes once the target is extended.
+        if (target_end > targetlen && sourcelen > ded->SourceFileOffset.QuadPart + targetlen - ded->TargetFileOffset.QuadPart) {
+            ULONG used = (ULONG)(targetlen & (Vcb->superblock.sectorsize - 1));
+
+            count -= Vcb->superblock.sectorsize;
+
+            last_sector = ExAllocatePoolWithTag(PagedPool, Vcb->superblock.sectorsize, ALLOC_TAG);
+            if (!last_sector) {
+                ERR("out of memory\n");
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto end;
+            }
+
+            RtlZeroMemory(last_sector, Vcb->superblock.sectorsize);
+
+            Status = read_file(sourcefcb, last_sector, ded->SourceFileOffset.QuadPart + count, used, NULL, Irp);
+            if (!NT_SUCCESS(Status)) {
+                ERR("read_file returned %08lx\n", Status);
+                goto end;
+            }
+        }
 
         le = sourcefcb->extents.Flink;
-        while (le != &sourcefcb->extents) {
+        while (count > 0 && le != &sourcefcb->extents) {
             extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
             if (!ext->ignore) {
-                if (ext->offset >= (uint64_t)ded->SourceFileOffset.QuadPart + (uint64_t)ded->ByteCount.QuadPart)
+                if (ext->offset >= (uint64_t)ded->SourceFileOffset.QuadPart + count)
                     break;
 
                 if (ext->extent_data.type != BTRFS_FILE_EXTENT_INLINE) {
@@ -4128,10 +4157,10 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
                     if (ext->offset < (uint64_t)ded->SourceFileOffset.QuadPart) {
                         ext2->extent_data.offset = ext->extent_data.offset + ded->SourceFileOffset.QuadPart - ext->offset;
-                        ext2->extent_data.num_bytes = min((uint64_t)ded->ByteCount.QuadPart, ext->extent_data.num_bytes + ext->offset - ded->SourceFileOffset.QuadPart);
+                        ext2->extent_data.num_bytes = min(count, ext->extent_data.num_bytes + ext->offset - ded->SourceFileOffset.QuadPart);
                     } else {
                         ext2->extent_data.offset = ext->extent_data.offset;
-                        ext2->extent_data.num_bytes = min(ded->SourceFileOffset.QuadPart + ded->ByteCount.QuadPart - ext->offset, ext->extent_data.num_bytes);
+                        ext2->extent_data.num_bytes = min(ded->SourceFileOffset.QuadPart + count - ext->offset, ext->extent_data.num_bytes);
                     }
 
                     if (ext->csum) {
@@ -4196,10 +4225,19 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
             le = le->Flink;
         }
 
-        Status = excise_extents(Vcb, fcb, ded->TargetFileOffset.QuadPart, ded->TargetFileOffset.QuadPart + ded->ByteCount.QuadPart, Irp, &rollback);
+        Status = excise_extents(Vcb, fcb, ded->TargetFileOffset.QuadPart, target_end, Irp, &rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("excise_extents returned %08lx\n", Status);
             goto end;
+        }
+
+        // before adding the new extents, as those aren't in the rollback list
+        if (last_sector) {
+            Status = do_write_file(fcb, target_end - Vcb->superblock.sectorsize, target_end, last_sector, Irp, false, 0, &rollback);
+            if (!NT_SUCCESS(Status)) {
+                ERR("do_write_file returned %08lx\n", Status);
+                goto end;
+            }
         }
 
         // clear unique flags in source fcb
@@ -4285,6 +4323,9 @@ end:
             ExFreePool(ext);
         }
     }
+
+    if (last_sector)
+        ExFreePool(last_sector);
 
     if (fcb != sourcefcb)
         ExReleaseResourceLite(sourcefcb->Header.Resource);
