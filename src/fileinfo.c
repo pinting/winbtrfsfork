@@ -275,10 +275,9 @@ static NTSTATUS set_basic_information(device_extension* Vcb, PIRP Irp, PFILE_OBJ
         if (fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT)
             fbi->FileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
 
-        if (defda == fbi->FileAttributes)
-            fcb->atts_deleted = true;
-        else if (fcb->inode == BTRFS_FIRST_FREE_OBJECTID && (defda | FILE_ATTRIBUTE_READONLY) == (fbi->FileAttributes | FILE_ATTRIBUTE_READONLY))
-            fcb->atts_deleted = true;
+        // might still be set from an earlier change that hasn't been committed yet
+        fcb->atts_deleted = defda == fbi->FileAttributes ||
+                            (fcb->inode == BTRFS_FIRST_FREE_OBJECTID && (defda | FILE_ATTRIBUTE_READONLY) == (fbi->FileAttributes | FILE_ATTRIBUTE_READONLY));
 
         fcb->atts = fbi->FileAttributes;
 
@@ -1271,6 +1270,7 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
                     me->fileref->fcb->prop_compression_changed = me->fileref->fcb->prop_compression != PropCompression_None;
                     me->fileref->fcb->case_sensitive_set = false; // the new inode doesn't have one yet
                     me->fileref->fcb->inode_item_changed = true;
+                    me->fileref->fcb->atts_deleted = false;
 
                     le2 = me->fileref->fcb->xattrs.Flink;
                     while (le2 != &me->fileref->fcb->xattrs) {
