@@ -94,6 +94,8 @@ which holds the tests and the other drivers:
 * Files with fs-verity are read-only and aren't verified.
 * There is no defragmentation, no transactions (TxF), no object IDs, no short names (8.3), no change
   journal and no EFS.
+* Volumes with several disks aren't mounted if the disks are LUKS containers, even if all of them are
+  open. Windows may offer to format such a container. Don't let it, as this destroys the volume.
 * RAID on removable disks needs partitions of a Linux type.
 * Volumes on LVM aren't found.
 * Don't use Linux' software RAID (md). With its metadata at the end of the disk (versions 0.90 and 1.0)
