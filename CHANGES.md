@@ -39,6 +39,10 @@ image after the test.
 | `ae4900d8` | A program could crash Windows by using an old handle for a snapshot, a clone or a send. | Only the device was compared, not whether the handle belongs to the same mount. | Code review |
 | `624f5729` | Reading a damaged compressed file without the cache could give the program old kernel memory. | The buffer was copied to the program although nothing had been decompressed into it. | Code review |
 | `4dbb2978` | A file cloned from a part of a longer one showed data of that one after it was extended, instead of zeroes. | The last block was shared as a whole, also what is behind the end of the file. | Code review |
+| `80fd00a1` | Listing the streams of a file could show a few bytes of old kernel memory. | The gaps between the entries were not cleared. | Code review |
+| `f752387c` | Up to three bytes behind a damaged name could be read. | The check for the length wrapped around for names shorter than a character. | Code review |
+| `b44223b1` | An invalid SID in the registry's user or group mappings could overwrite kernel memory. | The number of its parts was not checked. Only administrators can write there. | Code review |
+| `997a1f44` | The disk's driver could trust pointers that came from a program. | Requests that we pass on looked as if they came from the kernel. | Code review |
 
 ## Data loss and corruption
 
@@ -168,6 +172,8 @@ image after the test.
 | `1a2db8b4` | Setting a reparse point or extended attributes through the xattr call could lose the old ones when memory was short. | They were freed before the memory for the new ones had been allocated. | Code review |
 | `d507d31f` | Data that had been cut off could come back when a file was extended, if a program asked for its extents at the same time. | The cache was flushed without locking the file. | Code review |
 | `89fc4718` | If shrinking a device failed because of low memory, its new size could be saved anyway, although data might still get written beyond it. | The device's item was changed before the list of free space. | Code review |
+| `fd9d7e41` | After deleting one of two hard links whose names have the same hash, the file system no longer knew about the other one's name. | The whole item was deleted, although it had the names of both. | B64 |
+| `4e309c17` | On a volume whose extent tree is damaged, new data could overwrite existing data. | If extents overlapped, the end of the shorter one counted as the beginning of free space. | Code review |
 
 ## Crashes and hangs
 
@@ -286,6 +292,10 @@ image after the test.
 | `d509938d` | A short lack of memory in LUKS or a disk driver could make the volume readonly or fail a read. | It was treated like an error of the disk. | F1 and F2 on a LUKS driver with failures built in |
 | `ab63c2a6` | While a subvolume was being sent, the volume could hang for good if a file was changed or deleted. | Every close waited for the lock of the sends. Windows can close a file while another thread changes its size and holds tree_lock. Whoever waits for a send's data has the lock of the sends, and the send's thread waits for tree_lock behind the flush thread. | B46 (memory dump), B62 |
 | `eab3f926` | Listing a directory could hang for good if a junction in it was made, renamed or deleted at the same time. | The list locks the directory first and then the junction, to say where it leads. The others lock the junction first. | Code review, F39 |
+| `5ade783c` | Windows could crash if a file was overwritten while others made streams in it or read its extended attributes. | The overwriting deleted a new stream before the one creating it was done. The attributes were replaced without the lock. | B63 |
+| `b6e56046` | Moving directories to another subvolume leaked a little memory each time, and could read the parent's permissions while they were being replaced. | The security context was never released. The parent was not locked. | Code review |
+| `8bf82105` | Sending a damaged subvolume could crash Windows or never end. | Deleted directories could still be referred to, and directories could be their own parents. | Code review |
+| `8df10e5b` | A scrub of a damaged RAID5 or RAID6 volume could write beyond its buffers. | Tree nodes that cross a stripe can't be valid, but this was not checked. | Code review |
 
 ## Wrong results
 
@@ -497,3 +507,7 @@ image after the test.
 | `1cdc59c5` | Small compressed files could be read wrongly on volumes whose sectors are larger than 4 KiB. | They were decompressed directly into the memory of the caller, where a page can stand for several. | Code review |
 | `fae9eaec` | If only small files were compressed with LZO or Zstd, old versions of Linux could mount a volume that they can't read. | The feature flag was only set for larger files. | Code review |
 | `a8c8710c` | The same after a crash, if the first compressed file was only in the log. | The log's superblock had the flags of the last commit. | Code review |
+| `927bef69` | If a file's attributes were set to the defaults and then to something else before the next commit, the change got lost. | The mark for deleting them was never taken back. | F18 |
+| `0176f204` | The last part of a symlink's target made by Linux kept its slash if there was an emoji in it. | Such characters take twice the room in UTF-16, which was not counted. | B66 |
+| `204dc7a5` | Invalid values in the registry were used if they were set for all volumes rather than for one. | The checks were skipped if a volume had no options of its own. | Code review |
+| `dc42267b` | mkbtrfs accepted sector and node sizes that no driver can mount. | Only the ratio of the two was checked. | B2 |
