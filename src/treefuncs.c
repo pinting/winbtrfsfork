@@ -1980,8 +1980,11 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
 
                             *ignore = true;
                             return STATUS_SUCCESS;
-                        } else
+                        } else {
                             WARN("entry not found in INODE_REF\n");
+                            *ignore = true; // the item belongs to other names
+                            return STATUS_SUCCESS;
+                        }
                     }
                 }
 
@@ -2062,8 +2065,11 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                         if (len > itemlen) {
                             len -= itemlen;
                             ier = (struct btrfs_inode_extref*)&ier->name[ier->name_len];
-                        } else
-                            break;
+                        } else {
+                            WARN("entry not found in INODE_EXTREF\n");
+                            *ignore = true; // the item belongs to other names with the same hash
+                            return STATUS_SUCCESS;
+                        }
                     } while (len > 0);
                 }
                 break;
@@ -2673,12 +2679,6 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                             if (td) {
                                 InsertHeadList(le3->Blink, &td->list_entry);
                                 inserted = true;
-                            } else if (bi2->operation == Batch_DeleteInodeRef && Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF) {
-                                Status = add_delete_inode_extref(Vcb, bi2, &items);
-                                if (!NT_SUCCESS(Status)) {
-                                    ERR("add_delete_inode_extref returned %08lx\n", Status);
-                                    return Status;
-                                }
                             }
                             break;
                         }
