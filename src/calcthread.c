@@ -149,7 +149,9 @@ void calc_thread_main(device_extension* Vcb, calc_job* cj) {
         if (InterlockedExchangeAdd(&cj2->left, -num) == num)
             KeSetEvent(&cj2->event, 0, false);
 
-        if (last_one)
+        // Only the thread that waits for this job is finished now. The others carry on until the list is empty,
+        // as they might have been too busy to notice the event for the jobs added since.
+        if (last_one && cj)
             break;
     }
 }
