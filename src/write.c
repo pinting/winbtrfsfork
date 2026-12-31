@@ -493,11 +493,20 @@ void note_commit(device_extension* Vcb) {
     InterlockedExchange64(&Vcb->data_to_free, 0);
     InterlockedExchange(&Vcb->unreserved_since_commit, 0);
     InterlockedExchange(&Vcb->commit_wanted, 0);
+    InterlockedIncrement(&Vcb->num_commits);
 }
 
 // Freed space only becomes usable once the transaction that freed it has been written.
-static void commit_for_space(device_extension* Vcb, PIRP Irp) {
+//
+// Usually many writers find the disk full at the same time, but one commit frees the space for all of them. So if
+// commits isn't NULL and there has been another one since num_commits had that value, this only returns true.
+static bool commit_for_space(device_extension* Vcb, PIRP Irp, const LONG* commits) {
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    if (commits && Vcb->num_commits != *commits) {
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        return true;
+    }
 
     if (!Vcb->removing && !Vcb->readonly && Vcb->need_write) {
         NTSTATUS Status = do_write(Vcb, Irp);
@@ -509,6 +518,8 @@ static void commit_for_space(device_extension* Vcb, PIRP Irp) {
     }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
+
+    return false;
 }
 
 // Free space as reported to programs: what is free now or will be after the next commit, minus what is
@@ -538,7 +549,7 @@ bool commit_to_make_room(device_extension* Vcb, fcb* fcb, PIRP Irp) {
         ExIsResourceAcquiredSharedLite(fcb->Header.PagingIoResource))
         return false;
 
-    commit_for_space(Vcb, Irp);
+    commit_for_space(Vcb, Irp, NULL);
 
     return true;
 }
@@ -3183,6 +3194,11 @@ static void make_extent_index(fcb* fcb, extent_index* old) {
     uint8_t shift = fcb->Vcb->sector_shift;
     size_t size;
 
+    if (old) {
+        old->steps = 0;
+        old->max_steps = min(old->max_steps, UINT32_MAX / 2) * 2;
+    }
+
     if (fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE)
         return;
 
@@ -3201,19 +3217,20 @@ static void make_extent_index(fcb* fcb, extent_index* old) {
         shift++;
     }
 
+    // the searches fill in the one we have, so another one wouldn't be any better if its slots cover as much
+    if (old && old->shift == shift && (end >> shift) < old->num)
+        return;
+
     size = offsetof(extent_index, ext) + (num * sizeof(extent*));
 
     idx = alloc_patiently(PagedPool, size);
-    if (!idx) { // works without the index, only slower
-        if (old)
-            old->steps = 0;
-
+    if (!idx) // works without the index, only slower
         return;
-    }
 
     RtlZeroMemory(idx, size);
     idx->num = num;
     idx->shift = shift;
+    idx->max_steps = num * EXTENT_INDEX_STEPS;
 
     for (le = fcb->extents.Blink; le != &fcb->extents; le = le->Blink) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
@@ -3238,7 +3255,7 @@ static void make_extent_index(fcb* fcb, extent_index* old) {
 // called before anything is freed.
 //
 // Random writes can turn a file of a few extents into one of hundreds of thousands, so the index has to grow with it.
-// We make a new one once the searches have gone through as many extents as making it takes.
+// We look at this once the searches have gone through as many extents as making a new one takes.
 LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) {
     extent_index* idx = fcb->extent_index;
     LIST_ENTRY *le = fcb->extents.Flink, *found = le;
@@ -3295,7 +3312,7 @@ LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) {
 
         idx->steps += steps; // it doesn't matter if other threads do this at the same time
 
-        if (idx->steps / EXTENT_INDEX_STEPS > idx->num && ExIsResourceAcquiredExclusiveLite(fcb->Header.Resource))
+        if (idx->steps > idx->max_steps && ExIsResourceAcquiredExclusiveLite(fcb->Header.Resource))
             make_extent_index(fcb, idx);
     }
 
@@ -6423,6 +6440,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         return STATUS_PENDING;
 
     if (!paging_io && !fcb->ads && !Vcb->readonly) {
+        LONG commits = Vcb->num_commits;
+
         Status = reserve_data_space(fcb, off64, off64 + *length, true);
 
         if (Status == STATUS_DISK_FULL && (!IoGetTopLevelIrp() || IoGetTopLevelIrp() == Irp) &&
@@ -6434,8 +6453,14 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             Status = reserve_except_in_place(fcb, off64, off64 + *length);
 
             if (Status == STATUS_DISK_FULL) {
-                commit_for_space(Vcb, Irp);
+                bool done_already = commit_for_space(Vcb, Irp, &commits);
+
                 Status = reserve_except_in_place(fcb, off64, off64 + *length);
+
+                if (Status == STATUS_DISK_FULL && done_already) {
+                    commit_for_space(Vcb, Irp, NULL);
+                    Status = reserve_except_in_place(fcb, off64, off64 + *length);
+                }
             }
         }
 

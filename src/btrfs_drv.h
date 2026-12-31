@@ -231,6 +231,7 @@ typedef struct {
     uint32_t num;
     uint8_t shift;
     uint32_t steps; // number of extents that searches have gone through
+    uint32_t max_steps; // when to look whether the file needs a larger index
     extent* ext[1]; // one per 2^shift bytes of the file: an extent beginning there or earlier, or NULL
 } extent_index;
 
@@ -978,6 +979,7 @@ typedef struct _device_extension {
     FILESYSTEM_STATISTICS stats; // counters for FSCTL_FILESYSTEM_GET_STATISTICS, only changed by interlocked operations
     LONG64 data_since_commit; // allocated since the last commit, see note_data_allocation
     LONG64 data_to_free; // to be freed by the next commit, see note_extent_count
+    LONG num_commits; // since the volume was mounted
     uint64_t data_free_at_commit; // space available for data after the last commit
     LONG unreserved_since_commit; // set if a paging write had no reservation, i.e. came from a mapped view
     LONG commit_wanted;
