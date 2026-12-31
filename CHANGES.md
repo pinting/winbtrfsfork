@@ -277,6 +277,7 @@ image after the test.
 | `4ddeb0a4` | A security descriptor without an owner on the disk or a program that took its buffer away could crash Windows. | Only the format was checked, and the program's buffer was written without protection. | Code review |
 | `5685fc9c` | The list of filesystems could show a device as missing that was there. Asking for a file's size could crash Windows in a rare case. | A field was not set, a pointer was not checked. | Code review |
 | `fac175b3` | A balance leaked a little memory if it failed while changing the address of a tree. | Two error paths did not free the new item. | Code review |
+| `6d116e48` | A balance could change a chunk that had just been freed. | After making room it marked the new, still empty chunk without a lock, and a commit removes empty chunks. | Code review |
 
 ## Wrong results
 
