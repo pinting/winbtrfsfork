@@ -17,7 +17,15 @@ A fork of [WinBtrfs](https://github.com/maharmstone/btrfs), Mark Harmstone's Btr
 The fork is only tested on Windows 11 (x64). The original also supports older versions of Windows, 32-bit
 x86 and ARM.
 
-DO NOT report problems with this fork to Mark Harmstone, they may well be the fork's own!
+**DO NOT** report problems with this fork to Mark Harmstone, they may well be the fork's own!
+
+## Related projects
+
+WinBtrfsFork is developed as part of [volume-drivers](https://github.com/pinting/volume-drivers),
+which holds the tests and the other drivers:
+
+* [WinLUKS](https://github.com/pinting/winluks) (`luks`) opens LUKS1 and LUKS2 containers as Windows volumes.
+* [WinExt4](https://github.com/pinting/winext4) (`ext4`) reads and writes ext2, ext3 and ext4. A complete rewrite based on [Ext4Fsd](https://github.com/bobranten/Ext4Fsd).
 
 ## Credits
 
@@ -29,14 +37,6 @@ DO NOT report problems with this fork to Mark Harmstone, they may well be the fo
   contributed as well.
 * Chris Mason created Btrfs. He and the developers of Btrfs in Linux and of btrfs-progs designed what
   is on the disk.
-
-## Related projects
-
-WinBtrfsFork is developed as part of [volume-drivers](https://github.com/pinting/volume-drivers),
-which holds the tests and the other drivers:
-
-* [WinLUKS](https://github.com/pinting/winluks) (`luks`) opens LUKS1 and LUKS2 containers as Windows volumes.
-* [WinExt4](https://github.com/pinting/winext4) (`ext4`) reads and writes ext2, ext3 and ext4. A complete rewrite based on [Ext4Fsd](https://github.com/bobranten/Ext4Fsd).
 
 ## What has changed
 
@@ -101,6 +101,12 @@ which holds the tests and the other drivers:
 * Don't use Linux' software RAID (md). With its metadata at the end of the disk (versions 0.90 and 1.0)
   each half of a mirror looks like a volume of its own and writing to one makes the two differ.
 * File names have to be UTF-8 (Linux' default).
+
+## Performance
+
+**NTFS vs. LUKS + ext4 vs. LUKS + btrfs on Samsung SSD 970 EVO Plus 1TB NVMe**
+
+![NTFS vs. LUKS + ext4 vs. LUKS + btrfs](screenshot.png)
 
 ## Building
 
