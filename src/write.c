@@ -122,7 +122,7 @@ static uint64_t mirrored_space(device_extension* Vcb, uint16_t copies, bool degr
 // These chunks have a stripe on each device with enough space left, until there are too few of them.
 static uint64_t striped_space(device_extension* Vcb, uint64_t flags, bool degraded) {
     uint64_t done = 0, space = 0;
-    uint64_t min_devices = flags & BTRFS_BLOCK_GROUP_RAID0 ? 2 : (flags & BTRFS_BLOCK_GROUP_RAID5 ? 3 : 4); // as in alloc_chunk2
+    uint64_t min_devices = flags & BTRFS_BLOCK_GROUP_RAID0 ? 1 : (flags & BTRFS_BLOCK_GROUP_RAID6 ? 3 : 2); // as in alloc_chunk2
 
     while (true) {
         uint64_t num = 0, smallest = UINT64_MAX;
@@ -996,6 +996,7 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
         return STATUS_INTERNAL_ERROR;
     }
 
+    // the minimums are the same as those of Linux 5.15 and later
     if (flags & BTRFS_BLOCK_GROUP_DUP) {
         min_stripes = 2;
         max_stripes = 2;
@@ -1003,7 +1004,7 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
         type = BTRFS_BLOCK_GROUP_DUP;
         allowed_missing = 0;
     } else if (flags & BTRFS_BLOCK_GROUP_RAID0) {
-        min_stripes = 2;
+        min_stripes = 1;
         max_stripes = (uint16_t)min(0xffff, Vcb->superblock.num_devices);
         sub_stripes = 0;
         type = BTRFS_BLOCK_GROUP_RAID0;
@@ -1015,19 +1016,19 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
         type = BTRFS_BLOCK_GROUP_RAID1;
         allowed_missing = 1;
     } else if (flags & BTRFS_BLOCK_GROUP_RAID10) {
-        min_stripes = 4;
+        min_stripes = 2;
         max_stripes = (uint16_t)min(0xffff, Vcb->superblock.num_devices);
         sub_stripes = 2;
         type = BTRFS_BLOCK_GROUP_RAID10;
         allowed_missing = 1;
     } else if (flags & BTRFS_BLOCK_GROUP_RAID5) {
-        min_stripes = 3;
+        min_stripes = 2;
         max_stripes = (uint16_t)min(0xffff, Vcb->superblock.num_devices);
         sub_stripes = 1;
         type = BTRFS_BLOCK_GROUP_RAID5;
         allowed_missing = 1;
     } else if (flags & BTRFS_BLOCK_GROUP_RAID6) {
-        min_stripes = 4;
+        min_stripes = 3;
         max_stripes = 257;
         sub_stripes = 1;
         type = BTRFS_BLOCK_GROUP_RAID6;
