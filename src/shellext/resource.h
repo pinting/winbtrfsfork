@@ -1,7 +1,5 @@
-//{{NO_DEPENDENCIES}}
-// Microsoft Visual C++ generated include file.
 // Used by shellbtrfs.rc
-//
+
 #define IDI_ICON1                       101
 #define IDS_NEW_SUBVOL_HELP_TEXT        102
 #define IDS_NEW_SUBVOL                  103
@@ -344,14 +342,3 @@
 #define IDC_DRIVE_LETTER_COMBO          1074
 #define IDC_MAPPINGS_TAB                1075
 #define IDC_MAPPINGS_LIST               1076
-
-// Next default values for new objects
-//
-#ifdef APSTUDIO_INVOKED
-#ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        179
-#define _APS_NEXT_COMMAND_VALUE         40001
-#define _APS_NEXT_CONTROL_VALUE         1075
-#define _APS_NEXT_SYMED_VALUE           101
-#endif
-#endif

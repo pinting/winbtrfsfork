@@ -1,18 +1,9 @@
-#define APSTUDIO_READONLY_SYMBOLS
 #include <winresrc.h>
-#undef APSTUDIO_READONLY_SYMBOLS
 
-/////////////////////////////////////////////////////////////////////////////
-// English (United Kingdom) resources
-
-#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_ENG)
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_UK
 #pragma code_page(1252)
 
-/////////////////////////////////////////////////////////////////////////////
-//
 // Version
-//
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
@@ -47,6 +38,3 @@ BEGIN
 END
 
 1 RT_MANIFEST "@CMAKE_CURRENT_SOURCE_DIR@/tests/manifest.xml"
-
-#endif    // English (United Kingdom) resources
-/////////////////////////////////////////////////////////////////////////////
