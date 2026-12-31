@@ -3349,16 +3349,13 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
                         Status = delete_fileref_fcb(fileref, FileObject, Irp, &rollback);
                         if (!NT_SUCCESS(Status)) {
+                            // the next mount deletes it, but we still have to let go of the cache below
                             ERR("delete_fileref_fcb returned %08lx\n", Status);
                             do_rollback(fcb->Vcb, &rollback);
-                            ExReleaseResourceLite(fileref->fcb->Header.Resource);
-                            ExReleaseResourceLite(&fcb->Vcb->tree_lock);
-                            goto exit;
+                        } else {
+                            clear_rollback(&rollback);
+                            mark_fcb_dirty(fileref->fcb);
                         }
-
-                        clear_rollback(&rollback);
-
-                        mark_fcb_dirty(fileref->fcb);
                     } else if (fileref->delete_on_close && fileref != fcb->Vcb->root_fileref && fcb != fcb->Vcb->volume_fcb) {
                         LIST_ENTRY rollback;
 
@@ -3391,14 +3388,11 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
                         if (!NT_SUCCESS(Status)) {
                             ERR("delete_fileref returned %08lx\n", Status);
                             do_rollback(fcb->Vcb, &rollback);
-                            ExReleaseResourceLite(&fcb->Vcb->fileref_lock);
-                            ExReleaseResourceLite(&fcb->Vcb->tree_lock);
-                            goto exit;
-                        }
+                            fileref->delete_on_close = false; // it's still there, so it can be opened again
+                        } else
+                            clear_rollback(&rollback);
 
                         ExReleaseResourceLite(&fcb->Vcb->fileref_lock);
-
-                        clear_rollback(&rollback);
                     } else if (FileObject->Flags & FO_CACHE_SUPPORTED && FileObject->SectionObjectPointer->DataSectionObject)
                         flush_cache = true;
                 }
