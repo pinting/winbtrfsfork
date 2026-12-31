@@ -637,6 +637,11 @@ static NTSTATUS create_snapshot(device_extension* Vcb, PFILE_OBJECT FileObject, 
         goto end3;
     }
 
+    if (!has_room_for_name(fcb, &utf8)) {
+        Status = STATUS_FILE_SYSTEM_LIMITATION;
+        goto end3;
+    }
+
     Status = ObReferenceObjectByHandle(subvolh, 0, file_object_type, Irp->RequestorMode, (void**)&subvol_obj, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("ObReferenceObjectByHandle returned %08lx\n", Status);
@@ -871,6 +876,12 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
             free_fileref(fr2);
     } else if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND) {
         ERR("open_fileref returned %08lx\n", Status);
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        goto end2;
+    }
+
+    if (!has_room_for_name(fcb, &utf8)) {
+        Status = STATUS_FILE_SYSTEM_LIMITATION;
         ExReleaseResourceLite(&Vcb->tree_lock);
         goto end2;
     }

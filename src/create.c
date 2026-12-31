@@ -1871,6 +1871,21 @@ NTSTATUS add_dir_child(fcb* fcb, uint64_t inode, bool subvol, PANSI_STRING utf8,
     if (!locked)
         ExAcquireResourceExclusiveLite(&fcb->nonpaged->dir_children_lock, true);
 
+    if (!has_room_for_name(fcb, utf8)) {
+        if (!locked)
+            ExReleaseResourceLite(&fcb->nonpaged->dir_children_lock);
+
+        ExFreePool(dc->name_uc.Buffer);
+        ExFreePool(dc->utf8.Buffer);
+        ExFreePool(dc->name.Buffer);
+        ExFreePool(dc);
+
+        if (rollback)
+            ExFreePool(ri);
+
+        return STATUS_FILE_SYSTEM_LIMITATION;
+    }
+
     if (IsListEmpty(&fcb->dir_children_index))
         dc->index = 2;
     else {
@@ -2734,6 +2749,13 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
     fcb->adshash = calc_crc32c(0xfffffffe, (uint8_t*)fcb->adsxattr.Buffer, fcb->adsxattr.Length);
     TRACE("adshash = %08x\n", fcb->adshash);
+
+    if (!is_stream_hash_free(parfileref->fcb, &fcb->adsxattr, NULL)) {
+        WARN("another stream has the same hash\n");
+        reap_fcb(fcb);
+        free_fileref(parfileref);
+        return STATUS_FILE_SYSTEM_LIMITATION;
+    }
 
     searchkey.objectid = parfileref->fcb->inode;
     searchkey.type = BTRFS_XATTR_ITEM_KEY;

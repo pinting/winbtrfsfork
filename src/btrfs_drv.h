@@ -1743,6 +1743,8 @@ NTSTATUS fileref_get_filename(file_ref* fileref, PUNICODE_STRING fn, USHORT* nam
 void insert_dir_child_into_hash_lists(fcb* fcb, dir_child* dc);
 void remove_dir_child_from_hash_lists(fcb* fcb, dir_child* dc);
 NTSTATUS add_dir_hash(fcb* fcb);
+bool has_room_for_name(fcb* dir, const ANSI_STRING* utf8);
+bool is_stream_hash_free(fcb* fcb, const ANSI_STRING* xattr, const dir_child* except);
 dir_child* find_dir_child(fcb* fcb, const UNICODE_STRING* name, uint32_t hash, bool case_sensitive);
 void add_fcb_to_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb);
 void add_fcb_to_subvol_first(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb_lock) fcb* fcb);

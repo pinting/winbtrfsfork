@@ -759,8 +759,29 @@ static __inline LIST_ENTRY* dir_hash_list(fcb* fcb, uint32_t hash, bool uc) {
     return &fcb->dir_hash[(hash & (fcb->dir_hash_size - 1)) + (uc ? fcb->dir_hash_size : 0)];
 }
 
+#define MAX_NAME_ON_DISK 255 // in bytes
+
+static __inline uint32_t hash_on_disk(const ANSI_STRING* utf8) {
+    return calc_crc32c(0xfffffffe, (uint8_t*)utf8->Buffer, utf8->Length);
+}
+
+// Behind the lists there's a count for each hash of the name on disk, of the names that might have it.
+static __inline uint16_t* dir_name_count(fcb* fcb, uint32_t hash) {
+    uint16_t* counts = (uint16_t*)&fcb->dir_hash[2 * fcb->dir_hash_size];
+
+    return &counts[hash & (fcb->dir_hash_size - 1)];
+}
+
+// a count that has reached the maximum stays there
+static void count_dir_name(fcb* fcb, const ANSI_STRING* utf8, bool add) {
+    uint16_t* count = dir_name_count(fcb, hash_on_disk(utf8));
+
+    if (*count != 0xffff && (add || *count != 0))
+        *count += add ? 1 : -1;
+}
+
 static NTSTATUS new_dir_hash(fcb* fcb, uint32_t size) {
-    LIST_ENTRY* lists = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY) * 2 * size, ALLOC_TAG);
+    LIST_ENTRY* lists = ExAllocatePoolWithTag(PagedPool, ((sizeof(LIST_ENTRY) * 2) + sizeof(uint16_t)) * size, ALLOC_TAG);
     uint32_t i;
 
     if (!lists)
@@ -769,6 +790,8 @@ static NTSTATUS new_dir_hash(fcb* fcb, uint32_t size) {
     for (i = 0; i < 2 * size; i++) {
         InitializeListHead(&lists[i]);
     }
+
+    RtlZeroMemory(&lists[2 * size], sizeof(uint16_t) * size);
 
     fcb->dir_hash = lists;
     fcb->dir_hash_size = size;
@@ -802,6 +825,7 @@ static void grow_dir_hash(fcb* fcb) {
             dir_child* dc = CONTAINING_RECORD(RemoveHeadList(&old[i]), dir_child, list_entry_hash);
 
             InsertTailList(dir_hash_list(fcb, dc->hash, false), &dc->list_entry_hash);
+            count_dir_name(fcb, &dc->utf8, true);
         }
 
         while (!IsListEmpty(&old[old_size + i])) {
@@ -861,7 +885,63 @@ dir_child* find_dir_child(fcb* fcb, const UNICODE_STRING* name, uint32_t hash, b
 void remove_dir_child_from_hash_lists(fcb* fcb, dir_child* dc) {
     RemoveEntryList(&dc->list_entry_hash);
     RemoveEntryList(&dc->list_entry_hash_uc);
+    count_dir_name(fcb, &dc->utf8, false);
     fcb->dir_hash_num--;
+}
+
+// Names with the same hash share a DIR_ITEM, which can't be larger than a leaf. This only happens if somebody
+// chooses them for that, but the commit would then fail. So as with Linux, don't allow a name without room for it.
+bool has_room_for_name(fcb* dir, const ANSI_STRING* utf8) {
+    uint32_t max_size = dir->Vcb->superblock.nodesize - sizeof(struct btrfs_header) - sizeof(struct btrfs_item);
+    uint32_t hash = hash_on_disk(utf8), size = sizeof(struct btrfs_dir_item) + utf8->Length;
+    LIST_ENTRY* le;
+
+    ExAcquireResourceSharedLite(&dir->nonpaged->dir_children_lock, true);
+
+    if (dir->dir_hash && (*dir_name_count(dir, hash) + 1) * (sizeof(struct btrfs_dir_item) + MAX_NAME_ON_DISK) > max_size) {
+        le = dir->dir_children_index.Flink;
+        while (le != &dir->dir_children_index) {
+            dir_child* dc = CONTAINING_RECORD(le, dir_child, list_entry_index);
+
+            if (dc->index != 0 && hash_on_disk(&dc->utf8) == hash)
+                size += sizeof(struct btrfs_dir_item) + dc->utf8.Length;
+
+            le = le->Flink;
+        }
+    }
+
+    ExReleaseResourceLite(&dir->nonpaged->dir_children_lock);
+
+    if (size > max_size)
+        WARN("too many names with the hash %08x\n", hash);
+
+    return size <= max_size;
+}
+
+// The same goes for streams, which can each take up almost a whole leaf. except is the stream being renamed.
+// A stream with the same name doesn't count, as the caller deals with that.
+bool is_stream_hash_free(fcb* fcb, const ANSI_STRING* xattr, const dir_child* except) {
+    uint32_t prefix = calc_crc32c(0xfffffffe, (uint8_t*)"user.", sizeof("user.") - 1);
+    uint32_t hash = hash_on_disk(xattr);
+    bool found = hash == EA_DOSATTRIB_HASH || hash == EA_REPARSE_HASH || hash == EA_EA_HASH || hash == EA_CASE_SENSITIVE_HASH;
+    ANSI_STRING name = { .Buffer = xattr->Buffer + sizeof("user.") - 1, .Length = xattr->Length - (sizeof("user.") - 1) };
+    LIST_ENTRY* le;
+
+    ExAcquireResourceSharedLite(&fcb->nonpaged->dir_children_lock, true);
+
+    le = fcb->dir_children_index.Flink;
+    while (le != &fcb->dir_children_index && !found) {
+        dir_child* dc = CONTAINING_RECORD(le, dir_child, list_entry_index);
+
+        if (dc != except && dc->index == 0 && calc_crc32c(prefix, (uint8_t*)dc->utf8.Buffer, dc->utf8.Length) == hash)
+            found = dc->utf8.Length != name.Length || RtlCompareMemory(dc->utf8.Buffer, name.Buffer, name.Length) != name.Length;
+
+        le = le->Flink;
+    }
+
+    ExReleaseResourceLite(&fcb->nonpaged->dir_children_lock);
+
+    return !found;
 }
 
 static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb, fcb** pfcb) {
@@ -1619,6 +1699,7 @@ void insert_dir_child_into_hash_lists(fcb* fcb, dir_child* dc) {
 
     InsertTailList(dir_hash_list(fcb, dc->hash, false), &dc->list_entry_hash);
     InsertTailList(dir_hash_list(fcb, dc->hash_uc, true), &dc->list_entry_hash_uc);
+    count_dir_name(fcb, &dc->utf8, true);
     fcb->dir_hash_num++;
 }
 
@@ -2068,6 +2149,14 @@ static NTSTATUS rename_stream(device_extension* Vcb, file_ref* fileref, ccb* ccb
         (adsxattr.Length == sizeof(EA_REPARSE) - 1 && RtlCompareMemory(adsxattr.Buffer, EA_REPARSE, adsxattr.Length) == adsxattr.Length) ||
         (adsxattr.Length == sizeof(EA_CASE_SENSITIVE) - 1 && RtlCompareMemory(adsxattr.Buffer, EA_CASE_SENSITIVE, adsxattr.Length) == adsxattr.Length)) {
         Status = STATUS_OBJECT_NAME_INVALID;
+        ExFreePool(utf8.Buffer);
+        ExFreePool(adsxattr.Buffer);
+        goto end;
+    }
+
+    if (!is_stream_hash_free(fileref->parent->fcb, &adsxattr, fileref->dc)) {
+        WARN("another stream has the same hash\n");
+        Status = STATUS_FILE_SYSTEM_LIMITATION;
         ExFreePool(utf8.Buffer);
         ExFreePool(adsxattr.Buffer);
         goto end;
@@ -3260,6 +3349,11 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
     // The parent has to be a directory, "file\name" isn't valid. Only directories have hash lists.
     if (related->fcb->type != BTRFS_FT_DIR) {
         Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
+
+    if (!has_room_for_name(related->fcb, &utf8)) {
+        Status = STATUS_FILE_SYSTEM_LIMITATION;
         goto end;
     }
 
