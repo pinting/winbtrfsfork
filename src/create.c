@@ -2924,7 +2924,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     *pfileref = fileref;
     *pparfileref = parfileref;
 
-    send_notification_fileref(parfileref, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_ADDED_STREAM, &fileref->dc->name);
+    send_notification_fileref(parfileref, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_ADDED_STREAM, &dc->name); // fileref->dc might be NULL by now
 
     return STATUS_SUCCESS;
 }
@@ -2990,6 +2990,13 @@ static void undo_open(device_extension* Vcb, PFILE_OBJECT FileObject, open_conte
     unshare_file(FileObject, fileref, ctx);
 }
 
+// Returns NULL if somebody else has just deleted the name, which for a stream also happens when its file gets
+// overwritten. Otherwise it's valid for as long as we have tree_lock, even if the name gets deleted in the
+// meantime.
+static dir_child* get_dir_child(file_ref* fileref) {
+    return *(dir_child* volatile*)&fileref->dc;
+}
+
 static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
                             PFILE_OBJECT FileObject, file_ref* related, bool loaded_related, PUNICODE_STRING fnus, ULONG disposition, ULONG options,
                             file_ref** existing_fileref, LIST_ENTRY* rollback, open_context* ctx) {
@@ -3003,6 +3010,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
     POOL_TYPE pool_type = IrpSp->Flags & SL_OPEN_PAGING_FILE ? NonPagedPool : PagedPool;
     ECP_LIST* ecp_list;
     ATOMIC_CREATE_ECP_CONTEXT* acec = NULL;
+    dir_child* dc;
 
     TRACE("(%p, %p, %p, %.*S, %lx, %lx)\n", Irp, Vcb, FileObject, (int)(fnus->Length / sizeof(WCHAR)), fnus->Buffer, disposition, options);
 
@@ -3252,7 +3260,9 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
         acec->OutFlags |= ATOMIC_CREATE_ECP_OUT_FLAG_OP_FLAGS_HONORED;
     }
 
-    fileref->dc->type = fileref->fcb->type;
+    dc = get_dir_child(fileref);
+    if (dc)
+        dc->type = fileref->fcb->type;
 
 opened:
     ccb = NULL; // belongs to the file object, or has been freed with it
@@ -3644,6 +3654,7 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
 
     if (RequestedDisposition == FILE_OVERWRITE || RequestedDisposition == FILE_OVERWRITE_IF || RequestedDisposition == FILE_SUPERSEDE) {
         ULONG defda, oldatts, filter;
+        dir_child* dc;
         LARGE_INTEGER time;
         struct btrfs_timespec now;
 
@@ -3661,6 +3672,8 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
 
         if (!fileref->fcb->ads) {
             LIST_ENTRY* le;
+            char *ea = NULL, *old_ea;
+            ULONG ealen = 0;
 
             if (Irp->AssociatedIrp.SystemBuffer && IrpSp->Parameters.Create.EaLength > 0) {
                 ULONG offset;
@@ -3672,8 +3685,6 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                     return Status;
                 }
 
-                fileref->fcb->ealen = 0;
-
                 // capitalize EA name
                 eainfo = Irp->AssociatedIrp.SystemBuffer;
                 do {
@@ -3684,7 +3695,7 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
 
                     RtlUpperString(&s, &s);
 
-                    fileref->fcb->ealen += ea_entry_size(eainfo->EaNameLength, eainfo->EaValueLength);
+                    ealen += ea_entry_size(eainfo->EaNameLength, eainfo->EaValueLength);
 
                     if (eainfo->NextEntryOffset == 0)
                         break;
@@ -3692,41 +3703,52 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                     eainfo = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)eainfo) + eainfo->NextEntryOffset);
                 } while (true);
 
-                if (fileref->fcb->ea_xattr.Buffer)
-                    ExFreePool(fileref->fcb->ea_xattr.Buffer);
-
-                fileref->fcb->ea_xattr.Length = fileref->fcb->ea_xattr.MaximumLength = 0;
-                fileref->fcb->ea_changed = true;
-
-                fileref->fcb->ea_xattr.Buffer = ExAllocatePoolWithTag(pool_type, IrpSp->Parameters.Create.EaLength, ALLOC_TAG);
-                if (!fileref->fcb->ea_xattr.Buffer) {
+                ea = ExAllocatePoolWithTag(pool_type, IrpSp->Parameters.Create.EaLength, ALLOC_TAG);
+                if (!ea) {
                     ERR("out of memory\n");
                     return STATUS_INSUFFICIENT_RESOURCES;
                 }
 
-                fileref->fcb->ea_xattr.Length = fileref->fcb->ea_xattr.MaximumLength = (USHORT)IrpSp->Parameters.Create.EaLength;
-                RtlCopyMemory(fileref->fcb->ea_xattr.Buffer, Irp->AssociatedIrp.SystemBuffer, fileref->fcb->ea_xattr.Length);
-            } else {
-                if (fileref->fcb->ea_xattr.Length > 0) {
-                    ExFreePool(fileref->fcb->ea_xattr.Buffer);
-                    fileref->fcb->ea_xattr.Buffer = NULL;
-                    fileref->fcb->ea_xattr.Length = fileref->fcb->ea_xattr.MaximumLength = 0;
-
-                    fileref->fcb->ea_changed = true;
-                    fileref->fcb->ealen = 0;
-                }
+                RtlCopyMemory(ea, Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.Create.EaLength);
             }
 
-            // remove streams and send notifications
+            // others with the file open might be reading its EAs, or overwriting it as well
+            ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
+
+            old_ea = fileref->fcb->ea_xattr.Buffer;
+
+            if (ea || old_ea) {
+                fileref->fcb->ea_xattr.Buffer = ea;
+                fileref->fcb->ea_xattr.Length = fileref->fcb->ea_xattr.MaximumLength = ea ? (USHORT)IrpSp->Parameters.Create.EaLength : 0;
+                fileref->fcb->ealen = ealen;
+                fileref->fcb->ea_changed = true;
+            }
+
+            ExReleaseResourceLite(fileref->fcb->Header.Resource);
+
+            if (old_ea)
+                ExFreePool(old_ea);
+
+            // Remove streams and send notifications. Somebody else overwriting the file might do the same, but
+            // nothing we look at here is freed while we have tree_lock. Don't hold the file's lock, as
+            // delete_fileref takes it after the stream's.
             le = fileref->fcb->dir_children_index.Flink;
             while (le != &fileref->fcb->dir_children_index) {
                 dir_child* dc = CONTAINING_RECORD(le, dir_child, list_entry_index);
                 LIST_ENTRY* le2 = le->Flink;
 
                 if (dc->index == 0) {
-                    file_ref* fr2 = NULL;
+                    file_ref* fr2;
 
-                    if (!dc->fileref) {
+                    ExAcquireResourceSharedLite(&fileref->fcb->nonpaged->dir_children_lock, true);
+
+                    fr2 = dc->fileref;
+                    if (fr2)
+                        increase_fileref_refcount(fr2);
+
+                    ExReleaseResourceLite(&fileref->fcb->nonpaged->dir_children_lock);
+
+                    if (!fr2) {
                         Status = open_fileref_child(Vcb, fileref, &dc->name, true, true, true, PagedPool, &fr2, NULL);
                         if (!NT_SUCCESS(Status)) {
                             WARN("open_fileref_child returned %08lx\n", Status);
@@ -3734,13 +3756,12 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                         }
                     }
 
-                    if (dc->fileref) {
+                    if (fr2) {
                         queue_notification_fcb(fileref, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM, &dc->name);
 
-                        Status = delete_fileref(dc->fileref, NULL, NULL, rollback);
+                        Status = delete_fileref(fr2, NULL, NULL, rollback);
 
-                        if (fr2)
-                            free_fileref(fr2); // gets freed later
+                        free_fileref(fr2); // gets freed later
 
                         if (!NT_SUCCESS(Status)) {
                             ERR("delete_fileref returned %08lx\n", Status);
@@ -3760,18 +3781,26 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
         filter = FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
 
         if (fileref->fcb->ads) {
+            ExAcquireResourceExclusiveLite(fileref->parent->fcb->Header.Resource, true);
             fileref->parent->fcb->inode_item.mtime = now;
             fileref->parent->fcb->inode_item_changed = true;
+            ExReleaseResourceLite(fileref->parent->fcb->Header.Resource);
+
             mark_fcb_dirty(fileref->parent->fcb);
 
-            queue_notification_fcb(fileref->parent, filter, FILE_ACTION_MODIFIED, &fileref->dc->name);
+            dc = get_dir_child(fileref);
+            if (dc)
+                queue_notification_fcb(fileref->parent, filter, FILE_ACTION_MODIFIED, &dc->name);
         } else {
+            ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
+
             mark_fcb_dirty(fileref->fcb);
 
             oldatts = fileref->fcb->atts;
+            dc = get_dir_child(fileref);
 
             defda = get_file_attributes(Vcb, fileref->fcb->subvol, fileref->fcb->inode, fileref->fcb->type,
-                                        fileref->dc && fileref->dc->name.Length >= sizeof(WCHAR) && fileref->dc->name.Buffer[0] == '.', true, Irp);
+                                        dc && dc->name.Length >= sizeof(WCHAR) && dc->name.Buffer[0] == '.', true, Irp);
 
             if (RequestedDisposition == FILE_SUPERSEDE)
                 fileref->fcb->atts = 0;
@@ -3790,24 +3819,37 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
             fileref->fcb->inode_item.mtime = now;
             fileref->fcb->inode_item_changed = true;
 
+            ExReleaseResourceLite(fileref->fcb->Header.Resource);
+
             queue_notification_fcb(fileref, filter, FILE_ACTION_MODIFIED, NULL);
         }
     } else {
-        if (options & FILE_NO_EA_KNOWLEDGE && fileref->fcb->ea_xattr.Length > 0) {
-            FILE_FULL_EA_INFORMATION* ffei = (FILE_FULL_EA_INFORMATION*)fileref->fcb->ea_xattr.Buffer;
+        if (options & FILE_NO_EA_KNOWLEDGE) {
+            FILE_FULL_EA_INFORMATION* ffei;
+            bool needed = false;
 
-            do {
+            ExAcquireResourceSharedLite(fileref->fcb->Header.Resource, true);
+
+            ffei = fileref->fcb->ea_xattr.Length > 0 ? (FILE_FULL_EA_INFORMATION*)fileref->fcb->ea_xattr.Buffer : NULL;
+
+            while (ffei) {
                 if (ffei->Flags & FILE_NEED_EA) {
-                    WARN("returning STATUS_ACCESS_DENIED as no EA knowledge\n");
-
-                    return STATUS_ACCESS_DENIED;
+                    needed = true;
+                    break;
                 }
 
                 if (ffei->NextEntryOffset == 0)
                     break;
 
                 ffei = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)ffei) + ffei->NextEntryOffset);
-            } while (true);
+            }
+
+            ExReleaseResourceLite(fileref->fcb->Header.Resource);
+
+            if (needed) {
+                WARN("returning STATUS_ACCESS_DENIED as no EA knowledge\n");
+                return STATUS_ACCESS_DENIED;
+            }
         }
     }
 
