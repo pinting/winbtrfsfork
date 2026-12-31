@@ -147,7 +147,8 @@ static bool confirm_format(const WCHAR* device, const device_info* info) {
     return true;
 }
 
-static bool parse_size(const WCHAR* s, ULONG* num) {
+// Sectors and nodes can have up to 64 KB, and the size has to be a power of two
+static bool parse_size(const WCHAR* s, ULONG min_size, ULONG* num) {
     WCHAR* end;
 
     if (*s < '0' || *s > '9')
@@ -155,7 +156,7 @@ static bool parse_size(const WCHAR* s, ULONG* num) {
 
     *num = wcstoul(s, &end, 10);
 
-    return *end == 0 && *num != 0;
+    return *end == 0 && *num >= min_size && *num <= 0x10000 && !(*num & (*num - 1));
 }
 
 static bool parse_csum(const WCHAR* s, uint16_t* csum_type) {
@@ -260,10 +261,10 @@ static int parse_args(int argc, WCHAR** argv, mkbtrfs_options* mo) {
 
             mo->label = value;
         } else if (!_wcsicmp(cmd, L"sectorsize")) {
-            if (!value || !parse_size(value, &mo->sector_size))
+            if (!value || !parse_size(value, 0x200, &mo->sector_size))
                 return IDS_NO_SECTOR_SIZE;
         } else if (!_wcsicmp(cmd, L"nodesize")) {
-            if (!value || !parse_size(value, &mo->node_size))
+            if (!value || !parse_size(value, 0x1000, &mo->node_size))
                 return IDS_NO_NODE_SIZE;
         } else if (!_wcsicmp(cmd, L"csum")) {
             if (!value)
@@ -277,6 +278,9 @@ static int parse_args(int argc, WCHAR** argv, mkbtrfs_options* mo) {
         if (!slash)
             i++;
     }
+
+    if (mo->node_size != 0 && mo->node_size < mo->sector_size)
+        return IDS_NO_NODE_SIZE;
 
     if (mo->label && !is_label_valid(mo->label))
         return IDS_INVALID_LABEL;

@@ -1510,7 +1510,7 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
     }
 
     if (def_node_size == 0)
-        node_size = 0x4000;
+        node_size = max(0x4000, sector_size);
     else {
         if (def_node_size < sector_size || def_node_size % sector_size != 0 || !is_power_of_two(def_node_size / sector_size)) {
             NtClose(h);
@@ -1518,6 +1518,12 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
         }
 
         node_size = def_node_size;
+    }
+
+    // other sizes can't be mounted
+    if (!is_power_of_two(sector_size) || sector_size < 0x200 || sector_size > 0x10000 || node_size < 0x1000 || node_size > 0x10000) {
+        NtClose(h);
+        return STATUS_INVALID_PARAMETER;
     }
 
     if (!Label) {
