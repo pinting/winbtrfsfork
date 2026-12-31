@@ -1198,6 +1198,17 @@ NTSTATUS utf16_to_utf8(char* dest, ULONG dest_max, ULONG* dest_len, WCHAR* src, 
     return Status;
 }
 
+// The label on a damaged volume might not be terminated.
+static ULONG get_label_length(const char* label) {
+    ULONG len = 0;
+
+    while (len < BTRFS_LABEL_SIZE && label[len] != 0) {
+        len++;
+    }
+
+    return len;
+}
+
 _Dispatch_type_(IRP_MJ_QUERY_VOLUME_INFORMATION)
 _Function_class_(DRIVER_DISPATCH)
 static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
@@ -1355,7 +1366,7 @@ static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT Devic
 
             ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
-            Status = utf8_to_utf16(NULL, 0, &label_len, Vcb->superblock.label, (ULONG)strlen(Vcb->superblock.label));
+            Status = utf8_to_utf16(NULL, 0, &label_len, Vcb->superblock.label, get_label_length(Vcb->superblock.label));
             if (!NT_SUCCESS(Status)) {
                 ERR("utf8_to_utf16 returned %08lx\n", Status);
                 ExReleaseResourceLite(&Vcb->tree_lock);
@@ -1385,7 +1396,7 @@ static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT Devic
             if (label_len > 0) {
                 ULONG bytecount;
 
-                Status = utf8_to_utf16(&data->VolumeLabel[0], label_len, &bytecount, Vcb->superblock.label, (ULONG)strlen(Vcb->superblock.label));
+                Status = utf8_to_utf16(&data->VolumeLabel[0], label_len, &bytecount, Vcb->superblock.label, get_label_length(Vcb->superblock.label));
                 if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW) {
                     ERR("utf8_to_utf16 returned %08lx\n", Status);
                     ExReleaseResourceLite(&Vcb->tree_lock);
@@ -1597,10 +1608,14 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS set_label(_In_ device_extension* Vcb, _In_ FILE_FS_LABEL_INFORMATION* ffli) {
+static NTSTATUS set_label(_In_ device_extension* Vcb, _In_ FILE_FS_LABEL_INFORMATION* ffli, _In_ ULONG length) {
     ULONG utf8len;
     NTSTATUS Status;
     ULONG vollen, i;
+
+    if (length < offsetof(FILE_FS_LABEL_INFORMATION, VolumeLabel) ||
+        ffli->VolumeLabelLength > length - offsetof(FILE_FS_LABEL_INFORMATION, VolumeLabel))
+        return STATUS_INVALID_PARAMETER;
 
     TRACE("label = %.*S\n", (int)(ffli->VolumeLabelLength / sizeof(WCHAR)), ffli->VolumeLabel);
 
@@ -1623,7 +1638,7 @@ static NTSTATUS set_label(_In_ device_extension* Vcb, _In_ FILE_FS_LABEL_INFORMA
         if (!NT_SUCCESS(Status))
             goto end;
 
-        if (utf8len > BTRFS_LABEL_SIZE) {
+        if (utf8len >= BTRFS_LABEL_SIZE) { // it ends with a zero
             Status = STATUS_INVALID_VOLUME_LABEL;
             goto end;
         }
@@ -1694,7 +1709,7 @@ static NTSTATUS __stdcall drv_set_volume_information(_In_ PDEVICE_OBJECT DeviceO
         case FileFsLabelInformation:
             TRACE("FileFsLabelInformation\n");
 
-            Status = set_label(Vcb, Irp->AssociatedIrp.SystemBuffer);
+            Status = set_label(Vcb, Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.SetVolume.Length);
             break;
 
         case FileFsObjectIdInformation:
