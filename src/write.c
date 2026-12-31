@@ -6266,6 +6266,7 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
                              LIST_ENTRY* rollback) {
     fcb* fcb = FileObject->FsContext;
     uint64_t address;
+    ULONG sectors = length >> Vcb->sector_shift;
     NTSTATUS Status;
     void* csum = NULL;
     uint8_t* copy;
@@ -6301,20 +6302,34 @@ static NTSTATUS write_beside(device_extension* Vcb, PFILE_OBJECT FileObject, PIR
         buf = copy;
 
     if (!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
-        ULONG sectors = length >> Vcb->sector_shift;
-
         csum = alloc_patiently(PagedPool, sectors * Vcb->csum_size);
         if (!csum) {
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto fail;
         }
-
-        do_calc_job(Vcb, buf, sectors, csum);
     }
 
-    Status = write_data_complete(Vcb, address, buf, length, Irp, c, !copy, 0, NormalPagePriority);
+    if (c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6)) {
+        if (csum)
+            do_calc_job(Vcb, buf, sectors, csum);
+
+        Status = write_data_complete(Vcb, address, buf, length, Irp, c, !copy, 0, NormalPagePriority);
+    } else { // the disk can write the data while we calculate its checksums
+        write_data_context wtc;
+
+        init_write_context(&wtc);
+        Status = start_write(Vcb, address, buf, length, &wtc, Irp, c, !copy, 0, NormalPagePriority);
+
+        if (NT_SUCCESS(Status)) {
+            if (csum)
+                do_calc_job(Vcb, buf, sectors, csum);
+
+            Status = finish_write(Vcb, c, &wtc);
+        }
+    }
+
     if (!NT_SUCCESS(Status)) {
-        ERR("write_data_complete returned %08lx\n", Status);
+        ERR("writing %lx bytes to %I64x returned %08lx\n", length, address, Status);
         goto fail;
     }
 
