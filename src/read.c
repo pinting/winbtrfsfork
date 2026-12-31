@@ -3586,10 +3586,12 @@ nextitem:
 
         KeWaitForSingleObject(&ccj->cj->event, Executive, KernelMode, false, NULL);
 
-        if (!NT_SUCCESS(ccj->cj->Status))
+        // the buffer isn't fully written if decompressing it fails, don't give old kernel memory to the caller
+        if (NT_SUCCESS(ccj->cj->Status))
+            RtlCopyMemory(ccj->data, (uint8_t*)ccj->decomp + ccj->offset, ccj->length);
+        else
             Status = ccj->cj->Status;
 
-        RtlCopyMemory(ccj->data, (uint8_t*)ccj->decomp + ccj->offset, ccj->length);
         ExFreePool(ccj->decomp);
 
         ExFreePool(ccj->cj);
@@ -3597,7 +3599,7 @@ nextitem:
         ExFreePool(ccj);
     }
 
-    if (pbr)
+    if (pbr && NT_SUCCESS(Status))
         *pbr = bytes_read;
 
 exit:
