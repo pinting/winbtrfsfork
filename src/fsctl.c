@@ -5018,23 +5018,24 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
         Status = STATUS_SUCCESS;
         goto end;
     } else if (bsxa->namelen == sizeof(EA_REPARSE) - 1 && RtlCompareMemory(bsxa->data, EA_REPARSE, sizeof(EA_REPARSE) - 1) == sizeof(EA_REPARSE) - 1) {
-        if (fcb->reparse_xattr.Buffer) {
-            ExFreePool(fcb->reparse_xattr.Buffer);
-            fcb->reparse_xattr.Buffer = NULL;
-            fcb->reparse_xattr.Length = fcb->reparse_xattr.MaximumLength = 0;
-        }
+        char* value = NULL;
 
-        if (bsxa->valuelen > 0) {
-            fcb->reparse_xattr.Buffer = ExAllocatePoolWithTag(PagedPool, bsxa->valuelen, ALLOC_TAG);
-            if (!fcb->reparse_xattr.Buffer) {
+        if (bsxa->valuelen > 0) { // before freeing the old one, in case there isn't enough memory
+            value = ExAllocatePoolWithTag(PagedPool, bsxa->valuelen, ALLOC_TAG);
+            if (!value) {
                 ERR("out of memory\n");
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 goto end;
             }
 
-            RtlCopyMemory(fcb->reparse_xattr.Buffer, bsxa->data + bsxa->namelen, bsxa->valuelen);
-            fcb->reparse_xattr.Length = fcb->reparse_xattr.MaximumLength = bsxa->valuelen;
+            RtlCopyMemory(value, bsxa->data + bsxa->namelen, bsxa->valuelen);
         }
+
+        if (fcb->reparse_xattr.Buffer)
+            ExFreePool(fcb->reparse_xattr.Buffer);
+
+        fcb->reparse_xattr.Buffer = value;
+        fcb->reparse_xattr.Length = fcb->reparse_xattr.MaximumLength = bsxa->valuelen;
 
         fcb->reparse_xattr_changed = true;
         mark_fcb_dirty(fcb);
@@ -5042,19 +5043,14 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
         Status = STATUS_SUCCESS;
         goto end;
     } else if (bsxa->namelen == sizeof(EA_EA) - 1 && RtlCompareMemory(bsxa->data, EA_EA, sizeof(EA_EA) - 1) == sizeof(EA_EA) - 1) {
+        ULONG ealen = 0;
+        char* value = NULL;
+
         if (!(ccb->access & FILE_WRITE_EA) && Irp->RequestorMode == UserMode) {
             WARN("insufficient privileges\n");
             Status = STATUS_ACCESS_DENIED;
             goto end;
         }
-
-        if (fcb->ea_xattr.Buffer) {
-            ExFreePool(fcb->ea_xattr.Buffer);
-            fcb->ea_xattr.Length = fcb->ea_xattr.MaximumLength = 0;
-            fcb->ea_xattr.Buffer = NULL;
-        }
-
-        fcb->ealen = 0;
 
         if (bsxa->valuelen > 0) {
             ULONG offset;
@@ -5066,23 +5062,20 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
             else {
                 FILE_FULL_EA_INFORMATION* eainfo;
 
-                fcb->ea_xattr.Buffer = ExAllocatePoolWithTag(PagedPool, bsxa->valuelen, ALLOC_TAG);
-                if (!fcb->ea_xattr.Buffer) {
+                // before freeing the old ones, in case there isn't enough memory
+                value = ExAllocatePoolWithTag(PagedPool, bsxa->valuelen, ALLOC_TAG);
+                if (!value) {
                     ERR("out of memory\n");
                     Status = STATUS_INSUFFICIENT_RESOURCES;
                     goto end;
                 }
 
-                RtlCopyMemory(fcb->ea_xattr.Buffer, bsxa->data + bsxa->namelen, bsxa->valuelen);
-
-                fcb->ea_xattr.Length = fcb->ea_xattr.MaximumLength = bsxa->valuelen;
-
-                fcb->ealen = 0;
+                RtlCopyMemory(value, bsxa->data + bsxa->namelen, bsxa->valuelen);
 
                 // calculate ealen
                 eainfo = (FILE_FULL_EA_INFORMATION*)(bsxa->data + bsxa->namelen);
                 do {
-                    fcb->ealen += ea_entry_size(eainfo->EaNameLength, eainfo->EaValueLength);
+                    ealen += ea_entry_size(eainfo->EaNameLength, eainfo->EaValueLength);
 
                     if (eainfo->NextEntryOffset == 0)
                         break;
@@ -5092,6 +5085,12 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
             }
         }
 
+        if (fcb->ea_xattr.Buffer)
+            ExFreePool(fcb->ea_xattr.Buffer);
+
+        fcb->ea_xattr.Buffer = value;
+        fcb->ea_xattr.Length = fcb->ea_xattr.MaximumLength = value ? bsxa->valuelen : 0;
+        fcb->ealen = ealen;
         fcb->ea_changed = true;
         mark_fcb_dirty(fcb);
 
