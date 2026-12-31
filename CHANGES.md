@@ -487,3 +487,4 @@ image after the test.
 | `f7fccde2` | Files compressed with LZO by other programs could be read wrongly. Tiny pieces were compressed wrongly. | One kind of back reference ended the loop. A condition was the wrong way round. | Compared with liblzo2 |
 | `6c3f31e3` | Writing a compressed file failed if there was not enough memory to compress it. | The data can be stored as it is instead. | Code review |
 | `2db4a757` | A balance to another RAID profile could end with "disk full" on a volume that was mostly empty. | It wanted room for a whole stripe on every disk although it needed only a part of that, and it moved the data together only once. | B58 |
+| `b1630638` | Programs that send many unbuffered requests at once were up to four times slower as soon as anybody had read the file normally, for instance a virus scanner. | Each request locked the whole file to flush the cache, even if there was nothing to flush. | CrystalDiskMark on a real SSD |
