@@ -4969,13 +4969,21 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
         return STATUS_ACCESS_DENIED;
     }
 
+    file_ref* parent = NULL;
+
     is_ntacl = bsxa->namelen == sizeof(EA_NTACL) - 1 &&
                RtlCompareMemory(bsxa->data, EA_NTACL, sizeof(EA_NTACL) - 1) == sizeof(EA_NTACL) - 1;
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
-    if (is_ntacl && fileref->parent)
-        ExAcquireResourceSharedLite(fileref->parent->fcb->Header.Resource, true); // for SD
+    if (is_ntacl) {
+        // Hold fileref_lock shared so fileref->parent can't change (rename) or race with
+        // delete_fileref's opposite fcb -> parent lock order.
+        ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
+        parent = fileref->parent;
+        if (parent)
+            ExAcquireResourceSharedLite(parent->fcb->Header.Resource, true); // for SD
+    }
 
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
@@ -5209,8 +5217,11 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
 end:
     ExReleaseResourceLite(fcb->Header.Resource);
 
-    if (is_ntacl && fileref->parent)
-        ExReleaseResourceLite(fileref->parent->fcb->Header.Resource);
+    if (is_ntacl) {
+        if (parent)
+            ExReleaseResourceLite(parent->fcb->Header.Resource);
+        ExReleaseResourceLite(&Vcb->fileref_lock);
+    }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 

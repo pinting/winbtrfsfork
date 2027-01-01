@@ -1518,6 +1518,9 @@ void clear_batch_list(device_extension* Vcb, LIST_ENTRY* batchlist) {
         while (!IsListEmpty(&br->items)) {
             batch_item* bi = CONTAINING_RECORD(RemoveHeadList(&br->items), batch_item, list_entry);
 
+            if (bi->data)
+                ExFreePool(bi->data);
+
             ExFreeToPagedLookasideList(&Vcb->batch_item_lookaside, bi);
         }
 
@@ -1543,7 +1546,7 @@ static NTSTATUS add_delete_inode_extref(device_extension* Vcb, batch_item* bi, L
     ier = alloc_patiently(PagedPool, offsetof(struct btrfs_inode_extref, name) + delir->name_len);
     if (!ier) {
         ERR("out of memory\n");
-        ExFreePool(bi2);
+        ExFreeToPagedLookasideList(&Vcb->batch_item_lookaside, bi2);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -2762,6 +2765,7 @@ NTSTATUS commit_batch_list(_Requires_exclusive_lock_held_(_Curr_->tree_lock) dev
         Status = commit_batch_list_root(Vcb, br2, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("commit_batch_list_root returned %08lx\n", Status);
+            clear_batch_list(Vcb, batchlist);
             return Status;
         }
 

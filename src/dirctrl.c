@@ -971,7 +971,16 @@ static NTSTATUS list_directory(PIRP Irp) {
     TRACE("file(0) = %.*S\n", (int)(de.name.Length / sizeof(WCHAR)), de.name.Buffer);
     TRACE("offset = %I64u\n", ccb->query_dir_offset - 1);
 
-    Status = query_dir_item(fcb, ccb, buf, &length, Irp, &de, fcb->subvol, true);
+    try {
+        if (!Irp->MdlAddress && Irp->RequestorMode != KernelMode && length > 0)
+            ProbeForWrite(buf, length, 1);
+
+        Status = query_dir_item(fcb, ccb, buf, &length, Irp, &de, fcb->subvol, true);
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = GetExceptionCode();
+        used = 0;
+        goto end;
+    }
 
     if (Status == STATUS_BUFFER_OVERFLOW) { // return it again when the caller comes with a larger buffer
         ccb->query_dir_offset = oldoffset;
@@ -1018,18 +1027,32 @@ static NTSTATUS list_directory(PIRP Irp) {
                 Status = next_dir_entry(fileref, &newoffset, ccb->query_dir_hash, &de, &dc);
                 if (NT_SUCCESS(Status)) {
                     if (!has_wildcard || FsRtlIsNameInExpression(&ccb->query_string, &de.name, !ccb->case_sensitive, NULL)) {
+                        bool faulted = false;
+
                         curitem = (uint8_t*)buf + IrpSp->Parameters.QueryDirectory.Length - length;
                         count++;
 
                         TRACE("file(%lu) %Iu = %.*S\n", count, curitem - (uint8_t*)buf, (int)(de.name.Length / sizeof(WCHAR)), de.name.Buffer);
                         TRACE("offset = %I64u\n", ccb->query_dir_offset - 1);
 
-                        status2 = query_dir_item(fcb, ccb, curitem, &length, Irp, &de, fcb->subvol, false);
+                        try {
+                            status2 = query_dir_item(fcb, ccb, curitem, &length, Irp, &de, fcb->subvol, false);
+
+                            if (NT_SUCCESS(status2)) {
+                                ULONG* lastoffset = (ULONG*)lastitem;
+
+                                *lastoffset = (ULONG)(curitem - lastitem);
+                            }
+                        } except (EXCEPTION_EXECUTE_HANDLER) {
+                            Status = GetExceptionCode();
+                            used = 0;
+                            faulted = true;
+                        }
+
+                        if (faulted)
+                            break;
 
                         if (NT_SUCCESS(status2)) {
-                            ULONG* lastoffset = (ULONG*)lastitem;
-
-                            *lastoffset = (ULONG)(curitem - lastitem);
                             set_dir_position(ccb, newoffset, dc);
 
                             lastitem = curitem;

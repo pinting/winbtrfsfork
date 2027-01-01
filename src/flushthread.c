@@ -8323,6 +8323,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
         free_fileref(fr);
 
         if (!NT_SUCCESS(Status)) {
+            clear_batch_list(Vcb, &batchlist);
             ExReleaseResourceLite(&Vcb->dirty_filerefs_lock);
             ERR("flush_fileref returned %08lx\n", Status);
             return Status;
@@ -8403,6 +8404,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
             if (!NT_SUCCESS(Status)) {
                 ERR("flush_fcb returned %08lx\n", Status);
+                clear_batch_list(Vcb, &batchlist);
                 ExReleaseResourceLite(&Vcb->dirty_fcbs_lock);
                 return Status;
             }
@@ -8453,6 +8455,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
     if (!NT_SUCCESS(Status)) {
         ERR("update_chunks returned %08lx\n", Status);
+        clear_batch_list(Vcb, &batchlist);
         return Status;
     }
 
@@ -8649,6 +8652,7 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
     note_committed_roots(Vcb);
     keep_superblock(Vcb);
+    release_dropped_chunks(Vcb);
 
     vde = Vcb->vde;
 
@@ -8678,8 +8682,6 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
             goto end;
         }
     }
-
-    release_dropped_chunks(Vcb);
 
     // If there was no space for one chunk's cache, no caches were written. The next commit with enough space
     // makes all of the caches valid, so it has to write these too, even for chunks it doesn't change.
@@ -8801,6 +8803,12 @@ static void do_flush(device_extension* Vcb) {
     unsigned int num_cached = 0;
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    if (Vcb->removing) {
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        free_copy_buffers(Vcb);
+        return;
+    }
 
     if (Vcb->need_write && !Vcb->readonly)
         Status = do_write(Vcb, NULL);

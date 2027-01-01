@@ -2822,6 +2822,21 @@ static void uninit(_In_ device_extension* Vcb) {
         ExReleaseResourceLite(&Vcb->tree_lock);
     }
 
+    // Stop flush_thread before tearing down the volume, VPB, or calcthreads so it can't
+    // submit writes/TRIM after dismount or clear calcthreads.event while calcthreads are exiting.
+    {
+        LARGE_INTEGER wait;
+
+        time.QuadPart = 0;
+        wait.QuadPart = -500000; // 50 ms
+
+        do {
+            KeSetTimer(&Vcb->flush_thread_timer, time, NULL);
+        } while (KeWaitForSingleObject(&Vcb->flush_thread_finished, Executive, KernelMode, false, &wait) == STATUS_TIMEOUT);
+
+        KeCancelTimer(&Vcb->flush_thread_timer);
+    }
+
     leave_volume_device(Vcb);
 
     IoAcquireVpbSpinLock(&irql);
@@ -2853,11 +2868,6 @@ static void uninit(_In_ device_extension* Vcb) {
     }
 
     ExFreePool(Vcb->calcthreads.threads);
-
-    time.QuadPart = 0;
-    KeSetTimer(&Vcb->flush_thread_timer, time, NULL); // trigger the timer early
-    KeWaitForSingleObject(&Vcb->flush_thread_finished, Executive, KernelMode, false, NULL);
-    KeCancelTimer(&Vcb->flush_thread_timer); // the thread might already have exited when commit_soon set this
 
     free_volume(Vcb);
 

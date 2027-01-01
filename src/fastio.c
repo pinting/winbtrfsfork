@@ -400,11 +400,40 @@ static bool lock_for_fast_write(fcb* fcb, PLARGE_INTEGER FileOffset, ULONG Lengt
     return ExAcquireResourceExclusiveLite(fcb->Header.Resource, false);
 }
 
+_Function_class_(FAST_IO_READ)
+static BOOLEAN __stdcall fast_io_read(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, BOOLEAN Wait, ULONG LockKey,
+                                      PVOID Buffer, PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
+    fcb* fcb = FileObject->FsContext;
+
+    if (!fcb || fcb == fcb->Vcb->volume_fcb || fcb->Vcb->removing ||
+        (fcb->subvol && fcb->subvol->dropped))
+        return false;
+
+    return FsRtlCopyRead(FileObject, FileOffset, Length, Wait, LockKey, Buffer, IoStatus, DeviceObject);
+}
+
+_Function_class_(FAST_IO_MDL_READ)
+static BOOLEAN __stdcall fast_io_mdl_read(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, ULONG LockKey,
+                                          PMDL* MdlChain, PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
+    fcb* fcb = FileObject->FsContext;
+
+    if (!fcb || fcb == fcb->Vcb->volume_fcb || fcb->Vcb->removing ||
+        (fcb->subvol && fcb->subvol->dropped))
+        return false;
+
+    return FsRtlMdlReadDev(FileObject, FileOffset, Length, LockKey, MdlChain, IoStatus, DeviceObject);
+}
+
 _Function_class_(FAST_IO_PREPARE_MDL_WRITE)
 static BOOLEAN __stdcall fast_io_prepare_mdl_write(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, ULONG LockKey, PMDL* MdlChain,
                                                    PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
     fcb* fcb = FileObject->FsContext;
     bool ret;
+
+    if (!fcb || fcb == fcb->Vcb->volume_fcb || !fcb->subvol || (FileObject->Flags & FO_NO_INTERMEDIATE_BUFFERING) ||
+        fcb->Vcb->readonly || fcb->Vcb->removing || fcb->deleted || fcb->subvol->dropped ||
+        is_subvol_readonly(fcb->subvol, NULL))
+        return false;
 
     // the IRP path converts the symlink to a regular file, and stores a new size in the inode
     if (!fcb->ads && fcb->type == BTRFS_FT_SYMLINK)
@@ -419,6 +448,13 @@ static BOOLEAN __stdcall fast_io_prepare_mdl_write(PFILE_OBJECT FileObject, PLAR
     FsRtlEnterFileSystem();
 
     if (!ExAcquireResourceSharedLite(fcb->Header.Resource, false)) {
+        FsRtlExitFileSystem();
+        return false;
+    }
+
+    if (fcb->Vcb->readonly || fcb->Vcb->removing || fcb->deleted || fcb->subvol->dropped ||
+        is_subvol_readonly(fcb->subvol, NULL)) {
+        ExReleaseResourceLite(fcb->Header.Resource);
         FsRtlExitFileSystem();
         return false;
     }
@@ -443,6 +479,9 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
     uint64_t start;
     bool ret;
 
+    if (!fcb || fcb == fcb->Vcb->volume_fcb || !fcb->subvol)
+        return false;
+
     // this handle has a cache map because it wrote to a mapped file (see write_file2), but its data still has
     // to go to disk
     if (FileObject->Flags & FO_NO_INTERMEDIATE_BUFFERING)
@@ -455,10 +494,22 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
         return false;
     }
 
-    // The IRP path converts a symlink to a regular file first (see symlink_to_file). If there might not be
-    // enough space, let the IRP path deal with it.
-    if ((!fcb->ads && fcb->type == BTRFS_FT_SYMLINK) || !reserve_for_fast_io(fcb, FileOffset, Length) ||
-        !lock_for_fast_write(fcb, FileOffset, Length)) {
+    // Re-check under tree_lock in case the volume became read-only or started unmounting.
+    if (fcb->Vcb->readonly || fcb->Vcb->removing || fcb->deleted || fcb->subvol->dropped ||
+        is_subvol_readonly(fcb->subvol, NULL) || (!fcb->ads && fcb->type == BTRFS_FT_SYMLINK)) {
+        ExReleaseResourceLite(&fcb->Vcb->tree_lock);
+        FsRtlExitFileSystem();
+        return false;
+    }
+
+    if (!lock_for_fast_write(fcb, FileOffset, Length)) {
+        ExReleaseResourceLite(&fcb->Vcb->tree_lock);
+        FsRtlExitFileSystem();
+        return false;
+    }
+
+    if (fcb->deleted || !reserve_for_fast_io(fcb, FileOffset, Length)) {
+        ExReleaseResourceLite(fcb->Header.Resource);
         ExReleaseResourceLite(&fcb->Vcb->tree_lock);
         FsRtlExitFileSystem();
         return false;
@@ -720,7 +771,7 @@ void init_fast_io_dispatch(FAST_IO_DISPATCH** fiod) {
     FastIoDispatch.SizeOfFastIoDispatch = sizeof(FAST_IO_DISPATCH);
 
     FastIoDispatch.FastIoCheckIfPossible = fast_io_check_if_possible;
-    FastIoDispatch.FastIoRead = FsRtlCopyRead;
+    FastIoDispatch.FastIoRead = fast_io_read;
     FastIoDispatch.FastIoWrite = fast_io_write;
     FastIoDispatch.FastIoQueryBasicInfo = fast_query_basic_info;
     FastIoDispatch.FastIoQueryStandardInfo = fast_query_standard_info;
@@ -733,7 +784,7 @@ void init_fast_io_dispatch(FAST_IO_DISPATCH** fiod) {
     FastIoDispatch.FastIoQueryOpen = fast_io_query_open;
     FastIoDispatch.FastIoQueryNetworkOpenInfo = fast_io_query_network_open_info;
     FastIoDispatch.AcquireForModWrite = fast_io_acquire_for_mod_write;
-    FastIoDispatch.MdlRead = FsRtlMdlReadDev;
+    FastIoDispatch.MdlRead = fast_io_mdl_read;
     FastIoDispatch.MdlReadComplete = FsRtlMdlReadCompleteDev;
     FastIoDispatch.PrepareMdlWrite = fast_io_prepare_mdl_write;
     FastIoDispatch.MdlWriteComplete = FsRtlMdlWriteCompleteDev;

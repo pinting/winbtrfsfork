@@ -3729,49 +3729,123 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
             if (old_ea)
                 ExFreePool(old_ea);
 
-            // Remove streams and send notifications. Somebody else overwriting the file might do the same, but
-            // nothing we look at here is freed while we have tree_lock. Don't hold the file's lock, as
-            // delete_fileref takes it after the stream's.
-            le = fileref->fcb->dir_children_index.Flink;
-            while (le != &fileref->fcb->dir_children_index) {
-                dir_child* dc = CONTAINING_RECORD(le, dir_child, list_entry_index);
-                LIST_ENTRY* le2 = le->Flink;
+            // Collect streams under dir_children_lock and copy their names under name_lock before
+            // releasing the locks and deleting them, as another thread can concurrently create,
+            // rename, or delete streams on this file while tree_lock is held shared.
+            {
+                typedef struct {
+                    LIST_ENTRY list_entry;
+                    file_ref* fr;
+                    UNICODE_STRING name;
+                } stream_del;
 
-                if (dc->index == 0) {
-                    file_ref* fr2;
+                LIST_ENTRY to_del;
 
-                    ExAcquireResourceSharedLite(&fileref->fcb->nonpaged->dir_children_lock, true);
+                InitializeListHead(&to_del);
 
-                    fr2 = dc->fileref;
-                    if (fr2)
-                        increase_fileref_refcount(fr2);
+                ExAcquireResourceSharedLite(&fileref->fcb->nonpaged->dir_children_lock, true);
 
-                    ExReleaseResourceLite(&fileref->fcb->nonpaged->dir_children_lock);
+                le = fileref->fcb->dir_children_index.Flink;
+                while (le != &fileref->fcb->dir_children_index) {
+                    dir_child* dc = CONTAINING_RECORD(le, dir_child, list_entry_index);
+                    stream_del* sd;
 
-                    if (!fr2) {
-                        Status = open_fileref_child(Vcb, fileref, &dc->name, true, true, true, PagedPool, &fr2, NULL);
-                        if (!NT_SUCCESS(Status)) {
-                            WARN("open_fileref_child returned %08lx\n", Status);
-                            fr2 = NULL;
+                    if (dc->index != 0)
+                        break;
+
+                    sd = ExAllocatePoolWithTag(PagedPool, sizeof(stream_del), ALLOC_TAG);
+                    if (!sd) {
+                        ExReleaseResourceLite(&fileref->fcb->nonpaged->dir_children_lock);
+                        while (!IsListEmpty(&to_del)) {
+                            stream_del* d = CONTAINING_RECORD(RemoveHeadList(&to_del), stream_del, list_entry);
+                            if (d->fr)
+                                free_fileref(d->fr);
+                            if (d->name.Buffer)
+                                ExFreePool(d->name.Buffer);
+                            ExFreePool(d);
                         }
+                        ERR("out of memory\n");
+                        return STATUS_INSUFFICIENT_RESOURCES;
                     }
 
-                    if (fr2) {
-                        queue_notification_fcb(fileref, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM, &dc->name);
+                    sd->fr = dc->fileref;
+                    if (sd->fr)
+                        increase_fileref_refcount(sd->fr);
 
-                        Status = delete_fileref(fr2, NULL, NULL, rollback);
+                    sd->name.Length = sd->name.MaximumLength = 0;
+                    sd->name.Buffer = NULL;
 
-                        free_fileref(fr2); // gets freed later
-
-                        if (!NT_SUCCESS(Status)) {
-                            ERR("delete_fileref returned %08lx\n", Status);
-                            return Status;
+                    ExAcquireResourceSharedLite(&Vcb->name_lock, true);
+                    if (dc->name.Length > 0) {
+                        sd->name.Buffer = ExAllocatePoolWithTag(PagedPool, dc->name.Length, ALLOC_TAG);
+                        if (sd->name.Buffer) {
+                            RtlCopyMemory(sd->name.Buffer, dc->name.Buffer, dc->name.Length);
+                            sd->name.Length = sd->name.MaximumLength = dc->name.Length;
                         }
                     }
-                } else
-                    break;
+                    ExReleaseResourceLite(&Vcb->name_lock);
 
-                le = le2;
+                    if (dc->name.Length > 0 && !sd->name.Buffer) {
+                        if (sd->fr)
+                            free_fileref(sd->fr);
+                        ExFreePool(sd);
+                        ExReleaseResourceLite(&fileref->fcb->nonpaged->dir_children_lock);
+                        while (!IsListEmpty(&to_del)) {
+                            stream_del* d = CONTAINING_RECORD(RemoveHeadList(&to_del), stream_del, list_entry);
+                            if (d->fr)
+                                free_fileref(d->fr);
+                            if (d->name.Buffer)
+                                ExFreePool(d->name.Buffer);
+                            ExFreePool(d);
+                        }
+                        ERR("out of memory\n");
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
+
+                    InsertTailList(&to_del, &sd->list_entry);
+
+                    le = le->Flink;
+                }
+
+                ExReleaseResourceLite(&fileref->fcb->nonpaged->dir_children_lock);
+
+                Status = STATUS_SUCCESS;
+
+                while (!IsListEmpty(&to_del)) {
+                    stream_del* sd = CONTAINING_RECORD(RemoveHeadList(&to_del), stream_del, list_entry);
+                    file_ref* fr2 = sd->fr;
+
+                    if (NT_SUCCESS(Status)) {
+                        if (!fr2) {
+                            NTSTATUS Status2 = open_fileref_child(Vcb, fileref, &sd->name, true, true, true, PagedPool, &fr2, NULL);
+                            if (!NT_SUCCESS(Status2)) {
+                                WARN("open_fileref_child returned %08lx\n", Status2);
+                                fr2 = NULL;
+                            }
+                        }
+
+                        if (fr2) {
+                            queue_notification_fcb(fileref, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM, &sd->name);
+
+                            Status = delete_fileref(fr2, NULL, NULL, rollback);
+
+                            free_fileref(fr2);
+
+                            if (!NT_SUCCESS(Status))
+                                ERR("delete_fileref returned %08lx\n", Status);
+                        }
+                    } else if (fr2) {
+                        free_fileref(fr2);
+                    }
+
+                    if (sd->name.Buffer)
+                        ExFreePool(sd->name.Buffer);
+
+                    ExFreePool(sd);
+                }
+
+                if (!NT_SUCCESS(Status))
+                    return Status;
             }
         }
 

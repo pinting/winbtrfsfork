@@ -4177,7 +4177,9 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
             if (datalen >= offsetof(btrfs_send_subvol32, clones[0]))
                 num_clones = bss32->num_clones;
 
-            if (datalen < offsetof(btrfs_send_subvol32, clones[0]) + (num_clones * sizeof(uint32_t))) {
+            if (num_clones > 0 &&
+                (datalen < offsetof(btrfs_send_subvol32, clones[0]) ||
+                 num_clones > (datalen - offsetof(btrfs_send_subvol32, clones[0])) / sizeof(uint32_t))) {
                 Status = STATUS_INVALID_PARAMETER;
                 goto end;
             }
@@ -4193,7 +4195,9 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
             if (datalen >= offsetof(btrfs_send_subvol, clones[0]))
                 num_clones = bss->num_clones;
 
-            if (datalen < offsetof(btrfs_send_subvol, clones[0]) + (num_clones * sizeof(HANDLE))) {
+            if (num_clones > 0 &&
+                (datalen < offsetof(btrfs_send_subvol, clones[0]) ||
+                 num_clones > (datalen - offsetof(btrfs_send_subvol, clones[0])) / sizeof(HANDLE))) {
                 Status = STATUS_INVALID_PARAMETER;
                 goto end;
             }

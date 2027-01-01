@@ -2148,7 +2148,8 @@ static __inline FAST_IO_POSSIBLE fast_io_possible(fcb* fcb) {
     if (!FsRtlOplockIsFastIoPossible(fcb_oplock(fcb)))
         return FastIoIsNotPossible;
 
-    if (!FsRtlAreThereCurrentFileLocks(&fcb->lock) && !fcb->Vcb->readonly)
+    if (!FsRtlAreThereCurrentFileLocks(&fcb->lock) && !fcb->Vcb->readonly &&
+        (!fcb->subvol || !is_subvol_readonly(fcb->subvol, NULL)))
         return FastIoIsPossible;
 
     return FastIoIsQuestionable;

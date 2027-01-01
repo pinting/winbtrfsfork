@@ -6267,81 +6267,96 @@ NTSTATUS __stdcall drv_query_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     if (IrpSp->Parameters.QueryEa.EaList) {
         FILE_FULL_EA_INFORMATION *ea, *out;
         FILE_GET_EA_INFORMATION* in;
+        ULONG last_entry_len = 0;
 
         in = IrpSp->Parameters.QueryEa.EaList;
         out = NULL;
 
-        do {
-            bool found = false;
-            STRING s;
-            uint8_t padding = retlen % 4 > 0 ? (4 - (retlen % 4)) : 0;
-            ULONG entry_len;
-
-            s.Length = s.MaximumLength = in->EaNameLength;
-            s.Buffer = in->EaName;
-
-            RtlUpperString(&s, &s);
-
-            ea = (FILE_FULL_EA_INFORMATION*)fcb->ea_xattr.Buffer;
+        try {
+            if (!Irp->MdlAddress && Irp->RequestorMode != KernelMode && IrpSp->Parameters.QueryEa.Length > 0)
+                ProbeForWrite(ffei, IrpSp->Parameters.QueryEa.Length, 1);
 
             do {
-                if (ea->EaNameLength == in->EaNameLength &&
-                    RtlCompareMemory(ea->EaName, in->EaName, ea->EaNameLength) == ea->EaNameLength) {
-                    found = true;
+                bool found = false;
+                STRING s;
+                uint8_t padding = retlen % 4 > 0 ? (4 - (retlen % 4)) : 0;
+                ULONG entry_len;
+
+                s.Length = s.MaximumLength = in->EaNameLength;
+                s.Buffer = in->EaName;
+
+                RtlUpperString(&s, &s);
+
+                ea = (FILE_FULL_EA_INFORMATION*)fcb->ea_xattr.Buffer;
+
+                do {
+                    if (ea->EaNameLength == in->EaNameLength &&
+                        RtlCompareMemory(ea->EaName, in->EaName, ea->EaNameLength) == ea->EaNameLength) {
+                        found = true;
+                        break;
+                    }
+
+                    if (ea->NextEntryOffset == 0)
+                        break;
+
+                    ea = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)ea) + ea->NextEntryOffset);
+                } while (true);
+
+                // if a name isn't found, return it with an empty value
+                entry_len = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + in->EaNameLength + 1 + (found ? ea->EaValueLength : 0);
+
+                if (retlen + padding + entry_len > IrpSp->Parameters.QueryEa.Length) {
+                    Status = STATUS_BUFFER_OVERFLOW;
+                    retlen = 0;
                     break;
                 }
 
-                if (ea->NextEntryOffset == 0)
+                retlen += padding;
+
+                if (out) {
+                    ULONG step = last_entry_len + padding;
+
+                    if (padding > 0)
+                        RtlZeroMemory(((uint8_t*)out) + last_entry_len, padding);
+
+                    out->NextEntryOffset = step;
+                    out = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)out) + step);
+                } else
+                    out = ffei;
+
+                out->NextEntryOffset = 0;
+
+                if (found) {
+                    out->Flags = ea->Flags;
+                    out->EaNameLength = ea->EaNameLength;
+                    out->EaValueLength = ea->EaValueLength;
+                    RtlCopyMemory(out->EaName, ea->EaName, ea->EaNameLength + ea->EaValueLength + 1);
+                } else {
+                    out->Flags = 0;
+                    out->EaNameLength = in->EaNameLength;
+                    out->EaValueLength = 0;
+                    RtlCopyMemory(out->EaName, in->EaName, in->EaNameLength);
+                    out->EaName[in->EaNameLength] = 0;
+                }
+
+                last_entry_len = entry_len;
+                retlen += entry_len;
+
+                if (IrpSp->Flags & SL_RETURN_SINGLE_ENTRY)
                     break;
 
-                ea = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)ea) + ea->NextEntryOffset);
+                if (in->NextEntryOffset == 0)
+                    break;
+
+                in = (FILE_GET_EA_INFORMATION*)(((uint8_t*)in) + in->NextEntryOffset);
             } while (true);
-
-            // if a name isn't found, return it with an empty value
-            entry_len = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + in->EaNameLength + 1 + (found ? ea->EaValueLength : 0);
-
-            if (retlen + padding + entry_len > IrpSp->Parameters.QueryEa.Length) {
-                Status = STATUS_BUFFER_OVERFLOW;
-                retlen = 0;
-                goto end2;
-            }
-
-            retlen += padding;
-
-            if (out) {
-                out->NextEntryOffset = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + out->EaNameLength + 1 + out->EaValueLength + padding;
-                out = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)out) + out->NextEntryOffset);
-            } else
-                out = ffei;
-
-            out->NextEntryOffset = 0;
-
-            if (found) {
-                out->Flags = ea->Flags;
-                out->EaNameLength = ea->EaNameLength;
-                out->EaValueLength = ea->EaValueLength;
-                RtlCopyMemory(out->EaName, ea->EaName, ea->EaNameLength + ea->EaValueLength + 1);
-            } else {
-                out->Flags = 0;
-                out->EaNameLength = in->EaNameLength;
-                out->EaValueLength = 0;
-                RtlCopyMemory(out->EaName, in->EaName, in->EaNameLength);
-                out->EaName[in->EaNameLength] = 0;
-            }
-
-            retlen += entry_len;
-
-            if (IrpSp->Flags & SL_RETURN_SINGLE_ENTRY)
-                break;
-
-            if (in->NextEntryOffset == 0)
-                break;
-
-            in = (FILE_GET_EA_INFORMATION*)(((uint8_t*)in) + in->NextEntryOffset);
-        } while (true);
+        } except (EXCEPTION_EXECUTE_HANDLER) {
+            Status = GetExceptionCode();
+            retlen = 0;
+        }
     } else {
         FILE_FULL_EA_INFORMATION *ea, *out;
-        ULONG index;
+        ULONG index, last_entry_len = 0;
 
         if (IrpSp->Flags & SL_INDEX_SPECIFIED) {
             // The index is 1-based
@@ -6372,38 +6387,53 @@ NTSTATUS __stdcall drv_query_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
         out = NULL;
 
-        do {
-            uint8_t padding = retlen % 4 > 0 ? (4 - (retlen % 4)) : 0;
+        try {
+            if (!Irp->MdlAddress && Irp->RequestorMode != KernelMode && IrpSp->Parameters.QueryEa.Length > 0)
+                ProbeForWrite(ffei, IrpSp->Parameters.QueryEa.Length, 1);
 
-            if (retlen + padding + offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + 1 + ea->EaValueLength > IrpSp->Parameters.QueryEa.Length) {
-                Status = retlen == 0 ? STATUS_BUFFER_TOO_SMALL : STATUS_BUFFER_OVERFLOW;
-                goto end2;
-            }
+            do {
+                uint8_t padding = retlen % 4 > 0 ? (4 - (retlen % 4)) : 0;
+                ULONG entry_len = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + 1 + ea->EaValueLength;
 
-            retlen += padding;
+                if (retlen + padding + entry_len > IrpSp->Parameters.QueryEa.Length) {
+                    Status = retlen == 0 ? STATUS_BUFFER_TOO_SMALL : STATUS_BUFFER_OVERFLOW;
+                    break;
+                }
 
-            if (out) {
-                out->NextEntryOffset = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + out->EaNameLength + 1 + out->EaValueLength + padding;
-                out = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)out) + out->NextEntryOffset);
-            } else
-                out = ffei;
+                retlen += padding;
 
-            out->NextEntryOffset = 0;
-            out->Flags = ea->Flags;
-            out->EaNameLength = ea->EaNameLength;
-            out->EaValueLength = ea->EaValueLength;
-            RtlCopyMemory(out->EaName, ea->EaName, ea->EaNameLength + ea->EaValueLength + 1);
+                if (out) {
+                    ULONG step = last_entry_len + padding;
 
-            retlen += (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + 1 + ea->EaValueLength;
+                    if (padding > 0)
+                        RtlZeroMemory(((uint8_t*)out) + last_entry_len, padding);
 
-            if (!(IrpSp->Flags & SL_INDEX_SPECIFIED))
-                ccb->ea_index++;
+                    out->NextEntryOffset = step;
+                    out = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)out) + step);
+                } else
+                    out = ffei;
 
-            if (ea->NextEntryOffset == 0 || IrpSp->Flags & SL_RETURN_SINGLE_ENTRY)
-                break;
+                out->NextEntryOffset = 0;
+                out->Flags = ea->Flags;
+                out->EaNameLength = ea->EaNameLength;
+                out->EaValueLength = ea->EaValueLength;
+                RtlCopyMemory(out->EaName, ea->EaName, ea->EaNameLength + ea->EaValueLength + 1);
 
-            ea = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)ea) + ea->NextEntryOffset);
-        } while (true);
+                last_entry_len = entry_len;
+                retlen += entry_len;
+
+                if (!(IrpSp->Flags & SL_INDEX_SPECIFIED))
+                    ccb->ea_index++;
+
+                if (ea->NextEntryOffset == 0 || IrpSp->Flags & SL_RETURN_SINGLE_ENTRY)
+                    break;
+
+                ea = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)ea) + ea->NextEntryOffset);
+            } while (true);
+        } except (EXCEPTION_EXECUTE_HANDLER) {
+            Status = GetExceptionCode();
+            retlen = 0;
+        }
     }
 
 end2:
@@ -6485,7 +6515,15 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto end;
     }
 
-    RtlCopyMemory(ffei, userbuf, IrpSp->Parameters.SetEa.Length);
+    try {
+        if (!Irp->MdlAddress && Irp->RequestorMode != KernelMode)
+            ProbeForRead(userbuf, IrpSp->Parameters.SetEa.Length, 1);
+
+        RtlCopyMemory(ffei, userbuf, IrpSp->Parameters.SetEa.Length);
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = GetExceptionCode();
+        goto end;
+    }
 
     Status = IoCheckEaBufferValidity(ffei, IrpSp->Parameters.SetEa.Length, &offset);
     if (!NT_SUCCESS(Status)) {
@@ -6731,6 +6769,8 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto end2;
         }
+
+        RtlZeroMemory(buf, size);
 
         oldbuf = fcb->ea_xattr.Buffer;
 
